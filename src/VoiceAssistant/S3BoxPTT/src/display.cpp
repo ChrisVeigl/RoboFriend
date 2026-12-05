@@ -389,6 +389,7 @@ struct EyeParams {
     float look_y = 0;       // -1 (up) ... 1 (down)
     float anger = 0.35f;    // inner upper lid lowered (grumpy)
     float squint = 0;       // lower lid raised
+    float smile = 0;        // happy: cheeks raised + smile arcs beside the eyes
     float pulse = 0;        // size modulation by audio level
     float r = 0, g = 190, b = 255;
 };
@@ -407,10 +408,34 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
     static bool blinking = false;
     static float glance_x = 0, glance_y = 0;
 
+    static Mood last_mood = Mood::Neutral;
+
     if (s.face != last_face) {
         last_face = s.face;
         face_since = now;
     }
+
+    if (s.mood != last_mood) {               // mood changed: blink in surprise
+        last_mood = s.mood;
+        next_blink = now;
+        last_activity = now;
+    }
+
+    // Mood look, used while idle and speaking:
+    //   anger (inner lid), smile (curved lower lid), eye colour
+    float mood_anger = 0.35f, mood_smile = 0;
+    float mood_r = 0, mood_g = 190, mood_b = 255;
+
+    if (s.mood == Mood::Neutral) {
+        mood_anger = 0;
+        mood_r = 150; mood_g = 210; mood_b = 255;
+    } else if (s.mood == Mood::Happy) {
+        mood_anger = 0;
+        mood_smile = 0.6f;
+        mood_r = 160; mood_g = 225; mood_b = 255;    // light blue, a bit brighter than neutral
+    }
+
+    const bool grumpy = s.mood == Mood::Grumpy;
 
     if (s.face != Face::Idle) {
         last_activity = now;
@@ -439,8 +464,10 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
         target.look_x = glance_x;
         target.look_y = sleepy ? 0.3f : glance_y;
         target.open = sleepy ? 0.3f : 1.0f;
-        target.anger = sleepy ? 0.1f : 0.35f;
-        target.squint = 0.1f;
+        target.anger = sleepy ? mood_anger * 0.3f : mood_anger;
+        target.smile = sleepy ? 0 : mood_smile;
+        target.squint = grumpy ? 0.1f : 0;
+        target.r = mood_r; target.g = mood_g; target.b = mood_b;
         look_speed = 18;                       // quick saccades
         break;
 
@@ -450,6 +477,7 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
         target.look_y = 0.05f;
         target.anger = 0;
         target.squint = 0;
+        target.smile = mood_smile * 0.4f;
         target.pulse = ui_mic_level;
         target.r = 60; target.g = 255; target.b = 170;
         may_blink = false;
@@ -459,7 +487,7 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
         target.open = 0.6f;
         target.look_x = sinf(t * 1.3f) * 0.7f;
         target.look_y = -0.55f;
-        target.anger = 0.1f;
+        target.anger = grumpy ? 0.1f : 0;
         target.squint = 0.25f;
         target.r = 255; target.g = 170; target.b = 0;
         may_blink = false;
@@ -470,9 +498,11 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
         target.open = 0.95f;
         target.look_x = sinf(t * 0.7f) * 0.25f;
         target.look_y = 0;
-        target.anger = 0.45f;
-        target.squint = 0.05f;
+        target.anger = grumpy ? 0.45f : 0;
+        target.smile = mood_smile * 1.15f;
+        target.squint = grumpy ? 0.05f : 0;
         target.pulse = ui_speaker_level;
+        target.r = mood_r; target.g = mood_g; target.b = mood_b;
         break;
 
     case Face::Busy:
@@ -492,6 +522,7 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
     eyes.look_y = approach(eyes.look_y, target.look_y, look_speed, dt);
     eyes.anger = approach(eyes.anger, target.anger, 6, dt);
     eyes.squint = approach(eyes.squint, target.squint, 6, dt);
+    eyes.smile = approach(eyes.smile, target.smile, 6, dt);
     eyes.pulse = approach(eyes.pulse, target.pulse, 20, dt);
     eyes.r = approach(eyes.r, target.r, 5, dt);
     eyes.g = approach(eyes.g, target.g, 5, dt);
@@ -518,6 +549,41 @@ static void animate_eyes(const UiStatus &s, uint32_t now, float dt, bool &sleepy
         }
     } else {
         blink = 1.0f;
+    }
+}
+
+// Happy: a smile arc around the lower outer corner of the eye (like a
+// raised cheek / laugh line). It grows with eyes.smile; rounded ends.
+static void draw_smile_arc(float cx, float cy, float w, float h, bool left, uint16_t color,
+                           uint16_t glow)
+{
+    const float k = min(1.0f, eyes.smile / 0.6f);
+    if (k < 0.05f || h < 20) {
+        return;
+    }
+
+    const float t = max(4.0f, w * 0.07f);                 // line thickness
+    const float ex = cx + (left ? -1 : 1) * w * 0.12f;    // ellipse centre, shifted outwards
+    const float ey = cy + h * 0.05f;
+    const float rx = w * 0.62f, ry = h * 0.62f;
+
+    // angles: 0 = right, clockwise; 90 = straight down
+    const float span = 55.0f * k;
+    const float a0 = left ? 150.0f - span : 30.0f;
+    const float a1 = left ? 150.0f : 30.0f + span;
+
+    for (int pass = 0; pass < 2; pass++) {               // glow first, then the line
+        const float extra = pass == 0 ? 3 : 0;
+        const uint16_t c = pass == 0 ? glow : color;
+
+        canvas.fillEllipseArc(ex, ey, rx - extra, rx + t + extra, ry - extra, ry + t + extra,
+                              a0, a1, c);
+
+        for (float a : {a0, a1}) {                        // rounded ends
+            const float rad = a * (float)M_PI / 180.0f;
+            canvas.fillCircle(ex + (rx + t / 2) * cosf(rad), ey + (ry + t / 2) * sinf(rad),
+                              t / 2 + extra, c);
+        }
     }
 }
 
@@ -551,6 +617,14 @@ static void draw_eye(float cx, float cy, float w, float h, bool left, uint16_t c
     if (eyes.squint > 0.02f) {
         const float up = eyes.squint * h * 0.45f;
         canvas.fillRect(x - 8, y + h - up, w + 16, up + 10, BLACK);
+    }
+
+    // happy: the cheek pushes the lower lid up a little ...
+    if (eyes.smile > 0.02f) {
+        const float ry = eyes.smile * h * 0.25f;
+        canvas.fillEllipse(cx, y + h + ry * 0.55f, w * 0.85f, ry, BLACK);
+        canvas.fillRect(x - 8, y + h + ry * 0.55f, w + 16, ry + 10, BLACK);
+        draw_smile_arc(cx, cy, w, h, left, color, glow);
     }
 }
 

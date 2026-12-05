@@ -168,11 +168,19 @@ The upload needs the serial port: close the serial monitor before uploading.
 
 | State | Eyes |
 |---|---|
-| Ready | Cyan, grumpy look, blinking and glancing around. After 2 minutes without use they get sleepy |
+| Ready | In the robot's mood colour (see below), blinking and glancing around. After 2 minutes without use they get sleepy |
 | Listening (button held / screen touched) | Wide open and green, pulsing with your voice |
 | Thinking | Amber, squinting, looking up and wandering from side to side |
-| Speaking | Cyan and grumpy, moving with the robot's voice |
+| Speaking | In the mood colour, moving with the robot's voice |
 | Busy (1 s) | Red, angry, shaking: the assistant is still answering, try again |
+
+The robot's mood changes with the way it is treated (see the AIHub Readme, "Personality and moods"). The assistant sends every change, and the eyes blink when it changes:
+
+| Mood | Eyes while ready and speaking |
+|---|---|
+| Grumpy | Cyan, inner upper lids pulled down (angry look) |
+| Neutral | Light blue, plain open eyes |
+| Happy | Pink, "smiling" eyes: the lower lid curves upwards |
 
 If the WiFi or the server connection is lost, the status screen comes back.
 
@@ -242,14 +250,15 @@ Put the box into download mode (section 4).
 
 ## 7. Protocol (for other devices)
 
-Each device opens one WebSocket connection to `ws://<PC>:8765`. Control messages are JSON text frames. Audio goes in binary frames as raw PCM: **16-bit signed little-endian, mono, 16 kHz**, in both directions. The full description is in `../AIHub/remote_audio.py`.
+Each device opens one WebSocket connection to `ws://<PC>:8765`. Control messages are JSON text frames. Audio goes in binary frames as raw PCM: **16-bit signed little-endian, mono, 16 kHz**, in both directions. The full description is in `../AIHub/robofriend/remote_audio.py`.
 
 | Direction | Message | Meaning |
 |---|---|---|
 | → server | `{"type":"hello","role":"ptt","name":"...","token":"..."}` | Register. Roles: `ptt` or `listener` |
 | → server | `{"type":"start"}`, binary PCM frames, `{"type":"stop"}` | One utterance (ptt only) |
-| ← server | `{"type":"welcome","sample_rate":16000,"channels":1,"format":"s16le"}` | Registration accepted |
+| ← server | `{"type":"welcome","sample_rate":16000,"channels":1,"format":"s16le","mood":"grumpy"}` | Registration accepted, current robot mood |
 | ← server | `{"type":"state","state":"idle"\|"processing"\|"speaking"}` | What the assistant is doing |
+| ← server | `{"type":"mood","mood":"grumpy"\|"neutral"\|"happy"}` | The robot's mood changed (shown by the eyes) |
 | ← server | `{"type":"busy"}` | Utterance rejected, the assistant is busy |
 | ← server | `{"type":"audio_start",...}`, binary PCM frames, `{"type":"audio_end"}` | Reply audio, sent at real-time pace (at most 0.4 s ahead) |
 

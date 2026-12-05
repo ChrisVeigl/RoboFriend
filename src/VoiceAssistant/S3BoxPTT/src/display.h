@@ -14,6 +14,16 @@ enum class Face : uint8_t {
     Busy,           // request rejected: angry red shake
 };
 
+// Robot mood, sent by the assistant ("mood" message). Shown by the eyes:
+//   Grumpy  cyan, inner upper lids pulled down
+//   Neutral light blue, plain open eyes
+//   Happy   light blue, raised cheeks and smile arcs beside the eyes
+enum class Mood : uint8_t {
+    Grumpy,
+    Neutral,
+    Happy,
+};
+
 struct UiStatus {
     // WiFi
     bool wifi_connected = false;
@@ -31,6 +41,7 @@ struct UiStatus {
 
     // Robot face
     Face face = Face::Idle;
+    Mood mood = Mood::Neutral;
     bool latched = false;                  // tap-started recording (tap again to send)
 };
 

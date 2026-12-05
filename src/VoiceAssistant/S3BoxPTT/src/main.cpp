@@ -313,6 +313,26 @@ static void send_hello()
     ws.sendTXT(text);
 }
 
+static Mood parse_mood(const char *mood)
+{
+    if (!strcmp(mood, "happy")) {
+        return Mood::Happy;
+    }
+    if (!strcmp(mood, "grumpy")) {
+        return Mood::Grumpy;
+    }
+    return Mood::Neutral;
+}
+
+static void set_mood(const char *mood)
+{
+    Serial.printf("[WS] Robot mood: %s\n", mood);
+
+    display_status_lock();
+    ui_status().mood = parse_mood(mood);
+    display_status_unlock();
+}
+
 static void handle_message(const uint8_t *payload, size_t length)
 {
     JsonDocument doc;
@@ -334,6 +354,10 @@ static void handle_message(const uint8_t *payload, size_t length)
         server_ready = true;
         Serial.println("[WS] Connected to the assistant. Hold the button to talk.");
 
+        if (doc["mood"].is<const char *>()) {
+            set_mood(doc["mood"]);
+        }
+
         display_status_lock();
         ui_status().server_connected = true;
         ui_status().server_attempts = 0;
@@ -353,6 +377,10 @@ static void handle_message(const uint8_t *payload, size_t length)
         }
 
         Serial.printf("[WS] Assistant state: %s\n", state);
+
+    } else if (!strcmp(type, "mood")) {
+
+        set_mood(doc["mood"] | "neutral");
 
     } else if (!strcmp(type, "busy")) {
 
