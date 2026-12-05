@@ -1,0 +1,259 @@
+# Teach-and-Repeat Indoor Navigation Robot (ESP32) v0.4
+
+A 2-wheel differential-drive robot that learns a route, remembers named locations on it, and later drives to them. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its pose at each location using wall features seen by the ToF sensor.
+
+**Sensors:** wheel encoders, MPU6050 (gyro heading), VL53L5CX (8x8 ToF).
+**Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
+
+> Status: the code passes a syntax check against Arduino stubs. The ToF algorithms and the web API (JSON responses, key / command / abort hand-over, settings) pass the host tests `algotest.cpp` and `webtest.cpp`, and the web page was run in a simulated browser against the recorded API responses. It has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
+
+## What is new in v0.4
+
+- **Web interface** with a live auto-scaling map, movement controls, training, marks, route driving, settings and an event log. The robot opens its own access point with a **captive portal**, or joins your local WiFi if credentials are given.
+- **Settings at runtime.** Speeds, safety distances, pose-correction options, ToF/motor orientation and WiFi are edited in the browser and stored in flash.
+- **Manual driving when idle** (web UI only), to put the robot on the homebase or move it between runs.
+- **UART motor control** as an alternative to PWM/DIR: set `UART_MOTOR_CONTROL` to `true` and the wheel speeds are sent to UART1 as `D <right> <left> <duration>` lines (see "Motor output").
+
+## What is new in v0.3
+
+1. **Manual override with rejoin.** While the robot drives a route, the numpad keys take over. Afterwards it finds its way back to the path.
+2. **Stairs / edge detection.** The ToF sensor measures the floor plane at start-up. Rays that miss the floor stop the robot.
+3. **Scan-based pose correction.** At each mark the robot sweeps ±90°, extracts wall lines with RANSAC, and stores them. On arrival it compares the live lines with the stored ones and corrects x, y and heading.
+
+> The path file format changed. An older path is ignored at boot; teach the route again.
+
+## Strategy
+
+- **Pose** (x, y, heading) comes from dead reckoning in a frame anchored at the homebase: distance from the wheel encoders, heading from the gyro.
+- **Route** is stored as breadcrumbs every 50 mm plus named marks (pose and id), saved in LittleFS.
+- **Replay** uses pure-pursuit path following. A mark that lies behind the robot is reached by turning around and following the route in reverse.
+- **ToF floor model.** At boot, RANSAC fits a plane through the 8x8 range points. That gives sensor height and tilt, so every zone can be turned into a point in the robot frame (forward, left, height above floor). It also decides which row order the sensor uses.
+- **Obstacles:** points between 30 mm and 400 mm above the floor inside the robot corridor. Stop and wait, resume when clear.
+- **Drop-offs:** a floor ray that lands more than 45 mm below floor level, or returns no echo where the floor was seen at start-up, is a drop-off. The robot stops while the last visible floor point is still at least 200 mm away.
+- **Scan correction:** see below.
+
+## Wiring
+
+All logic at 3.3 V. Common ground between ESP32, motor driver, sensors and encoders.
+
+| Function | ESP32 pin |
+|---|---|
+| I2C SDA (MPU6050 + VL53L5CX) | GPIO 21 |
+| I2C SCL | GPIO 22 |
+| VL53L5CX LPn | GPIO 19 |
+| Left motor PWM / DIR | GPIO 25 / GPIO 26 |
+| Right motor PWM / DIR | GPIO 32 / GPIO 33 |
+| Left encoder A / B | GPIO 34 / GPIO 35 |
+| Right encoder A / B | GPIO 36 / GPIO 39 |
+
+Notes:
+
+- GPIO 34, 35, 36, 39 are input-only and have **no internal pull-ups**. If your encoders are open-collector, add 10 k pull-ups to 3V3.
+- **Power the encoders from 3V3**, not 5 V.
+- The motor driver must accept a **PWM + DIR** interface. Drivers with two inputs per motor (IN1/IN2) need a change in `motorSet()`.
+- Hand-guided teaching requires a driver that coasts at PWM 0. If your motors brake, teach with the keys instead.
+
+### ToF mounting (important for stairs detection)
+
+- Mount the sensor at the front of the robot, at least 60 mm above the floor, **tilted down about 20-25°**. Then the lower rows see the floor between roughly 100 mm and 1 m ahead, and the upper rows see obstacles and walls.
+- Keep the ToF centred left/right and set `TOF_OFFSET_X_MM` to its distance in front of the wheel axle.
+- A sensor that looks horizontally cannot see stairs. The startup message `floor_not_fitted` means the floor was not visible; tilt the sensor down and run `floorcal`.
+- The robot cannot see behind itself. Reversing with key 2 is **not** protected against edges.
+
+## Motor output: PWM or serial motor controller
+
+By default the motors are driven with a PWM and a DIR pin each (see Wiring). If **`UART_MOTOR_CONTROL`** is `true`, no PWM/DIR pins are used. The robot sends the wheel speeds as text lines to **UART1** (9600 baud, 8N1) instead:
+
+```
+D <rightSpeed> <leftSpeed> <duration>
+```
+
+- Speeds are integers from -255 to 255 (the same scale as the PWM duty; 0 = stop). `duration` is the length of a step in ms; 0 means continuous movement.
+- `D 255 255 0` = continuous forward, `D 128 -128 0` = spin on the spot, `D 0 0 0` = stop.
+- **Enable it** in `platformio.ini` with `build_flags = -DUART_MOTOR_CONTROL=true`, or change the constant in `main.cpp`.
+- **Wiring:** ESP32 GPIO 17 (TX) to the controller's RX, common GND, 3.3 V logic. GPIO 16 is assigned as UART1 RX but not used. The PWM/DIR pins (25, 26, 32, 33) stay unused.
+- Everything else stays the same: encoders, wheel speed PI control, calibration and route following. The calibration measures the speed response per unit sent, so it works with the external controller as well.
+- **Settings in `main.cpp`** (all can be set with `-D` flags): `UART_MOTOR_TX_PIN`, `UART_MOTOR_RX_PIN`, `UART_MOTOR_BAUD`, `UART_MOTOR_EOL` (line end, default `\n`), `UART_MOTOR_SWAP_LR`, `UART_MOTOR_DURATION_MS`, `UART_MOTOR_MIN_INTERVAL_MS`, `UART_MOTOR_REFRESH_MS`.
+
+How the lines are sent:
+
+- A changed command goes out at most every 40 ms, because 9600 baud is slow (about 14 bytes per line). A **stop is sent at once**, at start-up, on STOP / abort, after a failed calibration and before a reboot.
+- An unchanged command is repeated as a keep-alive: every second in continuous mode, every half step in step mode.
+- Sending never blocks. If the UART buffer is full, the line is sent on the next control tick.
+- `motors` prints the mode, the last line sent and the number of lines.
+
+Things to check on your hardware:
+
+- **Left and right.** The first value is the **right** wheel, as specified. With this order `D 128 0` drives only the right wheel, which makes the robot curve to the **left**, and `D 128 -128` spins it counter-clockwise. If your controller or your labelling expects the other way round, set `UART_MOTOR_SWAP_LR` to `true`. A wheel that runs the wrong way is fixed with *Invert left / right motor* in the web settings; that works in UART mode too.
+- **Safety.** In continuous mode (`duration` 0) the controller keeps running the last command if the ESP32 crashes or loses power. If your controller stops by itself after each step, set a duration (for example 250 ms): the robot then repeats the command every 125 ms and the wheels stop within 250 ms when the messages stop. Do not use step mode if the controller **queues** steps; the queue would grow.
+
+## Web interface
+
+### Connecting
+
+1. **Access point (default).** Power on and join the WiFi network **`TeachBot`** (open by default). The captive portal opens the control page by itself (Android shows "Sign in to network"; iOS, macOS and Windows show their portal sheet). If nothing opens, go to **http://192.168.4.1**. Portal windows can be limited; the normal browser works best. If Android warns that the network has no internet, choose to stay connected.
+2. **Local WiFi.** Open Settings, enter the network name and password under *Network*, and press *Save & reboot*. (Or set `WIFI_STA_SSID` / `WIFI_STA_PASS` in `main.cpp`.) The robot tries to join for 12 s and then answers at **http://teachbot.local** or at the IP shown in the page header and in the serial console (`wifi`). If joining fails, it starts the access point instead. If the network disappears for 30 s later, the access point opens as well.
+3. **Security.** There is no login. Anyone who can reach the page can drive the robot. Set an access-point password (8+ characters) in Settings, and keep the STOP button / Esc key in mind.
+
+### Using it
+
+| Area | What it does |
+|---|---|
+| **Map** | Auto-fits path, marks, robot and scan points, with a metre grid. Blue = stored route, orange = route being recorded, dashed grey = stored route while training, grey line = trail of where the robot really drove, filled green circle = mark with a wall scan, hollow circle = mark without one, red ring = current target, arrow = robot. |
+| **Move** | Direction pad: hold a button to drive, release to stop. Keyboard: arrows or WASD, Q / E = arcs, Space = stop, Esc = STOP. While a route is running, driving takes over and the robot rejoins the path later (see above). |
+| **Training** | *Start new training*, *Set mark* (optional name), *Save route*, *Cancel*, *Retrain*. |
+| **Drive** | Pick a mark and press *Go*. *Rejoin path* continues after a manual detour. *I'm at this mark* tells the robot where it stands. |
+| **Settings** | See the table below. |
+| **Maintenance** | Motor test, calibration, floor fit, test scan, 1 m distance test with scale input, delete route, reboot. |
+| **Log** | Events from the robot: waiting, cliff, override, rejoin, relocalized, arrived and so on. |
+
+### Settings (stored in flash)
+
+| Group | Settings |
+|---|---|
+| Driving | cruise speed, manual speed, manual turn rate, look-ahead, auto-rejoin delay (0 = off) |
+| Safety | obstacle stop distance, robot half width, edge detection on/off, edge stop distance |
+| Pose correction | scan at marks, scan and correct on arrival, snap to mark as fallback |
+| Hardware | ToF distance in front of the axle, ToF column order, invert left / right motor |
+| Network | WiFi to join, WiFi password, access-point name and password (applied after a reboot) |
+
+Blank password fields keep the stored password; type `-` to clear it. Turning edge detection off removes the stairs protection.
+
+### How it works
+
+- The web server runs in **its own task**. It reads the robot state and queues requests (keys, commands, abort, settings). Only the main control loop executes them, so a slow browser can never delay the motor control or the obstacle and edge checks.
+- **Dead-man control:** the page repeats the held key every 250 ms. If the repeats stop (WiFi drop, closed tab), the robot stops after 0.7 s.
+- **STOP** (and Esc) is always accepted. Other commands are refused while the robot calibrates or scans.
+- The page asks `/api/state` four times a second. The route is only downloaded again when it changes.
+
+### API (for your own tools)
+
+| Request | Purpose |
+|---|---|
+| `GET /api/state?ev=N` | pose (cm / degrees), state, sensors, network, and the events after number N |
+| `GET /api/path` | route points (cm), marks, and the stored route while training |
+| `GET /api/scan` | points of the last scan sweep |
+| `GET /api/key?k=8` | movement key (the same keys as the serial console) |
+| `GET /api/cmd?c=goto kitchen` | any console command; `c=!` stops |
+| `GET`/`POST /api/settings` | read / change settings |
+| `GET /api/reboot` | reboot |
+
+## Setup
+
+1. Put this folder into a PlatformIO project (`platformio.ini` + `src/main.cpp`), build and upload.
+2. Open the serial monitor at 115200 baud and type `help`.
+3. Edit the constants at the top of `main.cpp`: `WHEEL_DIAMETER_MM`, `TICKS_PER_WHEEL_REV`, `ROBOT_HALF_WIDTH_MM`, `TOF_OFFSET_X_MM`.
+
+## First start, in this order
+
+1. **`test`**: both wheels forward for 1 s. If a wheel runs backwards, set `MOTOR_L_INVERT` / `MOTOR_R_INVERT`.
+2. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's PWM gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
+3. **`dist`**, then measure the real distance and send **`scale <mm>`**.
+4. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
+5. **`tof`**: shows the 8x8 frame and the active floor model (`fitted` or `fallback`).
+6. **`scan`**: the robot sweeps ±90° and prints the wall lines it finds. Stand in front of a straight wall: you should get a sharp line with many points. If walls look smeared or no line is found, flip `TOF_COL0_IS_LEFT`.
+
+## Teaching a route
+
+1. Put the robot on the homebase and type `teach`. The pose is reset to (0, 0, 0), the `home` mark is created and a **scan** is made (about 12 s; the robot rotates, keep the area clear).
+2. Move the robot by hand or with single keypresses (no Enter needed):
+
+   | Key | Action |
+   |---|---|
+   | 8 / 2 | forward / backward |
+   | 4 / 6 | spin left / right |
+   | 7 / 9 | arc left / right |
+   | 5 or space | stop |
+
+   Prefer arcs over spinning on the spot at corners; a spin does not change the stored positions.
+3. At each location: `mark kitchen`. The robot stops and makes a scan sweep, stores the wall lines, and prints `scan_stored` with the number of lines found.
+4. `save`.
+
+`retrain` adds another run that is averaged into the stored path. Place the **same number of marks in the same order**; names are filled in automatically. Existing scans are kept (a scan is only made for marks that have none).
+
+A mark with `scan_lines: 0` (see `list`) has no wall features. That happens in open space or with only round objects. Arrival there falls back to the plain pose snap.
+
+## Driving to locations
+
+- `goto kitchen` or `goto 2`. The robot assumes it starts at the homebase after power-up. After an interrupted trip, use `at <mark>`.
+- Events appear as JSON lines: `goto`, `waiting`, `resumed`, `override`, `rejoin`, `back_on_path`, `cliff`, `relocalized`, `refine_approach`, `arrived`, `aborted`.
+- `!` stops everything immediately.
+
+### Steering away and rejoining
+
+- While the robot drives (or waits), press a drive key (**8 2 4 6 7 9**). The autopilot hands over and you steer.
+- After you stop with **5** or space, the robot rejoins the path automatically after 3 s (`OVERRIDE_RESUME_MS`). Press **0** (or type `resume`) to rejoin at once.
+- If you pause with 5 or space before ever driving, it stays paused until you press 0.
+- Rejoining picks the nearest path point within 0.5 m behind and 4 m ahead of the last progress, turns towards it and drives there. If the nearest point is farther than 2 m, the robot aborts with `cannot_rejoin_too_far`.
+- The robot can only steer around things you can see. Obstacle and edge protection stay active during manual driving (forward only).
+
+### Stairs and edges
+
+- When a drop-off is detected while driving a route, the robot **stops** (`cliff`), enters manual mode, and does not move on its own. Back away or steer around with the keys, then press 0 to continue.
+- In teach mode and in manual mode, forward motion into an edge is blocked (`teach_blocked` / `override_blocked`).
+- A step *up* or a low object is treated as an obstacle (the robot waits), a step *down* as a drop-off.
+
+## Scan-based pose correction
+
+Dead reckoning drifts. The ToF sensor can see walls, which do not drift.
+
+1. **Teaching:** at each mark the robot sweeps ±90° at 0.4 rad/s using the gyro heading, so the 45° ToF field of view covers about 225°. For each ToF column it keeps the nearest wall-like point (above the floor), converts it to world coordinates with the current pose, and gets a 2D point cloud.
+2. **Features:** sequential RANSAC finds straight lines (walls) with at least 20 points and 0.5 m length. Each line is stored as normal angle and distance relative to the scan centre. Up to 6 lines per mark.
+3. **Replay:** after arriving and aligning, the robot repeats the sweep and extracts the live lines. Each live line is matched to a stored line (similar angle and distance). The heading correction is the weighted mean angle difference; the translation comes from a least-squares fit on the line distances.
+4. **Observability:** two non-parallel walls fix x, y and heading. One wall (or two parallel walls, as in a corridor) fixes heading and only the position component across the wall; the along-wall component stays unchanged.
+5. **Checks:** the correction is rejected (and the pose is simply snapped to the mark) if it is larger than 15° or 300 mm, or if the fit residual exceeds 40 mm.
+6. **Refinement:** if the correction shows the robot is more than 60 mm from the mark, it drives to the mark again (`refine_approach`) and re-aligns before reporting `arrived`.
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `help`, `status`, `list`, `tof`, `wifi`, `motors` | information |
+| `test`, `cal`, `dist`, `scale <mm>` | motor test and calibration |
+| `floorcal`, `scan` | ToF floor plane fit, test sweep |
+| `teach`, `retrain`, `mark [name]`, `save`, `cancel` | training |
+| `goto <name or id>`, `resume`, `at <name or id>`, `clear` | replay and maintenance |
+| `!` | emergency stop |
+
+## Tuning
+
+The speeds, safety distances, scan options and orientation flags marked in the web UI Settings can be changed there at runtime; their values in `main.cpp` (`DEF_*`) are only the factory defaults.
+
+| Constant | Effect |
+|---|---|
+| `WHEEL_KP`, `WHEEL_KI` | wheel speed PI gains |
+| `V_CRUISE_MM_S`, `V_MIN_MM_S`, `LOOKAHEAD_*` | speed and path-following tightness |
+| `OBST_STOP_MM`, `OBST_MIN_Z_MM`, `OBST_MAX_Z_MM` | obstacle distance and height band |
+| `CLIFF_DROP_MM`, `CLIFF_STOP_MM`, `CLIFF_MIN_ZONES` | edge detection sensitivity |
+| `OVERRIDE_RESUME_MS`, `REJOIN_*`, `FOLLOW_MAX_DEVIATION_MM` | manual override and rejoin |
+| `SCAN_HALF_RAD`, `SCAN_W` | sweep width and speed |
+| `LINE_TOL_MM`, `LINE_MIN_LEN_MM`, `MATCH_*`, `CORR_MAX_*` | line extraction, matching and acceptance limits |
+| `SCAN_AT_MARKS`, `SCAN_AT_ARRIVAL` | turn the scans off if you do not want the sweeps |
+
+## Limitations
+
+- **Edge detection needs a downward-tilted sensor.** Edges closer than the steepest floor ray (about 100 mm ahead) are not visible. The robot reacts at 200 mm, which leaves a margin. Very dark or glossy floors can give no echo and may cause false drop-off alarms; the check needs at least 2 zones and only counts zones that saw the floor at start-up.
+- **Thin obstacles** (chair legs, cables) can slip between the 8x8 zones. Glass and mirrors are not seen.
+- **Scan correction needs walls.** In open space, hallways of featureless shape, or with moving objects around the mark, no correction is made and the plain snap is used. People walking through the sweep can create false lines; the residual check rejects most of them.
+- **Sweeps cost time** (about 12 s per mark at teaching and at arrival). Set `SCAN_AT_ARRIVAL false` if you do not need it.
+- **No absolute reference.** Without a magnetometer, beacons or a map, the pose is relative to the homebase. Between marks the usual odometry drift remains (roughly 1-3 % of distance).
+- **IMU gaps:** reading a ToF frame blocks the I2C bus for about 25 ms. A second I2C bus (`Wire1`) for the MPU6050 would remove this.
+- **The wheel base and the gyro scale** are calibrated against each other. Gyro scale error (a few percent) is not corrected.
+
+## Host tests
+
+`algotest.cpp`, `webtest.cpp` and `test_stubs/` run parts of the firmware on a PC with stubs for the hardware and WiFi libraries:
+
+```
+g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ algotest.cpp -o algotest && ./algotest
+g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ webtest.cpp  -o webtest  && ./webtest
+```
+
+- **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), RANSAC wall extraction, and the pose correction (a known 5° / (-60, 40) mm error is recovered).
+- **`webtest`** calls the API handlers and writes their output to `/tmp/*.json`. It checks that keys, commands and STOP are only queued by the web task and executed by the main loop, that the dead-man timer stops the robot, that commands are refused while scanning, and that settings are validated. Validate the JSON files with any parser, for example `python3 -m json.tool /tmp/state.json`.
+- **`uarttest`** checks the lines written to UART1: field order (right, then left), value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a step duration:
+
+```
+g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src -x c++ uarttest.cpp -o uarttest && ./uarttest
+g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
+```

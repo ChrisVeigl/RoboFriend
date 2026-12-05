@@ -1,0 +1,2751 @@
+/*
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.4.0
+ *
+ * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
+ *
+ * Pose    : dead reckoning (odometry distance + gyro heading) in a frame anchored at the homebase.
+ * Route   : breadcrumbs (50 mm) + named marks. Replay = pure pursuit.
+ * ToF     : (1) floor plane is fitted with RANSAC at start-up -> sensor height/tilt known
+ *           (2) obstacles   = points above the floor inside the robot corridor -> stop and wait
+ *           (3) drop-offs   = floor rays that miss the floor (stairs, platform edge) -> stop
+ *           (4) pose fix    = at every mark the robot sweeps +-90 deg, builds a 2D scan, extracts
+ *                             wall lines with RANSAC and stores them. On arrival the live lines are
+ *                             matched to the stored ones and the pose (x, y, heading) is corrected.
+ * Manual  : while driving a route, the numpad keys take over; the robot rejoins the path afterwards.
+ *
+ * Web UI  : own access point with captive portal, or join a local WiFi (settings in the web UI).
+ *            Live map, movement, training, marks, settings. Runs in its own task.
+ *
+ * Motors  : PWM + DIR pins (default) or text commands on UART1 (UART_MOTOR_CONTROL).
+ *
+ * Wiring (see README.md):
+ *   I2C (MPU6050 + VL53L5CX) : SDA 21, SCL 22, LPn 19
+ *   Left  motor : PWM 25, DIR 26        Right motor : PWM 32, DIR 33
+ *   Left  encoder: A 34, B 35           Right encoder: A 36, B 39
+ *
+ * Serial commands (115200 baud): type "help".
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <math.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <strings.h>
+#include <LittleFS.h>
+#include <SparkFun_VL53L5CX_Library.h>
+#include <MPU6050.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ESPmDNS.h>
+#include "web_ui.h"
+#include "soc/gpio_struct.h"
+
+#define VERSION "0.4.0"
+
+// ============================================================================
+// CONFIGURATION
+// ============================================================================
+
+// ---- Pins (the PWM/DIR motor pins are not used when UART_MOTOR_CONTROL is true) ----
+#define SDA_PIN 21
+#define SCL_PIN 22
+#define LPN_PIN 19
+
+#define MOTOR_L_PWM_PIN 25
+#define MOTOR_L_DIR_PIN 26
+#define MOTOR_R_PWM_PIN 32
+#define MOTOR_R_DIR_PIN 33
+
+#define ENC_L_A_PIN 34
+#define ENC_L_B_PIN 35
+#define ENC_R_A_PIN 36
+#define ENC_R_B_PIN 39
+
+// ---- Drivetrain (adjust to your robot!) ----
+#define WHEEL_DIAMETER_MM    65.0f
+#define TICKS_PER_WHEEL_REV  1320.0f   // after x4 decoding, at the wheel (CPR * 4 * gear ratio)
+#define WHEEL_BASE_MM        150.0f    // initial guess, refined by "cal"
+#define DEF_MOTOR_L_INVERT       false     // flip if "test" drives the wheel backwards
+#define DEF_MOTOR_R_INVERT       false
+#define PWM_FREQ_HZ          20000
+#define PWM_BITS             8
+#define PWM_MAX              255
+
+// ---- Motor output: PWM + DIR pins (default) or a serial motor controller on UART1 ----
+// UART_MOTOR_CONTROL true : no PWM/DIR pins are used. The wheel speeds (-255..255, same scale as the PWM
+//                           duty) are sent to UART1 as text lines:  "D <rightSpeed> <leftSpeed> <duration>"
+//                           e.g. "D 255 255 0" = continuous forward, "D 0 0 0" = stop.
+// It can also be set in platformio.ini:  build_flags = -DUART_MOTOR_CONTROL=true
+#ifndef UART_MOTOR_CONTROL
+#define UART_MOTOR_CONTROL         false
+#endif
+#ifndef UART_MOTOR_BAUD
+#define UART_MOTOR_BAUD            9600
+#endif
+#ifndef UART_MOTOR_TX_PIN
+#define UART_MOTOR_TX_PIN          17      // ESP32 TX -> motor controller RX (common GND!)
+#endif
+#ifndef UART_MOTOR_RX_PIN
+#define UART_MOTOR_RX_PIN          16      // not used for control; UART1 needs a valid pin here (never GPIO 9/10)
+#endif
+#ifndef UART_MOTOR_EOL
+#define UART_MOTOR_EOL             "\n"    // line terminator
+#endif
+#ifndef UART_MOTOR_SWAP_LR
+#define UART_MOTOR_SWAP_LR         false   // true = send "<left> <right>" instead of "<right> <left>"
+#endif
+#ifndef UART_MOTOR_DURATION_MS
+#define UART_MOTOR_DURATION_MS     0       // 0 = continuous. >0 = step length in ms, re-sent every half step
+#endif
+#ifndef UART_MOTOR_MIN_INTERVAL_MS
+#define UART_MOTOR_MIN_INTERVAL_MS 40      // minimum time between two different commands (9600 baud is slow)
+#endif
+#ifndef UART_MOTOR_REFRESH_MS
+#define UART_MOTOR_REFRESH_MS      1000    // re-send an unchanged command this often (continuous mode)
+#endif
+
+// ---- I2C ----
+#define I2C_SPEED 400000   // MPU6050 limit
+
+// ---- IMU ----
+#define MPU_ADDR_PRIMARY    0x68
+#define MPU_ADDR_SECONDARY  0x69
+#define IMU_INTERVAL_US     5000
+#define GYRO_LSB_PER_DPS    65.5f
+#define ACCEL_LSB_PER_G     16384.0f
+#define MADGWICK_BETA       0.08f
+#define GYRO_CAL_SAMPLES    500
+#define GYRO_BIAS_ALPHA     0.002f     // bias re-estimation rate while the robot stands still
+
+// ---- ToF geometry ----
+#define DEF_TOF_COL0_IS_LEFT       true    // flip if "scan" shows smeared (non-straight) walls
+#define TOF_ROW0_IS_TOP        true    // initial guess; "floorcal" tests both and keeps the better fit
+#define TOF_FALLBACK_HEIGHT_MM 80.0f   // used only if the floor plane cannot be fitted
+#define TOF_FALLBACK_PITCH_DEG -20.0f  // (+ = tilted up)
+#define DEF_TOF_OFFSET_X_MM        70.0f   // ToF distance in front of the wheel-axle centre
+
+// ---- Obstacles ----
+#define DEF_ROBOT_HALF_WIDTH_MM   100.0f
+#define CORRIDOR_MARGIN_MM    30.0f
+#define FLOOR_TOL_MM          20.0f    // floor noise band (+3 % of range)
+#define OBST_MIN_Z_MM         30.0f    // points higher than this above the floor are obstacles
+#define OBST_MAX_Z_MM         400.0f   // ignore things above robot height
+#define DEF_OBST_STOP_MM          250.0f
+#define OBST_REACTION_S       0.4f
+#define OBST_HYST_MM          80.0f
+#define TOF_STALE_MS          600
+
+// ---- Cliff / stairs ----
+#define CLIFF_DROP_MM         45.0f    // a ray that lands lower than this below the floor = drop-off
+#define DEF_CLIFF_STOP_MM         200.0f   // stop if the last visible floor point is closer than this
+#define CLIFF_HYST_MM         60.0f
+#define CLIFF_MIN_ZONES       2        // zones needed to confirm a drop-off
+#define CLIFF_LOOK_MM         1200.0f  // "no return" zones count only if the floor would be this close
+
+// ---- Control ----
+#define CONTROL_PERIOD_MS   20
+#define WHEEL_KP            0.4f       // PWM per mm/s
+#define WHEEL_KI            1.5f
+#define WHEEL_INTEG_MAX     40.0f
+#define STALL_TIME_S        1.5f
+#define ACC_V               300.0f     // mm/s^2
+#define ACC_V_DECEL         600.0f
+#define ACC_W               4.0f       // rad/s^2
+#define ACC_W_DECEL         8.0f
+
+// ---- Navigation ----
+#define PATH_SPACING_MM     50.0f
+#define DEF_V_CRUISE_MM_S       150.0f
+#define V_MIN_MM_S          60.0f
+#define W_MAX               1.8f
+#define DEF_LOOKAHEAD_MIN_MM    150.0f
+#define LOOKAHEAD_MAX_MM    350.0f
+#define LOOKAHEAD_GAIN      1.0f
+#define ROT_ENTER_RAD       (60.0f * DEG_TO_RAD)
+#define ROT_EXIT_RAD        (15.0f * DEG_TO_RAD)
+#define ROT_MIN_W           0.5f
+#define ROT_MAX_W           1.5f
+#define ROT_KP              2.0f
+#define ARRIVE_TOL_MM       40.0f
+#define ALIGN_TOL_RAD       (4.0f * DEG_TO_RAD)
+#define DEF_SNAP_POSE_TO_MARK   true       // fallback on arrival if no scan correction was possible
+#define DEF_V_TELEOP            120.0f
+#define DEF_W_TELEOP            1.0f
+
+// ---- Manual override / rejoin ----
+#define DEF_OVERRIDE_RESUME_MS      3000   // auto-resume this long after you stop (only if you drove)
+#define REJOIN_BACK_PTS         10     // path points behind progress that may be rejoined (0.5 m)
+#define REJOIN_WINDOW_PTS       80     // path points ahead that may be rejoined (4 m)
+#define REJOIN_MAX_DIST_MM      2000.0f
+#define FOLLOW_MAX_DEVIATION_MM 600.0f // abort if the robot is this far off the path (not rejoining)
+
+// ---- Scan-based pose correction at marks ----
+#define DEF_SCAN_AT_MARKS       true       // sweep + store wall lines whenever a mark is placed
+#define DEF_SCAN_AT_ARRIVAL     true       // sweep + correct the pose on arrival
+#define SCAN_HALF_RAD       (90.0f * DEG_TO_RAD)
+#define SCAN_W              0.4f       // rad/s during the measuring leg
+#define SCAN_MAX_PTS        2000
+#define STRUCT_MIN_Z_MM     40.0f      // wall points: above the floor ...
+#define STRUCT_MAX_Z_MM     1200.0f    // ... and below this
+#define STRUCT_MIN_R_MM     150.0f
+#define STRUCT_MAX_R_MM     2500.0f
+#define MAX_LINES           6
+#define RANSAC_ITERS        150
+#define LINE_TOL_MM         25.0f
+#define LINE_MIN_PTS        20
+#define LINE_MIN_LEN_MM     500.0f
+#define MATCH_ANGLE_RAD     (20.0f * DEG_TO_RAD)
+#define MATCH_DIST_MM       400.0f
+#define CORR_MAX_TRANS_MM   300.0f
+#define CORR_MAX_ROT_RAD    (15.0f * DEG_TO_RAD)
+#define CORR_MAX_RMS_MM     40.0f
+#define ARRIVE_REFINE_MM    60.0f      // after a correction, re-approach if still this far from the mark
+
+// ---- Web interface / WiFi (defaults; changeable in the web UI and stored in flash) ----
+#define WIFI_STA_SSID ""            // local WiFi to join; empty = start the access point
+#define WIFI_STA_PASS ""
+#define WIFI_AP_SSID  "TeachBot"    // access point name (captive portal)
+#define WIFI_AP_PASS  ""            // empty = open network; 8+ characters = WPA2
+
+// ---- Storage ----
+#define MAX_POINTS 1500                // 75 m at 50 mm spacing
+#define MAX_MARKS  16
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+struct Pose { float x, y, th; };                       // mm, mm, rad (th unwrapped)
+struct Pt   { float x, y; };
+struct Line { float th, rho, len; uint16_t n; };       // n.x = rho (relative to the scan centre), rho >= 0
+struct Mark {
+  char     name[16];
+  uint16_t idx;
+  float    x, y, th;
+  float    cx, cy;                                     // scan centre (training frame)
+  uint8_t  nLines;
+  Line     lines[MAX_LINES];
+};
+
+struct PathData {
+  uint32_t magic;
+  uint16_t nPts;
+  uint8_t  nMarks;
+  uint8_t  runs;
+  Pt       pts[MAX_POINTS];
+  Mark     marks[MAX_MARKS];
+};
+#define PATH_MAGIC 0x50415449
+
+struct Params {
+  uint32_t magic;
+  float    mmPerTick[2];
+  float    wheelBase;
+  float    k[2];
+  float    db[2];
+  int8_t   encSign[2];
+  int8_t   yawSign;
+  uint8_t  calibrated;
+};
+#define PARAMS_MAGIC 0x52424F54
+
+struct FloorModel {
+  bool     fitted;
+  bool     row0Top;
+  float    n[3];          // unit normal of the floor, sensor frame, pointing up
+  float    h0;            // sensor height above the floor (mm)
+  float    xh[3], yh[3];  // robot-frame axes (forward, left) in the sensor frame
+  uint64_t floorMask;     // zones that saw the floor during calibration
+};
+
+struct Settings {
+  uint32_t magic;
+  float    vCruise, vTeleop, wTeleop, lookahead, obstStop, cliffStop, halfWidth, tofOffsetX;
+  uint16_t resumeMs;
+  uint8_t  cliffOn, col0Left, scanMarks, scanArrival, snap, motorInvL, motorInvR;
+  char     staSsid[33], staPass[65], apSsid[33], apPass[65];
+};
+#define SETTINGS_MAGIC 0x53455435
+
+enum State { ST_IDLE, ST_TEACH, ST_FOLLOW, ST_ALIGN, ST_OVERRIDE, ST_SCAN, ST_CAL, ST_MANUAL };
+static const char* STATE_NAMES[] = {"IDLE", "TEACH", "FOLLOW", "ALIGN", "OVERRIDE", "SCAN", "CAL", "MANUAL"};
+
+struct Debounce { float hist[5]; int n; bool active; };
+
+// ============================================================================
+// GLOBALS
+// ============================================================================
+
+static Params   P;
+static PathData path;     // active trained path
+static PathData rec;      // recording buffer
+static bool     recMerge = false;
+
+static Pose     pose = {0, 0, 0};
+static float    yawRef = 0;
+static int32_t  lastTicks[2] = {0, 0};
+static float    vMeas[2] = {0, 0};
+static float    tgt[2]   = {0, 0};
+static float    cmdV = 0, cmdW = 0, rampV = 0, rampW = 0;
+static float    teleV = 0, teleW = 0;
+static bool     openLoop = false;
+static float    olPwm[2] = {0, 0};
+static float    integ[2] = {0, 0};
+static float    stallT[2] = {0, 0};
+static bool     stalled = false;
+static float    stillTime = 0;
+static float    lastDistTest = 0;
+
+static State    state = ST_IDLE;
+static int      curIdx = 0;
+static int      navMark = -1, navTarget = 0, navDir = 0;
+static bool     rotating = false;
+static bool     waitingPrinted = false;
+static bool     rejoining = false;
+static bool     arrivalScanned = false, arrivalCorrected = false;
+
+// Manual override
+static bool     overrideMoved = false;
+static uint32_t autoResumeAt = 0;
+
+// Obstacle / cliff state (control side)
+static Debounce dbObst  = {{9999, 9999, 9999, 9999, 9999}, 0, false};
+static Debounce dbCliff = {{9999, 9999, 9999, 9999, 9999}, 0, false};
+static uint32_t tofSeqSeen = 0;
+static bool     tofStale = true;
+
+// Sensors
+SparkFun_VL53L5CX sensor;
+VL53L5CX_ResultsData measurementData;
+MPU6050 imu(MPU_ADDR_PRIMARY);
+static bool imuAvailable = false;
+static bool tofAvailable = false;
+
+// Shared between sensor task (core 0) and control loop (core 1), protected by g_mux
+static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile float    g_yaw = 0;            // unwrapped gyro yaw (rad), sensor frame
+static volatile bool     g_robotStill = false;
+static volatile float    g_tofMinMm = 9999;    // nearest obstacle ahead (forward distance)
+static volatile float    g_cliffMm = 9999;     // nearest drop-off ahead (distance of last visible floor)
+static volatile float    g_tofYaw = 0;         // gyro yaw at the time of the last ToF frame
+static volatile uint32_t g_tofSeq = 0;
+static volatile uint32_t g_tofLastMs = 0;
+static volatile uint16_t g_tofSnap[64];
+static volatile uint8_t  g_tofSt[64];
+static FloorModel        fm;                   // written by control side, copied by sensor task
+
+// IMU filter state (sensor task only)
+static float gyroBiasX = 0, gyroBiasY = 0, gyroBiasZ = 0;
+static float quatW = 1, quatX = 0, quatY = 0, quatZ = 0;
+static unsigned long lastImuUs = 0;
+static float prevYaw = 0, yawAccum = 0;
+
+// Scan buffer
+static Pt       scanPts[SCAN_MAX_PTS];
+static int      scanN = 0;
+static uint32_t scanSeqSeen = 0;
+
+// Runtime settings: defaults come from the DEF_* constants above, editable in the web UI
+static Settings cfg;
+#define V_CRUISE_MM_S       (cfg.vCruise)
+#define V_TELEOP            (cfg.vTeleop)
+#define W_TELEOP            (cfg.wTeleop)
+#define LOOKAHEAD_MIN_MM    (cfg.lookahead)
+#define OBST_STOP_MM        (cfg.obstStop)
+#define CLIFF_STOP_MM       (cfg.cliffStop)
+#define ROBOT_HALF_WIDTH_MM (cfg.halfWidth)
+#define TOF_OFFSET_X_MM     (cfg.tofOffsetX)
+#define OVERRIDE_RESUME_MS  (cfg.resumeMs)
+#define SCAN_AT_MARKS       (cfg.scanMarks)
+#define SCAN_AT_ARRIVAL     (cfg.scanArrival)
+#define SNAP_POSE_TO_MARK   (cfg.snap)
+#define TOF_COL0_IS_LEFT    (cfg.col0Left)
+
+// Event log (the web UI shows it)
+#define EV_N   24
+#define EV_LEN 200
+static char evBuf[EV_N][EV_LEN];
+static volatile uint32_t evSeq = 0;
+
+// Versions of the data the web UI caches
+static uint32_t pathVer = 1, scanVer = 0;
+
+// Hand-over between the web task and the control loop (the web task never runs control logic)
+static volatile int  g_busyDepth = 0;
+static volatile bool g_abortReq = false;
+static volatile char g_pendingKey = 0;
+static char          pendingCmd[96];
+static volatile bool pendingHas = false;
+static volatile bool g_settingsDirty = false;
+static volatile bool g_rebootReq = false;
+static uint32_t      g_rebootAt = 0;
+static uint32_t      webKeyDeadline = 0;
+static uint32_t      manualIdleSince = 0;
+
+static void printWifi();
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+static void logPush(const char* s) {
+  uint32_t n = evSeq;
+  strncpy(evBuf[n % EV_N], s, EV_LEN - 1);
+  evBuf[n % EV_N][EV_LEN - 1] = 0;
+  evSeq = n + 1;
+}
+
+static void emit(const char* fmt, ...) {
+  char buf[300];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  Serial.println(buf);
+  logPush(buf);
+}
+
+static inline float wrapPi(float a) {
+  while (a > PI) a -= TWO_PI;
+  while (a < -PI) a += TWO_PI;
+  return a;
+}
+static inline float hyp(float dx, float dy) { return sqrtf(dx * dx + dy * dy); }
+static inline float dist2(float x1, float y1, float x2, float y2) {
+  float dx = x1 - x2, dy = y1 - y2;
+  return dx * dx + dy * dy;
+}
+static inline float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+static bool saveBlob(const char* fn, const void* d, size_t n) {
+  File f = LittleFS.open(fn, "w");
+  if (!f) return false;
+  size_t w = f.write((const uint8_t*)d, n);
+  f.close();
+  return w == n;
+}
+static bool loadBlob(const char* fn, void* d, size_t n) {
+  File f = LittleFS.open(fn, "r");
+  if (!f) return false;
+  if ((size_t)f.size() != n) { f.close(); return false; }
+  size_t r = f.read((uint8_t*)d, n);
+  f.close();
+  return r == n;
+}
+
+static void paramsDefaults() {
+  memset(&P, 0, sizeof(P));
+  P.magic = PARAMS_MAGIC;
+  float mm = PI * WHEEL_DIAMETER_MM / TICKS_PER_WHEEL_REV;
+  P.mmPerTick[0] = P.mmPerTick[1] = mm;
+  P.wheelBase = WHEEL_BASE_MM;
+  P.k[0] = P.k[1] = 8.0f;
+  P.db[0] = P.db[1] = 35.0f;
+  P.encSign[0] = P.encSign[1] = 1;
+  P.yawSign = 1;
+  P.calibrated = 0;
+}
+
+static void settingsDefaults() {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = SETTINGS_MAGIC;
+  cfg.vCruise = DEF_V_CRUISE_MM_S;
+  cfg.vTeleop = DEF_V_TELEOP;
+  cfg.wTeleop = DEF_W_TELEOP;
+  cfg.lookahead = DEF_LOOKAHEAD_MIN_MM;
+  cfg.obstStop = DEF_OBST_STOP_MM;
+  cfg.cliffStop = DEF_CLIFF_STOP_MM;
+  cfg.halfWidth = DEF_ROBOT_HALF_WIDTH_MM;
+  cfg.tofOffsetX = DEF_TOF_OFFSET_X_MM;
+  cfg.resumeMs = DEF_OVERRIDE_RESUME_MS;
+  cfg.cliffOn = 1;
+  cfg.col0Left = DEF_TOF_COL0_IS_LEFT ? 1 : 0;
+  cfg.scanMarks = DEF_SCAN_AT_MARKS ? 1 : 0;
+  cfg.scanArrival = DEF_SCAN_AT_ARRIVAL ? 1 : 0;
+  cfg.snap = DEF_SNAP_POSE_TO_MARK ? 1 : 0;
+  cfg.motorInvL = DEF_MOTOR_L_INVERT ? 1 : 0;
+  cfg.motorInvR = DEF_MOTOR_R_INVERT ? 1 : 0;
+  strncpy(cfg.staSsid, WIFI_STA_SSID, sizeof(cfg.staSsid) - 1);
+  strncpy(cfg.staPass, WIFI_STA_PASS, sizeof(cfg.staPass) - 1);
+  strncpy(cfg.apSsid, WIFI_AP_SSID, sizeof(cfg.apSsid) - 1);
+  strncpy(cfg.apPass, WIFI_AP_PASS, sizeof(cfg.apPass) - 1);
+}
+
+static void loadSettings() {
+  settingsDefaults();
+  Settings t;
+  if (loadBlob("/settings.bin", &t, sizeof(t)) && t.magic == SETTINGS_MAGIC) {
+    t.staSsid[sizeof(t.staSsid) - 1] = 0; t.staPass[sizeof(t.staPass) - 1] = 0;
+    t.apSsid[sizeof(t.apSsid) - 1] = 0;   t.apPass[sizeof(t.apPass) - 1] = 0;
+    cfg = t;
+  }
+}
+
+static void saveSettings() {
+  if (!saveBlob("/settings.bin", &cfg, sizeof(cfg))) emit("{\"error\":\"settings_save_failed\"}");
+}
+
+// ============================================================================
+// MOTORS: PWM + DIR pins, or a serial motor controller (UART_MOTOR_CONTROL)
+//   motorSet(i, v)   sets wheel i (0 = left, 1 = right) to -255..255
+//   motorsFlush()    applies the values (UART mode: sends the line; PWM mode: already applied)
+//   motorsStop()     stops both wheels immediately
+// ============================================================================
+
+#if !UART_MOTOR_CONTROL
+
+static const uint8_t PWM_PIN[2] = {MOTOR_L_PWM_PIN, MOTOR_R_PWM_PIN};
+static const uint8_t DIR_PIN[2] = {MOTOR_L_DIR_PIN, MOTOR_R_DIR_PIN};
+
+static void pwmInit(int i) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(PWM_PIN[i], PWM_FREQ_HZ, PWM_BITS);
+#else
+  ledcSetup(i, PWM_FREQ_HZ, PWM_BITS);
+  ledcAttachPin(PWM_PIN[i], i);
+#endif
+}
+static void pwmWrite(int i, uint32_t duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PWM_PIN[i], duty);
+#else
+  ledcWrite(i, duty);
+#endif
+}
+
+static void motorSet(int i, float pwm) {
+  if (pwm > PWM_MAX) pwm = PWM_MAX;
+  if (pwm < -PWM_MAX) pwm = -PWM_MAX;
+  bool fwd = pwm >= 0;
+  bool inv = (i == 0) ? (cfg.motorInvL != 0) : (cfg.motorInvR != 0);
+  digitalWrite(DIR_PIN[i], (fwd != inv) ? HIGH : LOW);
+  pwmWrite(i, (uint32_t)fabsf(pwm));
+}
+
+static void motorsBegin() {
+  for (int i = 0; i < 2; i++) {
+    pinMode(DIR_PIN[i], OUTPUT);
+    pwmInit(i);
+    motorSet(i, 0);
+  }
+}
+static void motorsFlush(bool force) { (void)force; }
+static void motorsStop() { motorSet(0, 0); motorSet(1, 0); }
+static void printMotors() { emit("{\"motors\":\"pwm\"}"); }
+
+#else  // ---------------- UART motor controller ----------------
+
+static int      uartCmd[2]  = {0, 0};      // wanted speed per wheel (0 = left, 1 = right), -255..255
+static int      uartSent[2] = {0, 0};      // what the controller was last told
+static bool     uartEverSent = false;
+static uint32_t uartLastMs = 0;
+static uint32_t uartCount = 0;
+static char     uartLast[40] = "";
+
+static void motorSet(int i, float v) {
+  if (v > PWM_MAX) v = PWM_MAX;
+  if (v < -PWM_MAX) v = -PWM_MAX;
+  bool inv = (i == 0) ? (cfg.motorInvL != 0) : (cfg.motorInvR != 0);
+  int s = (int)lroundf(v);
+  uartCmd[i] = inv ? -s : s;
+}
+
+// Sends "D <right> <left> <duration>" when needed. Never blocks: if the UART buffer is full it retries next tick.
+//  - a changed command is sent at most every UART_MOTOR_MIN_INTERVAL_MS, but a stop is sent at once
+//  - an unchanged command is re-sent as a keep-alive (every half step, or UART_MOTOR_REFRESH_MS if continuous)
+static void motorsFlush(bool force) {
+  uint32_t now = millis();
+  bool changed = !uartEverSent || uartCmd[0] != uartSent[0] || uartCmd[1] != uartSent[1];
+  bool stop = (uartCmd[0] == 0 && uartCmd[1] == 0);
+  if (changed) {
+    if (!(force || stop || now - uartLastMs >= UART_MOTOR_MIN_INTERVAL_MS)) return;
+  } else {
+    if (UART_MOTOR_DURATION_MS > 0 && stop) return;                 // nothing moving: nothing to keep alive
+    uint32_t refresh = (UART_MOTOR_DURATION_MS > 0) ? UART_MOTOR_DURATION_MS / 2 : UART_MOTOR_REFRESH_MS;
+    if (now - uartLastMs < refresh) return;
+  }
+  int right = UART_MOTOR_SWAP_LR ? uartCmd[0] : uartCmd[1];
+  int left  = UART_MOTOR_SWAP_LR ? uartCmd[1] : uartCmd[0];
+  char buf[40];
+  int n = snprintf(buf, sizeof(buf), "D %d %d %d" UART_MOTOR_EOL, right, left, (int)UART_MOTOR_DURATION_MS);
+  if (n <= 0 || Serial1.availableForWrite() < n) return;
+  Serial1.write((const uint8_t*)buf, (size_t)n);
+  uartSent[0] = uartCmd[0]; uartSent[1] = uartCmd[1];
+  uartEverSent = true;
+  uartLastMs = now;
+  uartCount++;
+  snprintf(uartLast, sizeof(uartLast), "D %d %d %d", right, left, (int)UART_MOTOR_DURATION_MS);
+}
+
+static void motorsBegin() {
+  Serial1.begin(UART_MOTOR_BAUD, SERIAL_8N1, UART_MOTOR_RX_PIN, UART_MOTOR_TX_PIN);
+  uartCmd[0] = uartCmd[1] = 0;
+  motorsFlush(true);                                               // "D 0 0 0"
+}
+static void motorsStop() { uartCmd[0] = uartCmd[1] = 0; motorsFlush(true); }
+static void printMotors() {
+  emit("{\"motors\":\"uart\",\"baud\":%d,\"tx_pin\":%d,\"last\":\"%s\",\"sent\":%lu,\"duration_ms\":%d}",
+       (int)UART_MOTOR_BAUD, (int)UART_MOTOR_TX_PIN, uartLast, (unsigned long)uartCount, (int)UART_MOTOR_DURATION_MS);
+}
+
+#endif
+
+// ============================================================================
+// ENCODERS (x4 quadrature, interrupt based)
+// ============================================================================
+
+struct Enc { volatile int32_t count; volatile uint8_t prev; uint8_t pinA, pinB; };
+static Enc enc[2] = {{0, 0, ENC_L_A_PIN, ENC_L_B_PIN}, {0, 0, ENC_R_A_PIN, ENC_R_B_PIN}};
+
+static const int8_t QEM[16] = {0, 1, -1, 0,  -1, 0, 0, 1,  1, 0, 0, -1,  0, -1, 1, 0};
+
+static inline uint8_t IRAM_ATTR fastRead(uint8_t pin) {
+  return pin < 32 ? ((GPIO.in >> pin) & 1) : ((GPIO.in1.val >> (pin - 32)) & 1);
+}
+
+static void IRAM_ATTR encISR(void* arg) {
+  Enc* e = (Enc*)arg;
+  uint8_t s = (fastRead(e->pinA) << 1) | fastRead(e->pinB);
+  e->count += QEM[(e->prev << 2) | s];
+  e->prev = s;
+}
+
+static void encodersInit() {
+  for (int i = 0; i < 2; i++) {
+    pinMode(enc[i].pinA, INPUT);
+    pinMode(enc[i].pinB, INPUT);
+    enc[i].prev = (fastRead(enc[i].pinA) << 1) | fastRead(enc[i].pinB);
+    attachInterruptArg(digitalPinToInterrupt(enc[i].pinA), encISR, &enc[i], CHANGE);
+    attachInterruptArg(digitalPinToInterrupt(enc[i].pinB), encISR, &enc[i], CHANGE);
+  }
+}
+
+static inline int32_t ticks(int i) { return (int32_t)P.encSign[i] * enc[i].count; }
+
+// ============================================================================
+// IMU: Madgwick 6-axis filter (axis remap verified on the hardware)
+// ============================================================================
+
+static void madgwickUpdateIMU(float gx, float gy, float gz,
+                              float ax, float ay, float az, float dt) {
+  float q0 = quatW, q1 = quatX, q2 = quatY, q3 = quatZ;
+  float recipNorm, s0, s1, s2, s3;
+  float qDot1, qDot2, qDot3, qDot4;
+  float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2, _8q1, _8q2;
+  float q0q0, q1q1, q2q2, q3q3;
+
+  qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
+  qDot2 = 0.5f * ( q0 * gx + q2 * gz - q3 * gy);
+  qDot3 = 0.5f * ( q0 * gy - q1 * gz + q3 * gx);
+  qDot4 = 0.5f * ( q0 * gz + q1 * gy - q2 * gx);
+
+  if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
+    recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
+    ax *= recipNorm; ay *= recipNorm; az *= recipNorm;
+
+    _2q0 = 2.0f * q0; _2q1 = 2.0f * q1; _2q2 = 2.0f * q2; _2q3 = 2.0f * q3;
+    _4q0 = 4.0f * q0; _4q1 = 4.0f * q1; _4q2 = 4.0f * q2;
+    _8q1 = 8.0f * q1; _8q2 = 8.0f * q2;
+    q0q0 = q0 * q0; q1q1 = q1 * q1; q2q2 = q2 * q2; q3q3 = q3 * q3;
+
+    s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
+    s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
+    s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
+    s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
+
+    recipNorm = 1.0f / sqrtf(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
+    s0 *= recipNorm; s1 *= recipNorm; s2 *= recipNorm; s3 *= recipNorm;
+
+    qDot1 -= MADGWICK_BETA * s0;
+    qDot2 -= MADGWICK_BETA * s1;
+    qDot3 -= MADGWICK_BETA * s2;
+    qDot4 -= MADGWICK_BETA * s3;
+  }
+
+  q0 += qDot1 * dt; q1 += qDot2 * dt; q2 += qDot3 * dt; q3 += qDot4 * dt;
+  recipNorm = 1.0f / sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+  quatW = q0 * recipNorm; quatX = q1 * recipNorm; quatY = q2 * recipNorm; quatZ = q3 * recipNorm;
+}
+
+static void calibrateGyro() {
+  long sx = 0, sy = 0, sz = 0;
+  int16_t ax, ay, az, gx, gy, gz;
+  for (int i = 0; i < GYRO_CAL_SAMPLES; i++) {
+    imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+    sx += gx; sy += gy; sz += gz;
+    delay(2);
+  }
+  gyroBiasX = (float)sx / GYRO_CAL_SAMPLES;
+  gyroBiasY = (float)sy / GYRO_CAL_SAMPLES;
+  gyroBiasZ = (float)sz / GYRO_CAL_SAMPLES;
+}
+
+static void initQuaternionFromAccel() {
+  int16_t ax, ay, az, gx, gy, gz;
+  imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+  // Axis remap (same as in updateImu): x' = -ay, y' = ax, z' = az
+  float fax = -ay / ACCEL_LSB_PER_G;
+  float fay = ax / ACCEL_LSB_PER_G;
+  float faz = az / ACCEL_LSB_PER_G;
+  float roll  = atan2f(fay, faz);
+  float pitch = atan2f(-fax, sqrtf(fay * fay + faz * faz));
+  float cr = cosf(roll * 0.5f),  sr = sinf(roll * 0.5f);
+  float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
+  quatW = cr * cp; quatX = sr * cp; quatY = cr * sp; quatZ = -sr * sp;
+}
+
+static float quatYaw() {
+  return atan2f(2.0f * (quatW * quatZ + quatX * quatY),
+                1.0f - 2.0f * (quatY * quatY + quatZ * quatZ));
+}
+
+static void updateImu() {
+  unsigned long now = micros();
+  if ((now - lastImuUs) < IMU_INTERVAL_US) return;
+  float dt = (now - lastImuUs) * 1e-6f;
+  lastImuUs = now;
+  if (dt > 0.1f) dt = 0.1f;
+
+  int16_t ax, ay, az, gx, gy, gz;
+  imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+
+  // Zero-velocity update: re-estimate gyro bias while the robot stands still
+  if (g_robotStill) {
+    gyroBiasX += GYRO_BIAS_ALPHA * ((float)gx - gyroBiasX);
+    gyroBiasY += GYRO_BIAS_ALPHA * ((float)gy - gyroBiasY);
+    gyroBiasZ += GYRO_BIAS_ALPHA * ((float)gz - gyroBiasZ);
+  }
+
+  const float degToRad = 0.01745329252f;
+  float gxr = ((float)gx - gyroBiasX) / GYRO_LSB_PER_DPS * degToRad;
+  float gyr = ((float)gy - gyroBiasY) / GYRO_LSB_PER_DPS * degToRad;
+  float gzr = ((float)gz - gyroBiasZ) / GYRO_LSB_PER_DPS * degToRad;
+  float axf = ax / ACCEL_LSB_PER_G;
+  float ayf = ay / ACCEL_LSB_PER_G;
+  float azf = az / ACCEL_LSB_PER_G;
+
+  // Axis remap: -90 degree rotation about Z (x' = -y, y' = x, z' = z)
+  madgwickUpdateIMU(-gyr, gxr, gzr,
+                    -ayf, axf, azf,
+                    dt);
+
+  float y = quatYaw();
+  float d = wrapPi(y - prevYaw);
+  prevYaw = y;
+  yawAccum += d;
+  g_yaw = yawAccum;
+}
+
+// ============================================================================
+// ToF GEOMETRY: zone rays, floor plane, robot frame
+// ============================================================================
+
+// Unit ray of zone (r, c) in the sensor frame: x forward, y left, z up
+static void zoneDir(int r, int c, bool row0Top, float* d) {
+  const float step = 5.625f * DEG_TO_RAD;
+  float az = (TOF_COL0_IS_LEFT ? (3.5f - c) : (c - 3.5f)) * step;
+  float el = (row0Top ? (3.5f - r) : (r - 3.5f)) * step;
+  d[0] = cosf(el) * cosf(az);
+  d[1] = cosf(el) * sinf(az);
+  d[2] = sinf(el);
+}
+
+// Robot-frame basis from the floor normal: xh = forward along the floor, yh = left
+static void floorBasis(FloorModel& m) {
+  float k = m.n[0];                                   // ex . n
+  float x[3] = {1.0f - k * m.n[0], -k * m.n[1], -k * m.n[2]};
+  float l = sqrtf(dot3(x, x));
+  if (l < 1e-3f) { x[0] = 1; x[1] = 0; x[2] = 0; l = 1; }
+  for (int i = 0; i < 3; i++) m.xh[i] = x[i] / l;
+  m.yh[0] = m.n[1] * m.xh[2] - m.n[2] * m.xh[1];      // n x xh
+  m.yh[1] = m.n[2] * m.xh[0] - m.n[0] * m.xh[2];
+  m.yh[2] = m.n[0] * m.xh[1] - m.n[1] * m.xh[0];
+}
+
+static void floorStore(const FloorModel& m) {
+  portENTER_CRITICAL(&g_mux);
+  fm = m;
+  portEXIT_CRITICAL(&g_mux);
+}
+
+static void floorFallback() {
+  FloorModel m;
+  memset(&m, 0, sizeof(m));
+  float p = TOF_FALLBACK_PITCH_DEG * DEG_TO_RAD;
+  m.n[0] = sinf(p); m.n[1] = 0; m.n[2] = cosf(p);
+  m.h0 = TOF_FALLBACK_HEIGHT_MM;
+  m.row0Top = TOF_ROW0_IS_TOP;
+  m.fitted = false;
+  m.floorMask = 0;
+  floorBasis(m);
+  floorStore(m);
+}
+
+// Point of zone (r,c) at range d, in the robot frame (x forward, y left, z above floor)
+static inline void zoneRobot(const FloorModel& m, int r, int c, float d,
+                             float& xr, float& yr, float& zr) {
+  float dir[3];
+  zoneDir(r, c, m.row0Top, dir);
+  xr = d * dot3(m.xh, dir);
+  yr = d * dot3(m.yh, dir);
+  zr = d * dot3(m.n, dir) + m.h0;
+}
+
+static bool solve3(const double A[3][3], const double b[3], double x[3]) {
+  double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1])
+             - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
+             + A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+  if (fabs(det) < 1e-6) return false;
+  double d0 = b[0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1])
+            - A[0][1] * (b[1] * A[2][2] - A[1][2] * b[2])
+            + A[0][2] * (b[1] * A[2][1] - A[1][1] * b[2]);
+  double d1 = A[0][0] * (b[1] * A[2][2] - A[1][2] * b[2])
+            - b[0] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
+            + A[0][2] * (A[1][0] * b[2] - b[1] * A[2][0]);
+  double d2 = A[0][0] * (A[1][1] * b[2] - b[1] * A[2][1])
+            - A[0][1] * (A[1][0] * b[2] - b[1] * A[2][0])
+            + b[0] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+  x[0] = d0 / det; x[1] = d1 / det; x[2] = d2 / det;
+  return true;
+}
+
+// RANSAC plane fit to the 3D points of one hypothesis (row0Top true/false). Returns inlier count.
+static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& out) {
+  float pts[64][3];
+  int idx[64];
+  int n = 0;
+  for (int i = 0; i < 64; i++) {
+    if (!ok[i]) continue;
+    float d[3];
+    zoneDir(i / 8, i % 8, row0Top, d);
+    pts[n][0] = md[i] * d[0]; pts[n][1] = md[i] * d[1]; pts[n][2] = md[i] * d[2];
+    idx[n] = i;
+    n++;
+  }
+  if (n < 12) return 0;
+
+  int best = 0;
+  float bn[3] = {0, 0, 1}, bd = 0;
+  for (int it = 0; it < 120; it++) {
+    int a = random(n), b = random(n), c = random(n);
+    if (a == b || b == c || a == c) continue;
+    float v1[3], v2[3], nn[3];
+    for (int k = 0; k < 3; k++) { v1[k] = pts[b][k] - pts[a][k]; v2[k] = pts[c][k] - pts[a][k]; }
+    nn[0] = v1[1] * v2[2] - v1[2] * v2[1];
+    nn[1] = v1[2] * v2[0] - v1[0] * v2[2];
+    nn[2] = v1[0] * v2[1] - v1[1] * v2[0];
+    float len = sqrtf(dot3(nn, nn));
+    if (len < 1e-2f) continue;
+    for (int k = 0; k < 3; k++) nn[k] /= len;
+    if (nn[2] < 0) for (int k = 0; k < 3; k++) nn[k] = -nn[k];
+    if (nn[2] < 0.5f) continue;                       // floor normal must point roughly up
+    float d0 = dot3(nn, pts[a]);
+    if (d0 > -15.0f || d0 < -600.0f) continue;        // sensor 15..600 mm above the plane
+    int cnt = 0;
+    for (int j = 0; j < n; j++) {
+      float tol = 15.0f + 0.03f * sqrtf(dot3(pts[j], pts[j]));
+      if (fabsf(dot3(nn, pts[j]) - d0) < tol) cnt++;
+    }
+    if (cnt > best) { best = cnt; bn[0] = nn[0]; bn[1] = nn[1]; bn[2] = nn[2]; bd = d0; }
+  }
+  if (best < 10) return 0;
+
+  // Least-squares refinement  z = a x + b y + c  over the inliers
+  double Sxx = 0, Sxy = 0, Sx = 0, Syy = 0, Sy = 0, Sxz = 0, Syz = 0, Sz = 0, N = 0;
+  for (int j = 0; j < n; j++) {
+    float tol = 15.0f + 0.03f * sqrtf(dot3(pts[j], pts[j]));
+    if (fabsf(dot3(bn, pts[j]) - bd) >= tol) continue;
+    double x = pts[j][0], y = pts[j][1], z = pts[j][2];
+    Sxx += x * x; Sxy += x * y; Sx += x; Syy += y * y; Sy += y;
+    Sxz += x * z; Syz += y * z; Sz += z; N += 1;
+  }
+  double A[3][3] = {{Sxx, Sxy, Sx}, {Sxy, Syy, Sy}, {Sx, Sy, N}};
+  double bb[3] = {Sxz, Syz, Sz};
+  double sol[3];
+  float nf[3] = {bn[0], bn[1], bn[2]};
+  float h0 = -bd;
+  if (solve3(A, bb, sol)) {
+    float L = sqrtf((float)(sol[0] * sol[0] + sol[1] * sol[1] + 1.0));
+    nf[0] = (float)(-sol[0]) / L; nf[1] = (float)(-sol[1]) / L; nf[2] = 1.0f / L;
+    h0 = (float)(-sol[2]) / L;
+  }
+  if (h0 < 15.0f || h0 > 600.0f || nf[2] < 0.5f) return 0;
+
+  // Final inlier set + row coverage check
+  uint64_t mask = 0;
+  uint8_t rows = 0;
+  int cnt = 0;
+  for (int j = 0; j < n; j++) {
+    float tol = 20.0f + 0.03f * sqrtf(dot3(pts[j], pts[j]));
+    if (fabsf(dot3(nf, pts[j]) + h0) < tol) {
+      cnt++;
+      mask |= (1ULL << idx[j]);
+      rows |= (1 << (idx[j] / 8));
+    }
+  }
+  int nrows = 0;
+  for (int r = 0; r < 8; r++) if (rows & (1 << r)) nrows++;
+  if (cnt < 10 || nrows < 3) return 0;
+
+  memset(&out, 0, sizeof(out));
+  out.fitted = true;
+  out.row0Top = row0Top;
+  out.n[0] = nf[0]; out.n[1] = nf[1]; out.n[2] = nf[2];
+  out.h0 = h0;
+  out.floorMask = mask;
+  floorBasis(out);
+  return cnt;
+}
+
+// Averages a few frames, fits the floor plane for both row orders, keeps the better one
+static bool floorCalibrate() {
+  if (!tofAvailable) return false;
+  float sum[64];
+  int cnt[64];
+  memset(sum, 0, sizeof(sum));
+  memset(cnt, 0, sizeof(cnt));
+  uint32_t lastSeq;
+  portENTER_CRITICAL(&g_mux);
+  lastSeq = g_tofSeq;
+  portEXIT_CRITICAL(&g_mux);
+
+  int frames = 0;
+  uint32_t t0 = millis();
+  while (frames < 12 && millis() - t0 < 4000) {
+    uint32_t seq;
+    uint16_t d[64];
+    uint8_t s[64];
+    portENTER_CRITICAL(&g_mux);
+    seq = g_tofSeq;
+    for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
+    portEXIT_CRITICAL(&g_mux);
+    if (seq != lastSeq) {
+      lastSeq = seq;
+      frames++;
+      for (int i = 0; i < 64; i++)
+        if (s[i] == 5 && d[i] >= 20) { sum[i] += d[i]; cnt[i]++; }
+    }
+    delay(10);
+  }
+  if (frames < 6) return false;
+
+  float md[64];
+  bool ok[64];
+  for (int i = 0; i < 64; i++) {
+    ok[i] = cnt[i] >= frames / 2;
+    md[i] = ok[i] ? sum[i] / cnt[i] : 0;
+  }
+
+  FloorModel a, b;
+  int ia = fitFloor(TOF_ROW0_IS_TOP, md, ok, a);
+  int ib = fitFloor(!TOF_ROW0_IS_TOP, md, ok, b);
+  bool useB = ib > ia + 3;
+  int inl = useB ? ib : ia;
+  if (inl < 12) return false;
+  FloorModel& best = useB ? b : a;
+  floorStore(best);
+  emit("{\"floor\":\"fitted\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"row0_top\":%d}",
+       best.h0, asinf(constrain(best.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
+       asinf(constrain(best.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, inl, best.row0Top ? 1 : 0);
+  return true;
+}
+
+// ============================================================================
+// ToF processing (sensor task): obstacles and drop-offs relative to the floor plane
+// ============================================================================
+
+static void processTof() {
+  FloorModel m;
+  portENTER_CRITICAL(&g_mux);
+  m = fm;
+  portEXIT_CRITICAL(&g_mux);
+
+  const float corridor = ROBOT_HALF_WIDTH_MM + CORRIDOR_MARGIN_MM;
+  float minObst = 9999.0f, minCliff = 9999.0f;
+  int cliffZones = 0;
+  uint16_t dSnap[64];
+  uint8_t sSnap[64];
+  for (int i = 0; i < 64; i++) {
+    dSnap[i] = measurementData.distance_mm[i];
+    sSnap[i] = measurementData.target_status[i];
+  }
+
+  for (int c = 0; c < 8; c++) {
+    float lastOkX = 0.0f;                              // forward distance of the last visible floor point
+    for (int k = 0; k < 8; k++) {
+      int r = m.row0Top ? (7 - k) : k;                 // steepest (nearest floor) first
+      int idx = r * 8 + c;
+      float d = dSnap[idx];
+      uint8_t st = sSnap[idx];
+      bool valid = (st == 5 || st == 6 || st == 9) && d >= 20.0f;
+
+      float dir[3];
+      zoneDir(r, c, m.row0Top, dir);
+      float ndu = dot3(m.n, dir);
+      bool downward = ndu < -0.03f;
+      float xe = 0, ye = 0;
+      if (downward) {                                  // where this ray would meet the floor
+        float te = m.h0 / (-ndu);
+        xe = te * dot3(m.xh, dir);
+        ye = te * dot3(m.yh, dir);
+      }
+
+      if (valid) {
+        float xr = d * dot3(m.xh, dir);
+        float yr = d * dot3(m.yh, dir);
+        float zr = d * ndu + m.h0;
+        float tol = FLOOR_TOL_MM + 0.03f * d;
+        if (zr < -fmaxf(CLIFF_DROP_MM, tol + 10.0f)) {
+          if (downward && fabsf(ye) <= corridor) {     // ray went past an edge and landed lower
+            cliffZones++;
+            minCliff = fminf(minCliff, lastOkX);
+          }
+        } else if (zr > tol && zr > OBST_MIN_Z_MM && zr < OBST_MAX_Z_MM) {
+          if (fabsf(yr) <= corridor && xr > 0) minObst = fminf(minObst, xr);
+        } else if (fabsf(zr) <= tol) {
+          if (downward && fabsf(ye) <= corridor) lastOkX = xr;
+        }
+      } else {
+        // No return where the floor was seen at calibration: possible deep drop (stairwell)
+        if (downward && ((m.floorMask >> idx) & 1ULL) && fabsf(ye) <= corridor && xe < CLIFF_LOOK_MM) {
+          cliffZones++;
+          minCliff = fminf(minCliff, lastOkX);
+        }
+      }
+    }
+  }
+
+  float cliffOut = (cliffZones >= CLIFF_MIN_ZONES) ? minCliff : 9999.0f;
+
+  portENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < 64; i++) { g_tofSnap[i] = dSnap[i]; g_tofSt[i] = sSnap[i]; }
+  g_tofMinMm = minObst;
+  g_cliffMm = cliffOut;
+  g_tofYaw = g_yaw;
+  g_tofLastMs = millis();
+  g_tofSeq = g_tofSeq + 1;
+  portEXIT_CRITICAL(&g_mux);
+}
+
+// Sensor task: the only code that touches the I2C bus after setup()
+static void sensorTask(void*) {
+  for (;;) {
+    if (imuAvailable) updateImu();
+    if (tofAvailable && sensor.isDataReady()) {
+      if (sensor.getRangingData(&measurementData)) processTof();
+    }
+    vTaskDelay(1);
+  }
+}
+
+// ============================================================================
+// ODOMETRY + MOTION CONTROL
+// ============================================================================
+
+static void setPose(float x, float y, float th) {
+  pose.x = x; pose.y = y; pose.th = th;
+  yawRef = g_yaw - P.yawSign * th;
+}
+
+static void odomUpdate(float dt) {
+  int32_t tl = ticks(0), tr = ticks(1);
+  float dL = (tl - lastTicks[0]) * P.mmPerTick[0];
+  float dR = (tr - lastTicks[1]) * P.mmPerTick[1];
+  lastTicks[0] = tl; lastTicks[1] = tr;
+
+  vMeas[0] += 0.4f * (dL / dt - vMeas[0]);
+  vMeas[1] += 0.4f * (dR / dt - vMeas[1]);
+
+  float ds = 0.5f * (dL + dR);
+  float thNew = imuAvailable ? P.yawSign * (g_yaw - yawRef)
+                             : pose.th + (dR - dL) / P.wheelBase;
+  float thMid = 0.5f * (pose.th + thNew);
+  pose.x += ds * cosf(thMid);
+  pose.y += ds * sinf(thMid);
+  pose.th = thNew;
+
+  if (dL == 0 && dR == 0 && fabsf(cmdV) < 1.0f && fabsf(cmdW) < 0.01f) stillTime += dt;
+  else stillTime = 0;
+  g_robotStill = (stillTime > 0.5f);
+}
+
+static void setBody(float v, float w) { cmdV = v; cmdW = w; }
+
+static void bodyRamp(float dt) {
+  float mx = (fabsf(cmdV) < fabsf(rampV) ? ACC_V_DECEL : ACC_V) * dt;
+  rampV += constrain(cmdV - rampV, -mx, mx);
+  mx = (fabsf(cmdW) < fabsf(rampW) ? ACC_W_DECEL : ACC_W) * dt;
+  rampW += constrain(cmdW - rampW, -mx, mx);
+  tgt[0] = rampV - rampW * P.wheelBase * 0.5f;
+  tgt[1] = rampV + rampW * P.wheelBase * 0.5f;
+}
+
+static void wheelControl(float dt) {
+  for (int i = 0; i < 2; i++) {
+    float out = 0;
+    if (openLoop) {
+      out = olPwm[i];
+    } else {
+      float vt = tgt[i];
+      if (fabsf(vt) < 6.0f) {
+        integ[i] = 0;
+        stallT[i] = 0;
+      } else {
+        float tps = fabsf(vt) / P.mmPerTick[i];
+        float ff = P.db[i] + tps / P.k[i];
+        float err = vt - vMeas[i];
+        integ[i] = constrain(integ[i] + err * dt, -WHEEL_INTEG_MAX, WHEEL_INTEG_MAX);
+        out = (vt > 0 ? 1.0f : -1.0f) * ff + WHEEL_KP * err + WHEEL_KI * integ[i];
+        if (fabsf(vt) > 25.0f && fabsf(vMeas[i]) < 5.0f) stallT[i] += dt;
+        else stallT[i] = 0;
+        if (stallT[i] > STALL_TIME_S) stalled = true;
+      }
+    }
+    motorSet(i, out);
+  }
+  motorsFlush(false);
+}
+
+static void controlTick(float dt) {
+  odomUpdate(dt);
+  bodyRamp(dt);
+  wheelControl(dt);
+}
+
+static uint32_t lastCtl = 0;
+static bool controlStep() {
+  uint32_t now = millis();
+  if (now - lastCtl < CONTROL_PERIOD_MS) return false;
+  float dt = (now - lastCtl) * 0.001f;
+  lastCtl = now;
+  if (dt > 0.1f) dt = 0.1f;
+  controlTick(dt);
+  return true;
+}
+
+// ============================================================================
+// OBSTACLE + CLIFF LOGIC (debounced, with hysteresis)
+// ============================================================================
+
+static void debounceFeed(Debounce& d, float v) {
+  for (int i = 4; i > 0; i--) d.hist[i] = d.hist[i - 1];
+  d.hist[0] = v;
+  if (d.n < 5) d.n++;
+}
+static void debounceEval(Debounce& d, float thr, float hyst) {
+  if (!d.active) {
+    if (d.n >= 2 && d.hist[0] < thr && d.hist[1] < thr) d.active = true;
+  } else if (d.n >= 4) {
+    float m = fminf(fminf(d.hist[0], d.hist[1]), fminf(d.hist[2], d.hist[3]));
+    if (m > thr + hyst) d.active = false;
+  }
+}
+static void debounceReset(Debounce& d) {
+  d.n = 0;
+  d.active = false;
+  for (int i = 0; i < 5; i++) d.hist[i] = 9999;
+}
+
+static void obstacleUpdate(float vForward) {
+  uint32_t seq, last;
+  float mo, mc;
+  portENTER_CRITICAL(&g_mux);
+  seq = g_tofSeq; mo = g_tofMinMm; mc = g_cliffMm; last = g_tofLastMs;
+  portEXIT_CRITICAL(&g_mux);
+
+  if (seq != tofSeqSeen) {
+    tofSeqSeen = seq;
+    debounceFeed(dbObst, mo);
+    debounceFeed(dbCliff, mc);
+  }
+  tofStale = (last == 0) || (millis() - last > TOF_STALE_MS);
+
+  float vf = fmaxf(vForward, 0.0f);
+  debounceEval(dbObst, OBST_STOP_MM + vf * OBST_REACTION_S, OBST_HYST_MM);
+  debounceEval(dbCliff, CLIFF_STOP_MM + vf * OBST_REACTION_S, CLIFF_HYST_MM);
+}
+
+static bool frontBlocked() { return tofAvailable && (dbObst.active || tofStale); }
+static bool cliffAhead()   { return tofAvailable && cfg.cliffOn && dbCliff.active; }
+
+// ============================================================================
+// SCAN: sweep in place, collect 2D wall points, extract lines (RANSAC), match, correct
+// ============================================================================
+
+// One point per ToF column: the nearest structure point (wall-like, above the floor)
+static void scanCollectFrame() {
+  uint32_t seq;
+  float yawF;
+  uint16_t d[64];
+  uint8_t s[64];
+  portENTER_CRITICAL(&g_mux);
+  seq = g_tofSeq; yawF = g_tofYaw;
+  for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
+  portEXIT_CRITICAL(&g_mux);
+  if (seq == scanSeqSeen) return;
+  scanSeqSeen = seq;
+
+  float thF = P.yawSign * (yawF - yawRef);            // heading at the time of the frame
+  float cs = cosf(thF), sn = sinf(thF);
+  float sx = pose.x + cs * TOF_OFFSET_X_MM;
+  float sy = pose.y + sn * TOF_OFFSET_X_MM;
+
+  for (int c = 0; c < 8; c++) {
+    float bestR = 1e9f, bx = 0, by = 0;
+    for (int r = 0; r < 8; r++) {
+      int idx = r * 8 + c;
+      if (s[idx] != 5 || d[idx] < 20) continue;
+      float xr, yr, zr;
+      zoneRobot(fm, r, c, d[idx], xr, yr, zr);
+      if (zr < STRUCT_MIN_Z_MM || zr > STRUCT_MAX_Z_MM) continue;
+      float rr = hyp(xr, yr);
+      if (rr < STRUCT_MIN_R_MM || rr > STRUCT_MAX_R_MM) continue;
+      if (rr < bestR) { bestR = rr; bx = xr; by = yr; }
+    }
+    if (bestR < 1e8f && scanN < SCAN_MAX_PTS) {
+      scanPts[scanN].x = sx + cs * bx - sn * by;
+      scanPts[scanN].y = sy + sn * bx + cs * by;
+      scanN++;
+    }
+  }
+}
+
+static bool tickWait(uint32_t ms);   // defined with the calibration code
+
+static bool rotateTo(float target, float wmax, bool collect) {
+  uint32_t t0 = millis();
+  for (;;) {
+    float err = target - pose.th;
+    if (fabsf(err) < 2.0f * DEG_TO_RAD || millis() - t0 > 25000) break;
+    float w = fminf(wmax, fmaxf(0.3f, 2.0f * fabsf(err)));
+    setBody(0, err > 0 ? w : -w);
+    if (!tickWait(CONTROL_PERIOD_MS)) { setBody(0, 0); return false; }
+    if (collect) scanCollectFrame();
+  }
+  setBody(0, 0);
+  return tickWait(150);
+}
+
+// +HALF -> -HALF (measuring leg, slow) -> back to the start heading
+static bool scanSweep() {
+  scanN = 0;
+  float th0 = pose.th;
+  if (!rotateTo(th0 + SCAN_HALF_RAD, 0.9f, false)) return false;
+  portENTER_CRITICAL(&g_mux);
+  scanSeqSeen = g_tofSeq;
+  portEXIT_CRITICAL(&g_mux);
+  if (!rotateTo(th0 - SCAN_HALF_RAD, SCAN_W, true)) return false;
+  if (!rotateTo(th0, 0.9f, false)) return false;
+  scanVer++;
+  return true;
+}
+
+// Sequential RANSAC: lines n.x = rho with x relative to (cx, cy), rho >= 0
+static int extractLines(const Pt* pts, int n, float cx, float cy, Line* out, int maxLines) {
+  static bool rem[SCAN_MAX_PTS];
+  int remaining = n;
+  for (int i = 0; i < n; i++) rem[i] = true;
+  int nl = 0;
+
+  for (int attempt = 0; attempt < maxLines * 2 && nl < maxLines && remaining >= LINE_MIN_PTS; attempt++) {
+    int bestCnt = 0;
+    float bnx = 0, bny = 0, brho = 0;
+    for (int it = 0; it < RANSAC_ITERS; it++) {
+      int a = random(n), b = random(n);
+      if (!rem[a] || !rem[b] || a == b) continue;
+      float px = pts[a].x - cx, py = pts[a].y - cy;
+      float qx = pts[b].x - cx, qy = pts[b].y - cy;
+      float dx = qx - px, dy = qy - py;
+      float len = hyp(dx, dy);
+      if (len < 200.0f) continue;
+      float nx = -dy / len, ny = dx / len;
+      float rho = nx * px + ny * py;
+      int cnt = 0;
+      for (int j = 0; j < n; j++) {
+        if (!rem[j]) continue;
+        if (fabsf(nx * (pts[j].x - cx) + ny * (pts[j].y - cy) - rho) < LINE_TOL_MM) cnt++;
+      }
+      if (cnt > bestCnt) { bestCnt = cnt; bnx = nx; bny = ny; brho = rho; }
+    }
+    if (bestCnt < LINE_MIN_PTS) break;
+
+    // Total-least-squares refinement over the inliers
+    float mx = 0, my = 0;
+    int cnt = 0;
+    for (int j = 0; j < n; j++) {
+      if (!rem[j]) continue;
+      float px = pts[j].x - cx, py = pts[j].y - cy;
+      if (fabsf(bnx * px + bny * py - brho) < LINE_TOL_MM) { mx += px; my += py; cnt++; }
+    }
+    mx /= cnt; my /= cnt;
+    float sxx = 0, sxy = 0, syy = 0;
+    for (int j = 0; j < n; j++) {
+      if (!rem[j]) continue;
+      float px = pts[j].x - cx, py = pts[j].y - cy;
+      if (fabsf(bnx * px + bny * py - brho) < LINE_TOL_MM) {
+        float ux = px - mx, uy = py - my;
+        sxx += ux * ux; sxy += ux * uy; syy += uy * uy;
+      }
+    }
+    float phi = 0.5f * atan2f(2.0f * sxy, sxx - syy);   // direction of the line
+    float th = phi + HALF_PI;                           // normal angle
+    float nx = cosf(th), ny = sinf(th);
+    float rho = nx * mx + ny * my;
+    if (rho < 0) { th += PI; rho = -rho; nx = -nx; ny = -ny; }
+    th = wrapPi(th);
+
+    // Final inliers, extent, removal
+    float tmin = 1e9f, tmax = -1e9f;
+    int icnt = 0;
+    for (int j = 0; j < n; j++) {
+      if (!rem[j]) continue;
+      float px = pts[j].x - cx, py = pts[j].y - cy;
+      if (fabsf(nx * px + ny * py - rho) < LINE_TOL_MM) {
+        float t = cosf(phi) * px + sinf(phi) * py;
+        if (t < tmin) tmin = t;
+        if (t > tmax) tmax = t;
+        icnt++;
+        rem[j] = false;
+        remaining--;
+      }
+    }
+    float len = tmax - tmin;
+    if (icnt >= LINE_MIN_PTS && len >= LINE_MIN_LEN_MM) {
+      out[nl].th = th; out[nl].rho = rho; out[nl].len = len; out[nl].n = (uint16_t)icnt;
+      nl++;
+    }
+  }
+  return nl;
+}
+
+// Match live lines to stored lines and solve the rigid correction (live frame -> training frame)
+// about the scan centre:  x_train = c + R(dth) (x_live - c) + t
+static bool computeCorrection(const Line* live, int nLive, const Line* st, int nSt,
+                              float& dth, float& tx, float& ty, int& nMatch, float& rms) {
+  struct Pair { float thl, rhol, ths, rhos, w; };
+  Pair pr[MAX_LINES];
+  bool used[MAX_LINES];
+  for (int j = 0; j < MAX_LINES; j++) used[j] = false;
+  int np = 0;
+
+  for (int i = 0; i < nLive; i++) {
+    int bj = -1;
+    float bc = 1e9f, bthl = 0, brhol = 0;
+    for (int j = 0; j < nSt; j++) {
+      if (used[j]) continue;
+      float thl = live[i].th, rhol = live[i].rho;
+      float dd = wrapPi(st[j].th - thl);
+      if (fabsf(dd) > HALF_PI) { thl += PI; rhol = -rhol; dd = wrapPi(st[j].th - thl); }  // flipped normal
+      float dr = st[j].rho - rhol;
+      if (fabsf(dd) > MATCH_ANGLE_RAD || fabsf(dr) > MATCH_DIST_MM) continue;
+      float cost = fabsf(dr) / MATCH_DIST_MM + fabsf(dd) / MATCH_ANGLE_RAD;
+      if (cost < bc) { bc = cost; bj = j; bthl = thl; brhol = rhol; }
+    }
+    if (bj >= 0) {
+      used[bj] = true;
+      pr[np].thl = bthl; pr[np].rhol = brhol;
+      pr[np].ths = st[bj].th; pr[np].rhos = st[bj].rho;
+      pr[np].w = fminf(live[i].len, st[bj].len);
+      np++;
+    }
+  }
+  if (np == 0) return false;
+
+  // Rotation: weighted circular mean of the normal-angle differences
+  float ss = 0, sc = 0;
+  for (int k = 0; k < np; k++) {
+    float d = wrapPi(pr[k].ths - pr[k].thl);
+    ss += pr[k].w * sinf(d);
+    sc += pr[k].w * cosf(d);
+  }
+  dth = atan2f(ss, sc);
+
+  // Translation: least squares on  n'.t = rho_s - rho_l  (regularised for single / parallel lines)
+  float a11 = 0.05f, a12 = 0, a22 = 0.05f, b1 = 0, b2 = 0;
+  float nxs[MAX_LINES], nys[MAX_LINES], del[MAX_LINES];
+  for (int k = 0; k < np; k++) {
+    float thp = pr[k].thl + dth;
+    nxs[k] = cosf(thp); nys[k] = sinf(thp);
+    del[k] = pr[k].rhos - pr[k].rhol;
+    a11 += nxs[k] * nxs[k]; a12 += nxs[k] * nys[k]; a22 += nys[k] * nys[k];
+    b1 += nxs[k] * del[k];  b2 += nys[k] * del[k];
+  }
+  float det = a11 * a22 - a12 * a12;
+  if (fabsf(det) < 1e-6f) return false;
+  tx = (a22 * b1 - a12 * b2) / det;
+  ty = (a11 * b2 - a12 * b1) / det;
+
+  float e2 = 0;
+  for (int k = 0; k < np; k++) {
+    float r = nxs[k] * tx + nys[k] * ty - del[k];
+    e2 += r * r;
+  }
+  rms = sqrtf(e2 / np);
+  nMatch = np;
+  return true;
+}
+
+// Sweep at the current position and store the extracted lines in the mark
+static bool scanIntoMark(Mark& mk) {
+  mk.cx = pose.x;
+  mk.cy = pose.y;
+  mk.nLines = 0;
+  State prev = state;
+  state = ST_SCAN;
+  bool ok = tickWait(400) && scanSweep();
+  state = prev;
+  if (!ok) return false;
+  mk.nLines = extractLines(scanPts, scanN, mk.cx, mk.cy, mk.lines, MAX_LINES);
+  emit("{\"event\":\"scan_stored\",\"mark\":\"%s\",\"points\":%d,\"lines\":%u}", mk.name, scanN, mk.nLines);
+  return true;
+}
+
+// Replay: sweep, extract, match, correct. Returns 1 = corrected, 0 = failed, -1 = aborted
+static int relocalizeAtMark(int mi) {
+  Mark& mk = path.marks[mi];
+  State prev = state;
+  state = ST_SCAN;
+  bool ok = tickWait(400) && scanSweep();
+  state = prev;
+  if (!ok) return -1;
+
+  Line live[MAX_LINES];
+  int nl = extractLines(scanPts, scanN, mk.cx, mk.cy, live, MAX_LINES);
+  float dth = 0, tx = 0, ty = 0, rms = 0;
+  int nm = 0;
+  if (nl == 0 || !computeCorrection(live, nl, mk.lines, mk.nLines, dth, tx, ty, nm, rms)) {
+    emit("{\"event\":\"relocalize_failed\",\"reason\":\"no_matching_lines\",\"live_lines\":%d,\"stored_lines\":%u}",
+         nl, mk.nLines);
+    return 0;
+  }
+  if (fabsf(dth) > CORR_MAX_ROT_RAD || hyp(tx, ty) > CORR_MAX_TRANS_MM || rms > CORR_MAX_RMS_MM) {
+    emit("{\"event\":\"relocalize_rejected\",\"dth_deg\":%.1f,\"tx\":%.0f,\"ty\":%.0f,\"rms_mm\":%.0f,\"matches\":%d}",
+         dth * RAD_TO_DEG, tx, ty, rms, nm);
+    return 0;
+  }
+
+  float cs = cosf(dth), sn = sinf(dth);
+  float dx = pose.x - mk.cx, dy = pose.y - mk.cy;
+  setPose(mk.cx + cs * dx - sn * dy + tx, mk.cy + sn * dx + cs * dy + ty, pose.th + dth);
+  emit("{\"event\":\"relocalized\",\"mark\":\"%s\",\"dth_deg\":%.1f,\"tx\":%.0f,\"ty\":%.0f,\"rms_mm\":%.0f,\"matches\":%d}",
+       mk.name, dth * RAD_TO_DEG, tx, ty, rms, nm);
+  return 1;
+}
+
+// ============================================================================
+// PATH RECORDING / MERGING
+// ============================================================================
+
+static bool recAppend(float x, float y) {
+  if (rec.nPts >= MAX_POINTS) return false;
+  rec.pts[rec.nPts].x = x;
+  rec.pts[rec.nPts].y = y;
+  rec.nPts++;
+  pathVer++;
+  return true;
+}
+
+static bool recMark(const char* name) {
+  if (rec.nMarks >= MAX_MARKS) return false;
+  if (rec.nPts == 0 ||
+      hyp(pose.x - rec.pts[rec.nPts - 1].x, pose.y - rec.pts[rec.nPts - 1].y) > 2.0f) {
+    if (!recAppend(pose.x, pose.y)) return false;
+  }
+  Mark& m = rec.marks[rec.nMarks];
+  memset(&m, 0, sizeof(m));
+  strncpy(m.name, name, sizeof(m.name) - 1);
+  m.idx = rec.nPts - 1;
+  m.x = rec.pts[m.idx].x;
+  m.y = rec.pts[m.idx].y;
+  m.th = wrapPi(pose.th);
+  rec.nMarks++;
+  pathVer++;
+  return true;
+}
+
+static float cumBuf[MAX_POINTS];
+
+static bool mergeRuns(PathData& A, const PathData& B) {
+  if (A.nMarks != B.nMarks || A.nMarks < 2) return false;
+  float w = A.runs;
+  for (int j = 0; j < A.nMarks - 1; j++) {
+    int a0 = A.marks[j].idx, a1 = A.marks[j + 1].idx;
+    int b0 = B.marks[j].idx, b1 = B.marks[j + 1].idx;
+    int nA = a1 - a0, nB = b1 - b0;
+    if (nA <= 0 || nB <= 0) continue;
+    cumBuf[0] = 0;
+    for (int k = 1; k <= nB; k++)
+      cumBuf[k] = cumBuf[k - 1] + hyp(B.pts[b0 + k].x - B.pts[b0 + k - 1].x,
+                                      B.pts[b0 + k].y - B.pts[b0 + k - 1].y);
+    float total = cumBuf[nB];
+    int k = 0;
+    for (int i = (j == 0 ? 0 : 1); i <= nA; i++) {
+      float s = total * (float)i / (float)nA;
+      while (k < nB - 1 && cumBuf[k + 1] < s) k++;
+      float seg = cumBuf[k + 1] - cumBuf[k];
+      float f = seg > 1e-3f ? (s - cumBuf[k]) / seg : 0.0f;
+      f = constrain(f, 0.0f, 1.0f);
+      float bx = B.pts[b0 + k].x + f * (B.pts[b0 + k + 1].x - B.pts[b0 + k].x);
+      float by = B.pts[b0 + k].y + f * (B.pts[b0 + k + 1].y - B.pts[b0 + k].y);
+      Pt& a = A.pts[a0 + i];
+      a.x = (a.x * w + bx) / (w + 1.0f);
+      a.y = (a.y * w + by) / (w + 1.0f);
+    }
+  }
+  for (int j = 0; j < A.nMarks; j++) {
+    float sa = sinf(A.marks[j].th) * w + sinf(B.marks[j].th);
+    float ca = cosf(A.marks[j].th) * w + cosf(B.marks[j].th);
+    A.marks[j].th = atan2f(sa, ca);
+    A.marks[j].x = A.pts[A.marks[j].idx].x;
+    A.marks[j].y = A.pts[A.marks[j].idx].y;
+    // Keep the stored scan (centre + lines belong together); adopt the new one only if none exists
+    if (A.marks[j].nLines == 0 && B.marks[j].nLines > 0) {
+      A.marks[j].cx = B.marks[j].cx;
+      A.marks[j].cy = B.marks[j].cy;
+      A.marks[j].nLines = B.marks[j].nLines;
+      memcpy(A.marks[j].lines, B.marks[j].lines, sizeof(A.marks[j].lines));
+    }
+  }
+  if (A.runs < 255) A.runs++;
+  pathVer++;
+  return true;
+}
+
+static void savePath() {
+  path.magic = PATH_MAGIC;
+  if (!saveBlob("/path.bin", &path, sizeof(path))) emit("{\"error\":\"path_save_failed\"}");
+}
+
+static int findMark(const char* s) {
+  if (!s || !*s) return -1;
+  bool num = true;
+  for (const char* c = s; *c; ++c) if (!isdigit((unsigned char)*c)) num = false;
+  if (num) {
+    int i = atoi(s);
+    return (i >= 0 && i < path.nMarks) ? i : -1;
+  }
+  for (int i = 0; i < path.nMarks; i++)
+    if (strcasecmp(path.marks[i].name, s) == 0) return i;
+  return -1;
+}
+
+// ============================================================================
+// STATE MACHINE: TEACH / FOLLOW / ALIGN / OVERRIDE
+// ============================================================================
+
+static void abortAll(const char* why) {
+  setBody(0, 0);
+  teleV = teleW = 0;
+  openLoop = false;
+  autoResumeAt = 0;
+  if (state != ST_IDLE) emit("{\"event\":\"aborted\",\"reason\":\"%s\"}", why);
+  if (state == ST_TEACH) pathVer++;
+  state = ST_IDLE;
+}
+
+static void enterOverride(const char* reason, bool moved) {
+  setBody(0, 0);
+  teleV = teleW = 0;
+  overrideMoved = moved;
+  autoResumeAt = 0;
+  state = ST_OVERRIDE;
+  emit("{\"event\":\"override\",\"reason\":\"%s\",\"hint\":\"drive with 8/2/4/6/7/9, 0 = rejoin path, ! = abort\"}", reason);
+}
+
+// Find the best path point to rejoin (nearest within a window in travel direction) and resume
+static void resumeNavigation() {
+  int best = curIdx;
+  float bestD2 = 1e18f;
+  for (int k = -REJOIN_BACK_PTS; k <= REJOIN_WINDOW_PTS; k++) {
+    int idx = curIdx + navDir * k;
+    if (idx < 0 || idx >= (int)path.nPts) continue;
+    if (navDir > 0 && idx > navTarget) continue;
+    if (navDir < 0 && idx < navTarget) continue;
+    float d2 = dist2(pose.x, pose.y, path.pts[idx].x, path.pts[idx].y);
+    if (d2 < bestD2) { bestD2 = d2; best = idx; }
+  }
+  float dist = sqrtf(bestD2);
+  if (dist > REJOIN_MAX_DIST_MM) { abortAll("cannot_rejoin_too_far"); return; }
+  curIdx = best;
+  rotating = false;
+  waitingPrinted = false;
+  rejoining = true;
+  stalled = false;
+  autoResumeAt = 0;
+  teleV = teleW = 0;
+  state = ST_FOLLOW;
+  emit("{\"event\":\"rejoin\",\"idx\":%d,\"dist_mm\":%.0f}", curIdx, dist);
+}
+
+static void overrideTick() {
+  obstacleUpdate(fmaxf(cmdV, 0.0f));
+  float v = teleV, w = teleW;
+  if (v > 0 && (frontBlocked() || cliffAhead())) {
+    emit("{\"event\":\"override_blocked\",\"reason\":\"%s\"}", cliffAhead() ? "cliff" : "obstacle");
+    teleV = teleW = 0;
+    v = w = 0;
+    autoResumeAt = 0;
+  }
+  setBody(v, w);
+  if (autoResumeAt && millis() >= autoResumeAt) {
+    autoResumeAt = 0;
+    resumeNavigation();
+  }
+}
+
+static void startManual() {
+  teleV = teleW = 0;
+  manualIdleSince = millis();
+  state = ST_MANUAL;
+}
+
+static void manualTick() {
+  obstacleUpdate(fmaxf(cmdV, 0.0f));
+  float v = teleV, w = teleW;
+  if (v > 0 && (frontBlocked() || cliffAhead())) {
+    emit("{\"event\":\"manual_blocked\",\"reason\":\"%s\"}", cliffAhead() ? "cliff" : "obstacle");
+    teleV = teleW = 0;
+    v = w = 0;
+  }
+  setBody(v, w);
+  if (teleV != 0 || teleW != 0) manualIdleSince = millis();
+  else if (millis() - manualIdleSince > 1500) state = ST_IDLE;
+}
+
+static void teachTick() {
+  obstacleUpdate(fmaxf(cmdV, 0.0f));
+  float v = teleV, w = teleW;
+  if (v > 0 && (frontBlocked() || cliffAhead())) {
+    emit("{\"event\":\"teach_blocked\",\"reason\":\"%s\"}", cliffAhead() ? "cliff" : "obstacle");
+    teleV = teleW = 0;
+    v = w = 0;
+  }
+  setBody(v, w);
+  if (rec.nPts == 0) return;
+  const Pt& l = rec.pts[rec.nPts - 1];
+  if (hyp(pose.x - l.x, pose.y - l.y) >= PATH_SPACING_MM) {
+    if (!recAppend(pose.x, pose.y)) {
+      teleV = teleW = 0;
+      emit("{\"error\":\"path_memory_full\"}");
+    }
+  }
+}
+
+static void finishArrival() {
+  setBody(0, 0);
+  curIdx = navTarget;
+  const Mark& m = path.marks[navMark];
+
+  // Scan-based pose correction (once per goto)
+  if (!arrivalScanned && SCAN_AT_ARRIVAL && tofAvailable && m.nLines > 0) {
+    arrivalScanned = true;
+    int rc = relocalizeAtMark(navMark);
+    if (rc < 0) { abortAll("scan_aborted"); return; }
+    if (rc == 1) {
+      arrivalCorrected = true;
+      float d = hyp(pose.x - m.x, pose.y - m.y);
+      if (d > ARRIVE_REFINE_MM && d < 400.0f) {          // the correction showed we are off the mark
+        rotating = false;
+        state = ST_FOLLOW;
+        emit("{\"event\":\"refine_approach\",\"dist_mm\":%.0f}", d);
+        return;
+      }
+      if (fabsf(wrapPi(m.th - pose.th)) > ALIGN_TOL_RAD) { state = ST_ALIGN; return; }
+    }
+  }
+
+  if (!arrivalCorrected && SNAP_POSE_TO_MARK) setPose(m.x, m.y, pose.th + wrapPi(m.th - pose.th));
+  state = ST_IDLE;
+  emit("{\"event\":\"arrived\",\"mark\":\"%s\",\"scan_corrected\":%d}", m.name, arrivalCorrected ? 1 : 0);
+}
+
+static void alignTick() {
+  float err = wrapPi(path.marks[navMark].th - pose.th);
+  if (fabsf(err) < ALIGN_TOL_RAD) { finishArrival(); return; }
+  float w = constrain(ROT_KP * err, -ROT_MAX_W, ROT_MAX_W);
+  if (fabsf(w) < ROT_MIN_W) w = (err > 0 ? 1.0f : -1.0f) * ROT_MIN_W;
+  setBody(0, w);
+}
+
+static void followTick() {
+  const int t = navTarget;
+
+  // Advance progress index to the closest path point in travel direction
+  for (;;) {
+    int n = curIdx + navDir;
+    if ((navDir > 0 && n > t) || (navDir < 0 && n < t)) break;
+    if (dist2(pose.x, pose.y, path.pts[n].x, path.pts[n].y) <
+        dist2(pose.x, pose.y, path.pts[curIdx].x, path.pts[curIdx].y)) curIdx = n;
+    else break;
+  }
+
+  obstacleUpdate(fmaxf(rampV, 0.0f));
+
+  // Path deviation supervision
+  float dDev = hyp(pose.x - path.pts[curIdx].x, pose.y - path.pts[curIdx].y);
+  if (rejoining && dDev < 150.0f) { rejoining = false; emit("{\"event\":\"back_on_path\"}"); }
+  if (!rejoining && dDev > FOLLOW_MAX_DEVIATION_MM) { abortAll("off_path"); return; }
+
+  float dGoal = hyp(pose.x - path.pts[t].x, pose.y - path.pts[t].y);
+
+  // Look-ahead target
+  float L = constrain(LOOKAHEAD_MIN_MM + LOOKAHEAD_GAIN * fabsf(rampV), LOOKAHEAD_MIN_MM, LOOKAHEAD_MAX_MM);
+  int j = curIdx;
+  while (j != t && hyp(pose.x - path.pts[j].x, pose.y - path.pts[j].y) < L) j += navDir;
+
+  float dx = path.pts[j].x - pose.x, dy = path.pts[j].y - pose.y;
+  float c = cosf(pose.th), s = sinf(pose.th);
+  float lx = c * dx + s * dy;
+  float ly = -s * dx + c * dy;
+  float alpha = atan2f(ly, lx);
+
+  // Arrival at the goal point
+  if (dGoal < ARRIVE_TOL_MM || (curIdx == t && dGoal < 3.0f * ARRIVE_TOL_MM && lx < 0)) {
+    setBody(0, 0);
+    rotating = false;
+    state = ST_ALIGN;
+    return;
+  }
+
+  // Rotate in place if the target is far off to the side or behind (also handles U-turns / rejoining)
+  if (!rotating && fabsf(alpha) > ROT_ENTER_RAD) rotating = true;
+  if (rotating && fabsf(alpha) < ROT_EXIT_RAD) rotating = false;
+
+  float v, w;
+  if (rotating) {
+    v = 0;
+    w = constrain(ROT_KP * alpha, -ROT_MAX_W, ROT_MAX_W);
+    if (fabsf(w) < ROT_MIN_W) w = (alpha > 0 ? 1.0f : -1.0f) * ROT_MIN_W;
+  } else {
+    float rem = (curIdx == t) ? dGoal : fabsf((float)(t - curIdx)) * PATH_SPACING_MM;
+    v = V_CRUISE_MM_S * constrain(1.0f - 0.7f * fabsf(alpha) / (PI / 2.0f), 0.35f, 1.0f);
+    v = fminf(v, V_MIN_MM_S + 0.8f * rem);
+    float kappa = 2.0f * ly / (lx * lx + ly * ly + 1e-6f);
+    w = constrain(v * kappa, -W_MAX, W_MAX);
+
+    if (cliffAhead()) {                                    // never drive towards a drop-off
+      emit("{\"event\":\"cliff\",\"dist_mm\":%.0f}", dbCliff.hist[0]);
+      enterOverride("cliff", false);
+      return;
+    }
+    if (frontBlocked()) {
+      v = 0; w = 0;
+      if (!waitingPrinted) {
+        waitingPrinted = true;
+        emit("{\"event\":\"waiting\",\"reason\":\"%s\",\"tof_mm\":%.0f}",
+             tofStale ? "tof_stale" : "obstacle", dbObst.hist[0]);
+      }
+    } else if (waitingPrinted) {
+      waitingPrinted = false;
+      emit("{\"event\":\"resumed\"}");
+    }
+  }
+  setBody(v, w);
+}
+
+static void runState() {
+  switch (state) {
+    case ST_TEACH:    teachTick();    break;
+    case ST_FOLLOW:   followTick();   break;
+    case ST_ALIGN:    alignTick();    break;
+    case ST_OVERRIDE: overrideTick(); break;
+    case ST_MANUAL:   manualTick();   break;
+    default: break;
+  }
+  if (stalled) {
+    stalled = false;
+    if (state == ST_TEACH || state == ST_OVERRIDE || state == ST_MANUAL) { teleV = teleW = 0; emit("{\"event\":\"stalled\"}"); }
+    else if (state != ST_IDLE) abortAll("stalled");
+  }
+}
+
+// ============================================================================
+// CALIBRATION (blocking)
+// ============================================================================
+
+static bool tickWait(uint32_t ms) {
+  uint32_t t0 = millis();
+  bool ok = true;
+  g_busyDepth++;
+  while (millis() - t0 < ms) {
+    if (Serial.available() && Serial.peek() == '!') { Serial.read(); ok = false; break; }
+    if (g_abortReq) { g_abortReq = false; ok = false; break; }
+    controlStep();
+    delay(1);
+  }
+  g_busyDepth--;
+  return ok;
+}
+
+static void calAbort() {
+  openLoop = false;
+  setBody(0, 0);
+  motorsStop();
+  state = ST_IDLE;
+  emit("{\"cal\":\"aborted\"}");
+}
+#define CAL_WAIT(ms) do { if (!tickWait(ms)) { calAbort(); return; } } while (0)
+
+static void calFail(const char* why) {
+  openLoop = false;
+  setBody(0, 0);
+  motorsStop();
+  state = ST_IDLE;
+  emit("{\"cal\":\"failed\",\"reason\":\"%s\"}", why);
+}
+
+static void calibrate() {
+  if (!imuAvailable) { emit("{\"error\":\"imu_required_for_cal\"}"); return; }
+  state = ST_CAL;
+  setBody(0, 0);
+  emit("{\"cal\":\"start\",\"note\":\"needs ~1.5 m free ahead and 1 m turning room; send ! to abort\"}");
+  CAL_WAIT(1500);
+
+  // ---- Step 1: PWM response of each motor at two levels (open loop) ----
+  const float lv[2] = {110.0f, 190.0f};
+  float tpsRaw[2][2];
+  int32_t start[2] = {enc[0].count, enc[1].count};
+  openLoop = true;
+  for (int s = 0; s < 2; s++) {
+    olPwm[0] = olPwm[1] = lv[s];
+    CAL_WAIT(800);
+    int32_t a[2] = {enc[0].count, enc[1].count};
+    CAL_WAIT(1200);
+    for (int i = 0; i < 2; i++) tpsRaw[s][i] = (enc[i].count - a[i]) / 1.2f;
+  }
+
+  for (int i = 0; i < 2; i++) {
+    if (fabsf(tpsRaw[1][i]) < 5.0f) {
+      calFail(i == 0 ? "left_encoder_not_counting" : "right_encoder_not_counting");
+      return;
+    }
+    P.encSign[i] = tpsRaw[1][i] > 0 ? 1 : -1;
+  }
+
+  olPwm[0] = olPwm[1] = -150.0f;
+  uint32_t tb = millis();
+  for (;;) {
+    float avg = 0.5f * ((enc[0].count - start[0]) * (float)P.encSign[0] +
+                        (enc[1].count - start[1]) * (float)P.encSign[1]);
+    if (avg <= 0 || millis() - tb > 6000) break;
+    CAL_WAIT(20);
+  }
+  olPwm[0] = olPwm[1] = 0;
+  CAL_WAIT(500);
+  openLoop = false;
+
+  for (int i = 0; i < 2; i++) {
+    float t1 = tpsRaw[0][i] * P.encSign[i];
+    float t2 = tpsRaw[1][i] * P.encSign[i];
+    float k = (t2 - t1) / (lv[1] - lv[0]);
+    if (k < 0.5f) { calFail("motor_response_invalid"); return; }
+    P.k[i] = k;
+    P.db[i] = constrain(lv[0] - t1 / k, 0.0f, 120.0f);
+  }
+  emit("{\"cal\":\"pwm\",\"kL\":%.2f,\"dbL\":%.1f,\"kR\":%.2f,\"dbR\":%.1f}",
+       P.k[0], P.db[0], P.k[1], P.db[1]);
+
+  // ---- Step 2: spin one gyro turn: yaw sign + effective wheel base ----
+  float yaw0 = g_yaw;
+  int32_t a0 = ticks(0), a1 = ticks(1);
+  setBody(0, 1.2f);
+  uint32_t t0 = millis();
+  while (fabsf(g_yaw - yaw0) < TWO_PI && millis() - t0 < 15000) CAL_WAIT(20);
+  setBody(0, 0);
+  CAL_WAIT(800);
+  float dYaw = g_yaw - yaw0;
+  float dL = (ticks(0) - a0) * P.mmPerTick[0];
+  float dR = (ticks(1) - a1) * P.mmPerTick[1];
+  if (fabsf(dYaw) < 3.0f) { calFail("gyro_saw_no_rotation"); return; }
+  if (dR - dL <= 0) { calFail("spin_ticks_invalid_check_motor_invert"); return; }
+  P.yawSign = dYaw > 0 ? 1 : -1;
+  P.wheelBase = (dR - dL) / fabsf(dYaw);
+  if (P.wheelBase < 50.0f || P.wheelBase > 500.0f) { calFail("wheel_base_out_of_range"); return; }
+  emit("{\"cal\":\"spin\",\"yaw_sign\":%d,\"wheel_base_mm\":%.1f}", P.yawSign, P.wheelBase);
+
+  // ---- Step 3: straight drive forward and back: right/left wheel scale ratio via gyro ----
+  float rSum = 0;
+  for (int dirn = 1; dirn >= -1; dirn -= 2) {
+    float y0 = g_yaw;
+    int32_t b0 = ticks(0), b1 = ticks(1);
+    setBody(dirn * 120.0f, 0);
+    CAL_WAIT(3000);
+    setBody(0, 0);
+    CAL_WAIT(800);
+    float eL = (ticks(0) - b0) * P.mmPerTick[0];
+    float eR = (ticks(1) - b1) * P.mmPerTick[1];
+    float dTh = P.yawSign * (g_yaw - y0);
+    if (fabsf(eR) < 50.0f) { calFail("straight_drive_too_short"); return; }
+    rSum += (dTh * P.wheelBase + eL) / eR;
+  }
+  float r = 0.5f * rSum;
+  if (r < 0.9f || r > 1.1f) { calFail("wheel_ratio_out_of_range"); return; }
+  P.mmPerTick[1] = P.mmPerTick[0] * r;
+  emit("{\"cal\":\"straight\",\"right_scale_ratio\":%.4f}", r);
+
+  P.calibrated = 1;
+  saveBlob("/params.bin", &P, sizeof(P));
+  setPose(0, 0, 0);
+  lastTicks[0] = ticks(0); lastTicks[1] = ticks(1);
+  state = ST_IDLE;
+  emit("{\"cal\":\"done\",\"note\":\"put the robot back on the homebase; run 'dist' and 'scale' to tune distance\"}");
+}
+
+static void distanceTest() {
+  if (!P.calibrated) { emit("{\"error\":\"run_cal_first\"}"); return; }
+  state = ST_CAL;
+  int32_t a0 = ticks(0), a1 = ticks(1);
+  setBody(120.0f, 0);
+  for (;;) {
+    float d = 0.5f * ((ticks(0) - a0) * P.mmPerTick[0] + (ticks(1) - a1) * P.mmPerTick[1]);
+    if (d >= 1000.0f) break;
+    if (!tickWait(20)) { calAbort(); return; }
+  }
+  setBody(0, 0);
+  if (!tickWait(800)) { calAbort(); return; }
+  lastDistTest = 0.5f * ((ticks(0) - a0) * P.mmPerTick[0] + (ticks(1) - a1) * P.mmPerTick[1]);
+  state = ST_IDLE;
+  emit("{\"dist\":\"done\",\"odometry_mm\":%.1f,\"note\":\"measure the real distance, then send: scale <mm>\"}", lastDistTest);
+}
+
+static void pulseTest() {
+  state = ST_CAL;
+  int32_t a[2] = {enc[0].count, enc[1].count};
+  openLoop = true;
+  olPwm[0] = olPwm[1] = 100.0f;
+  if (!tickWait(1000)) { calAbort(); return; }
+  olPwm[0] = olPwm[1] = 0;
+  openLoop = false;
+  if (!tickWait(300)) { calAbort(); return; }
+  state = ST_IDLE;
+  emit("{\"test\":\"done\",\"raw_ticks_left\":%ld,\"raw_ticks_right\":%ld,\"note\":\"robot should have moved forward\"}",
+       (long)(enc[0].count - a[0]), (long)(enc[1].count - a[1]));
+}
+
+// ============================================================================
+// COMMANDS
+// ============================================================================
+
+static void printHelp() {
+  Serial.println(F("Commands:"));
+  Serial.println(F("  help | status | list | tof | wifi | motors"));
+  Serial.println(F("  test                 1 s forward pulse (check motor direction / encoders)"));
+  Serial.println(F("  cal                  motor + gyro + wheel calibration (1.5 m free space)"));
+  Serial.println(F("  dist / scale <mm>    drive 1 m, then correct odometry scale with the measured distance"));
+  Serial.println(F("  floorcal             fit the floor plane (robot standing still, floor visible)"));
+  Serial.println(F("  scan                 test sweep: prints the wall lines found around the robot"));
+  Serial.println(F("  teach                start a NEW training run at the homebase (stores a scan at each mark)"));
+  Serial.println(F("  retrain              additional run, averaged into the existing path"));
+  Serial.println(F("  mark [name]          store the current pose as a named location (teach mode)"));
+  Serial.println(F("  save / cancel        finish or discard the training run"));
+  Serial.println(F("  goto <name|id>       drive to a stored location"));
+  Serial.println(F("  resume               (override) rejoin the path and continue"));
+  Serial.println(F("  at <name|id>         tell the robot it is standing at that location"));
+  Serial.println(F("  clear                delete the stored path"));
+  Serial.println(F("  !                    emergency stop / abort (any time)"));
+  Serial.println(F("Keys (single keypress) in teach mode AND while driving a route:"));
+  Serial.println(F("  8 fwd, 2 back, 4 spin left, 6 spin right, 7 arc left, 9 arc right, 5/space stop,"));
+  Serial.println(F("  0 = (route driving) rejoin the path. A drive key takes over from the autopilot."));
+}
+
+static void printStatus() {
+  emit("{\"state\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,\"idx\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f,"
+       "\"blocked\":%d,\"cliff\":%d,\"imu\":%d,\"tof\":%d,\"floor\":%d,\"calibrated\":%d,\"marks\":%d,\"runs\":%d}",
+       STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, curIdx,
+       dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
+       imuAvailable ? 1 : 0, tofAvailable ? 1 : 0, fm.fitted ? 1 : 0, P.calibrated, path.nMarks, path.runs);
+}
+
+static void printMarks() {
+  if (!path.nMarks) { emit("{\"marks\":[]}"); return; }
+  for (int i = 0; i < path.nMarks; i++) {
+    const Mark& m = path.marks[i];
+    emit("{\"mark\":%d,\"name\":\"%s\",\"idx\":%u,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,\"scan_lines\":%u}",
+         i, m.name, m.idx, m.x, m.y, m.th * RAD_TO_DEG, m.nLines);
+  }
+}
+
+static void printTof() {
+  uint16_t d[64];
+  uint8_t s[64];
+  portENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
+  portEXIT_CRITICAL(&g_mux);
+  Serial.println(F("ToF 8x8 (mm, row 0 first):"));
+  for (int r = 0; r < 8; r++) {
+    for (int c = 0; c < 8; c++) {
+      Serial.print(d[r * 8 + c]);
+      Serial.print((s[r * 8 + c] == 5 || s[r * 8 + c] == 6 || s[r * 8 + c] == 9) ? "  " : "* ");
+    }
+    Serial.println();
+  }
+  Serial.println(F("(* = invalid zone)"));
+  emit("{\"floor_model\":\"%s\",\"height_mm\":%.0f,\"row0_top\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
+       fm.fitted ? "fitted" : "fallback", fm.h0, fm.row0Top ? 1 : 0, dbObst.hist[0], dbCliff.hist[0]);
+}
+
+static void cmdScan() {
+  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
+  float cx = pose.x, cy = pose.y;
+  state = ST_SCAN;
+  bool ok = tickWait(400) && scanSweep();
+  state = ST_IDLE;
+  if (!ok) { abortAll("scan_aborted"); return; }
+  Line ln[MAX_LINES];
+  int nl = extractLines(scanPts, scanN, cx, cy, ln, MAX_LINES);
+  emit("{\"scan\":\"done\",\"points\":%d,\"lines\":%d}", scanN, nl);
+  for (int i = 0; i < nl; i++)
+    emit("{\"line\":%d,\"normal_deg\":%.1f,\"dist_mm\":%.0f,\"length_mm\":%.0f,\"pts\":%u}",
+         i, ln[i].th * RAD_TO_DEG, ln[i].rho, ln[i].len, ln[i].n);
+}
+
+static void startTeach(bool merge) {
+  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
+  if (merge && path.nMarks < 2) { emit("{\"error\":\"no_trained_path_to_retrain\"}"); return; }
+  memset(&rec, 0, sizeof(rec));
+  recMerge = merge;
+  setPose(0, 0, 0);                     // frame anchored at the homebase
+  recAppend(0, 0);
+  recMark("home");
+  teleV = teleW = 0;
+  state = ST_TEACH;
+  pathVer++;
+  emit("{\"event\":\"teach_started\",\"mode\":\"%s\"}", merge ? "retrain" : "new");
+
+  bool needScan = SCAN_AT_MARKS && tofAvailable && (!merge || path.marks[0].nLines == 0);
+  if (needScan && !scanIntoMark(rec.marks[0])) abortAll("scan_aborted");
+}
+
+static void teachMark(const char* arg) {
+  if (state != ST_TEACH) { emit("{\"error\":\"not_in_teach_mode\"}"); return; }
+  char name[16];
+  if (recMerge) {
+    if (rec.nMarks >= path.nMarks) { emit("{\"error\":\"all_marks_already_set\"}"); return; }
+    strncpy(name, path.marks[rec.nMarks].name, sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+  } else if (arg && *arg) {
+    strncpy(name, arg, sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    for (int i = 0; i < rec.nMarks; i++)
+      if (strcasecmp(rec.marks[i].name, name) == 0) { emit("{\"error\":\"name_in_use\"}"); return; }
+  } else {
+    snprintf(name, sizeof(name), "P%d", rec.nMarks);
+  }
+  for (char* c = name; *c; ++c) if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-') *c = '_';
+  teleV = teleW = 0;
+  setBody(0, 0);
+  if (!recMark(name)) { emit("{\"error\":\"mark_failed_limit_or_memory\"}"); return; }
+  int mi = rec.nMarks - 1;
+  emit("{\"event\":\"mark_set\",\"name\":\"%s\",\"id\":%d,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f}",
+       name, mi, pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG);
+
+  bool needScan = SCAN_AT_MARKS && tofAvailable && (!recMerge || path.marks[mi].nLines == 0);
+  if (needScan && !scanIntoMark(rec.marks[mi])) abortAll("scan_aborted");
+}
+
+static void teachSave() {
+  if (state != ST_TEACH) { emit("{\"error\":\"not_in_teach_mode\"}"); return; }
+  teleV = teleW = 0;
+  setBody(0, 0);
+
+  if (recMerge) {
+    if (rec.nMarks == path.nMarks - 1) {
+      recMark(path.marks[path.nMarks - 1].name);
+      int mi = rec.nMarks - 1;
+      if (SCAN_AT_MARKS && tofAvailable && path.marks[mi].nLines == 0 && !scanIntoMark(rec.marks[mi])) {
+        abortAll("scan_aborted");
+        return;
+      }
+    }
+    if (rec.nMarks != path.nMarks) {
+      emit("{\"error\":\"mark_count_mismatch\",\"expected\":%d,\"got\":%d}", path.nMarks, rec.nMarks);
+      return;                                        // stay in teach mode, user can add marks
+    }
+    if (!mergeRuns(path, rec)) { emit("{\"error\":\"merge_failed\"}"); return; }
+  } else {
+    // If the robot moved after the last mark, store that final position as "end"
+    if (rec.marks[rec.nMarks - 1].idx != rec.nPts - 1) {
+      if (!recMark("end")) { emit("{\"error\":\"mark_failed\"}"); return; }
+      if (SCAN_AT_MARKS && tofAvailable && !scanIntoMark(rec.marks[rec.nMarks - 1])) {
+        abortAll("scan_aborted");
+        return;
+      }
+    }
+    if (rec.nMarks < 2) { emit("{\"error\":\"drive_somewhere_and_mark_a_location_first\"}"); return; }
+    path = rec;
+    path.runs = 1;
+  }
+  savePath();
+  pathVer++;
+
+  int last = path.nMarks - 1;
+  curIdx = path.marks[last].idx;
+  setPose(path.marks[last].x, path.marks[last].y, pose.th + wrapPi(path.marks[last].th - pose.th));
+  state = ST_IDLE;
+  emit("{\"event\":\"saved\",\"points\":%u,\"marks\":%u,\"runs\":%u}", path.nPts, path.nMarks, path.runs);
+}
+
+static void startGoto(const char* arg) {
+  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
+  if (path.nMarks < 2) { emit("{\"error\":\"no_trained_path\"}"); return; }
+  if (!P.calibrated) { emit("{\"error\":\"run_cal_first\"}"); return; }
+  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
+  int m = findMark(arg);
+  if (m < 0) { emit("{\"error\":\"unknown_mark\"}"); return; }
+
+  curIdx = constrain(curIdx, 0, (int)path.nPts - 1);
+  navMark = m;
+  navTarget = path.marks[m].idx;
+  navDir = (navTarget > curIdx) - (navTarget < curIdx);
+  rotating = false;
+  waitingPrinted = false;
+  rejoining = false;
+  arrivalScanned = false;
+  arrivalCorrected = false;
+  stalled = false;
+  debounceReset(dbObst);
+  debounceReset(dbCliff);
+  state = (navDir == 0) ? ST_ALIGN : ST_FOLLOW;
+  emit("{\"event\":\"goto\",\"mark\":\"%s\",\"from_idx\":%d,\"to_idx\":%d,\"dir\":%d}",
+       path.marks[m].name, curIdx, navTarget, navDir);
+}
+
+static void teleKey(char ch) {
+  bool moving = true;
+  switch (ch) {
+    case '8': teleV =  V_TELEOP;        teleW = 0;         break;
+    case '2': teleV = -V_TELEOP;        teleW = 0;         break;
+    case '4': teleV = 0;                teleW =  W_TELEOP; break;
+    case '6': teleV = 0;                teleW = -W_TELEOP; break;
+    case '7': teleV =  0.8f * V_TELEOP; teleW =  0.5f;     break;
+    case '9': teleV =  0.8f * V_TELEOP; teleW = -0.5f;     break;
+    default:  teleV = 0; teleW = 0; moving = false;        break;   // '5' and space
+  }
+  if (state == ST_OVERRIDE) {
+    if (moving) { overrideMoved = true; autoResumeAt = 0; }
+    else autoResumeAt = (overrideMoved && OVERRIDE_RESUME_MS > 0) ? millis() + OVERRIDE_RESUME_MS : 0;
+  }
+}
+
+static void handleCommand(char* line) {
+  while (*line == ' ') line++;
+  size_t n = strlen(line);
+  while (n && line[n - 1] == ' ') line[--n] = 0;
+  if (!n) return;
+
+  char* arg = nullptr;
+  char* sp = strchr(line, ' ');
+  if (sp) {
+    *sp = 0;
+    arg = sp + 1;
+    while (*arg == ' ') arg++;
+    if (!*arg) arg = nullptr;
+  }
+  for (char* c = line; *c; ++c) *c = tolower((unsigned char)*c);
+
+  if (state == ST_MANUAL && teleV == 0 && teleW == 0 && fabsf(rampV) < 5.0f) state = ST_IDLE;
+  bool idle = (state == ST_IDLE);
+
+  if      (!strcmp(line, "help"))    printHelp();
+  else if (!strcmp(line, "status"))  printStatus();
+  else if (!strcmp(line, "list"))    printMarks();
+  else if (!strcmp(line, "tof"))     printTof();
+  else if (!strcmp(line, "wifi"))    printWifi();
+  else if (!strcmp(line, "motors"))  printMotors();
+  else if (!strcmp(line, "test"))    { if (idle) pulseTest(); else emit("{\"error\":\"busy\"}"); }
+  else if (!strcmp(line, "cal"))     { if (idle) calibrate(); else emit("{\"error\":\"busy\"}"); }
+  else if (!strcmp(line, "dist"))    { if (idle) distanceTest(); else emit("{\"error\":\"busy\"}"); }
+  else if (!strcmp(line, "floorcal")) {
+    if (!idle) emit("{\"error\":\"busy\"}");
+    else if (!floorCalibrate()) emit("{\"floor\":\"failed\",\"hint\":\"tilt the ToF down so the floor fills the lower rows, keep walls out of the view\"}");
+  }
+  else if (!strcmp(line, "scan"))    { if (idle) cmdScan(); else emit("{\"error\":\"busy\"}"); }
+  else if (!strcmp(line, "scale")) {
+    if (!arg || lastDistTest < 100.0f) { emit("{\"error\":\"run_dist_first_then_scale_<mm>\"}"); }
+    else {
+      float actual = atof(arg);
+      if (actual < 200.0f || actual > 3000.0f) { emit("{\"error\":\"bad_value\"}"); }
+      else {
+        float f = actual / lastDistTest;
+        P.mmPerTick[0] *= f; P.mmPerTick[1] *= f;
+        saveBlob("/params.bin", &P, sizeof(P));
+        lastDistTest = 0;
+        emit("{\"scale\":\"applied\",\"factor\":%.4f}", f);
+      }
+    }
+  }
+  else if (!strcmp(line, "teach"))   startTeach(false);
+  else if (!strcmp(line, "retrain")) startTeach(true);
+  else if (!strcmp(line, "mark"))    teachMark(arg);
+  else if (!strcmp(line, "save"))    teachSave();
+  else if (!strcmp(line, "cancel"))  { if (state == ST_TEACH) abortAll("cancelled"); else emit("{\"error\":\"not_in_teach_mode\"}"); }
+  else if (!strcmp(line, "goto"))    startGoto(arg);
+  else if (!strcmp(line, "resume"))  { if (state == ST_OVERRIDE) resumeNavigation(); else emit("{\"error\":\"not_in_override\"}"); }
+  else if (!strcmp(line, "at")) {
+    int m = findMark(arg);
+    if (!idle) emit("{\"error\":\"busy\"}");
+    else if (m < 0) emit("{\"error\":\"unknown_mark\"}");
+    else {
+      setPose(path.marks[m].x, path.marks[m].y, path.marks[m].th);
+      curIdx = path.marks[m].idx;
+      emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\"}", path.marks[m].name);
+    }
+  }
+  else if (!strcmp(line, "clear")) {
+    if (!idle) emit("{\"error\":\"busy\"}");
+    else {
+      memset(&path, 0, sizeof(path));
+      LittleFS.remove("/path.bin");
+      curIdx = 0;
+      pathVer++;
+      emit("{\"event\":\"path_cleared\"}");
+    }
+  }
+  else emit("{\"error\":\"unknown_command\",\"hint\":\"type help\"}");
+}
+
+static char lineBuf[96];
+static uint8_t lineLen = 0;
+
+// Movement keys. Used by the serial console and the web UI (fromWeb also allows driving while idle).
+static bool handleKey(char ch, bool fromWeb) {
+  if (ch == 0 || !strchr("02456789 ", ch)) return false;
+  bool drive = (ch != '5' && ch != ' ' && ch != '0');
+  if (ch == '0') {
+    if (state == ST_OVERRIDE) { webKeyDeadline = 0; resumeNavigation(); return true; }
+    return false;
+  }
+  switch (state) {
+    case ST_TEACH:
+    case ST_OVERRIDE:
+    case ST_MANUAL:
+      teleKey(ch);
+      return true;
+    case ST_FOLLOW:
+    case ST_ALIGN:
+      enterOverride(drive ? "manual" : "paused", false);
+      teleKey(ch);
+      return true;
+    case ST_IDLE:
+      if (!fromWeb) return false;
+      if (drive) { startManual(); teleKey(ch); }
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void pollSerial() {
+  while (Serial.available()) {
+    char ch = (char)Serial.read();
+    if (lineLen == 0) {
+      if (ch == '!') { abortAll("user"); continue; }
+      if (handleKey(ch, false)) continue;
+      if (ch == '\r' || ch == '\n') continue;
+    }
+    if (ch == '\r' || ch == '\n') {
+      lineBuf[lineLen] = 0;
+      lineLen = 0;
+      handleCommand(lineBuf);
+    } else if (lineLen < sizeof(lineBuf) - 1) {
+      lineBuf[lineLen++] = ch;
+    }
+  }
+}
+
+// ============================================================================
+// WEB INTERFACE: own access point + captive portal, or join a local WiFi
+// The web server runs in its own task. It never runs control logic: it only reads
+// status and hands requests (keys, commands, abort, settings) to the main loop.
+// ============================================================================
+
+static WebServer server(80);
+static DNSServer dns;
+static const IPAddress apIP(192, 168, 4, 1);
+static bool     apActive = false;
+static uint32_t staLostSince = 0;
+
+enum { SF_FLOAT, SF_U16, SF_BOOL };
+struct SetDef { const char* key; uint8_t t; void* p; float mn, mx; };
+static const SetDef SETDEFS[] = {
+  {"vCruise",     SF_FLOAT, &cfg.vCruise,     40.0f, 400.0f},
+  {"vTeleop",     SF_FLOAT, &cfg.vTeleop,     30.0f, 300.0f},
+  {"wTeleop",     SF_FLOAT, &cfg.wTeleop,     0.3f,  2.0f},
+  {"lookahead",   SF_FLOAT, &cfg.lookahead,   80.0f, 350.0f},
+  {"resumeMs",    SF_U16,   &cfg.resumeMs,    0.0f,  30000.0f},
+  {"obstStop",    SF_FLOAT, &cfg.obstStop,    100.0f, 800.0f},
+  {"halfWidth",   SF_FLOAT, &cfg.halfWidth,   40.0f, 300.0f},
+  {"cliffOn",     SF_BOOL,  &cfg.cliffOn,     0.0f,  1.0f},
+  {"cliffStop",   SF_FLOAT, &cfg.cliffStop,   100.0f, 600.0f},
+  {"scanMarks",   SF_BOOL,  &cfg.scanMarks,   0.0f,  1.0f},
+  {"scanArrival", SF_BOOL,  &cfg.scanArrival, 0.0f,  1.0f},
+  {"snap",        SF_BOOL,  &cfg.snap,        0.0f,  1.0f},
+  {"tofOffsetX",  SF_FLOAT, &cfg.tofOffsetX,  -100.0f, 300.0f},
+  {"col0Left",    SF_BOOL,  &cfg.col0Left,    0.0f,  1.0f},
+  {"motorInvL",   SF_BOOL,  &cfg.motorInvL,   0.0f,  1.0f},
+  {"motorInvR",   SF_BOOL,  &cfg.motorInvR,   0.0f,  1.0f},
+};
+#define N_SETDEFS (sizeof(SETDEFS) / sizeof(SETDEFS[0]))
+
+static void jsonEsc(String& o, const char* s) {
+  for (; *s; ++s) {
+    char c = *s;
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((unsigned char)c < 0x20) o += ' ';
+    else o += c;
+  }
+}
+
+static void safeName(char* out, const char* in) {            // names go into JSON: keep them plain
+  int i = 0;
+  for (; in[i] && i < 15; i++) {
+    char c = in[i];
+    out[i] = (isalnum((unsigned char)c) || c == '_' || c == '-') ? c : '_';
+  }
+  out[i] = 0;
+}
+
+static void sendJson(const String& s) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", s);
+}
+static void sendJsonC(const char* s) { sendJson(String(s)); }
+
+static bool webBusy() { return state == ST_CAL || state == ST_SCAN || g_busyDepth > 0; }
+
+// ---- network ----
+
+static void startAP(bool alsoSta) {
+  WiFi.mode(alsoSta ? WIFI_AP_STA : WIFI_AP);
+  WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+  const char* ssid = cfg.apSsid[0] ? cfg.apSsid : "TeachBot";
+  const char* pw = (strlen(cfg.apPass) >= 8) ? cfg.apPass : nullptr;
+  WiFi.softAP(ssid, pw);
+  WiFi.setSleep(false);
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dns.start(53, "*", apIP);                                  // captive portal: every name -> robot
+  apActive = true;
+  emit("{\"wifi\":\"ap\",\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"secured\":%d,\"portal\":1}", ssid, pw ? 1 : 0);
+}
+
+static void netStart() {
+  bool sta = false;
+  if (cfg.staSsid[0]) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname("teachbot");
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(cfg.staSsid, cfg.staPass);
+    emit("{\"wifi\":\"joining\",\"ssid\":\"%s\"}", cfg.staSsid);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(250);
+    sta = (WiFi.status() == WL_CONNECTED);
+  }
+  if (sta) {
+    WiFi.setSleep(false);
+    MDNS.begin("teachbot");
+    MDNS.addService("http", "tcp", 80);
+    emit("{\"wifi\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"host\":\"teachbot.local\"}",
+         cfg.staSsid, WiFi.localIP().toString().c_str());
+  } else {
+    if (cfg.staSsid[0]) emit("{\"warning\":\"wifi_join_failed\",\"fallback\":\"access_point\"}");
+    startAP(cfg.staSsid[0] != 0);                            // keep retrying the configured network
+  }
+}
+
+static void printWifi() {
+  bool staNow = (WiFi.status() == WL_CONNECTED);
+  emit("{\"wifi\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"ap\":%d,\"host\":\"teachbot.local\"}",
+       staNow ? "sta" : (apActive ? "ap" : "off"),
+       staNow ? cfg.staSsid : (cfg.apSsid[0] ? cfg.apSsid : "TeachBot"),
+       (staNow ? WiFi.localIP() : WiFi.softAPIP()).toString().c_str(), apActive ? 1 : 0);
+}
+
+// If the configured network is lost for 30 s, open the access point as well
+static void webTick() {
+  if (!apActive && cfg.staSsid[0]) {
+    if (WiFi.status() != WL_CONNECTED) {
+      if (!staLostSince) staLostSince = millis();
+      else if (millis() - staLostSince > 30000) startAP(true);
+    } else {
+      staLostSince = 0;
+    }
+  }
+}
+
+// ---- API handlers (run in the web task: read-only access to the robot state) ----
+
+static void apiState() {
+  long since = server.arg("ev").toInt();
+  bool staNow = (WiFi.status() == WL_CONNECTED);
+  bool navTgt = (state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE) &&
+                navMark >= 0 && navMark < path.nMarks;
+  char tg[16] = "";
+  if (navTgt) safeName(tg, path.marks[navMark].name);
+
+  char b[580];
+  snprintf(b, sizeof(b),
+    "{\"s\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"th\":%.1f,\"idx\":%d,\"tgt\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,"
+    "\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,"
+    "\"src\":\"%s\",\"net\":\"%s\",\"ip\":\"%s\",\"rssi\":%d",
+    STATE_NAMES[state], pose.x * 0.1f, pose.y * 0.1f, wrapPi(pose.th) * RAD_TO_DEG, curIdx, tg,
+    dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
+    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, P.calibrated, path.nMarks,
+    (unsigned long)pathVer, (unsigned long)scanVer, (unsigned long)evSeq,
+    state == ST_TEACH ? "rec" : "path", staNow ? "STA" : (apActive ? "AP" : "-"),
+    (staNow ? WiFi.localIP() : WiFi.softAPIP()).toString().c_str(), staNow ? WiFi.RSSI() : 0);
+
+  String o;
+  o.reserve(1100);
+  o += b;
+  uint32_t cur = evSeq, from = (uint32_t)since;
+  if (from > cur) from = (cur > EV_N) ? cur - EV_N : 0;       // client is ahead (robot rebooted)
+  if (cur - from > EV_N) from = cur - EV_N;
+  o += ",\"evs\":[";
+  for (uint32_t m = from + 1; m <= cur; m++) {
+    if (m > from + 1) o += ',';
+    o += '"';
+    jsonEsc(o, evBuf[(m - 1) % EV_N]);
+    o += '"';
+  }
+  o += "]}";
+  sendJson(o);
+}
+
+static void streamPts(String& c, const Pt* p, int n, int step) {
+  char b[28];
+  bool first = true;
+  for (int i = 0; i < n; i += step) {
+    snprintf(b, sizeof(b), "%s%d,%d", first ? "" : ",", (int)lroundf(p[i].x * 0.1f), (int)lroundf(p[i].y * 0.1f));
+    c += b;
+    first = false;
+    if (c.length() > 1000) { server.sendContent(c); c = ""; }
+  }
+}
+
+static void apiPath() {
+  bool useRec = (state == ST_TEACH);
+  const PathData& pd = useRec ? rec : path;
+  int n = pd.nPts;   if (n > MAX_POINTS) n = MAX_POINTS;
+  int nm = pd.nMarks; if (nm > MAX_MARKS) nm = MAX_MARKS;
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String c;
+  c.reserve(1200);
+  char b[140];
+  snprintf(b, sizeof(b), "{\"v\":%lu,\"src\":\"%s\",\"pts\":[", (unsigned long)pathVer, useRec ? "rec" : "path");
+  c += b;
+  streamPts(c, pd.pts, n, 1);
+  c += "],\"base\":[";
+  if (useRec && path.nMarks > 0) {                              // show the stored route faintly while training
+    int nb = path.nPts; if (nb > MAX_POINTS) nb = MAX_POINTS;
+    streamPts(c, path.pts, nb, 1);
+  }
+  c += "],\"marks\":[";
+  for (int i = 0; i < nm; i++) {
+    const Mark& m = pd.marks[i];
+    char nmx[16];
+    safeName(nmx, m.name);
+    snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%d,\"y\":%d,\"th\":%.0f,\"l\":%u}", i ? "," : "", nmx,
+             (int)lroundf(m.x * 0.1f), (int)lroundf(m.y * 0.1f), m.th * RAD_TO_DEG, (unsigned)m.nLines);
+    c += b;
+  }
+  c += "]}";
+  server.sendContent(c);
+  server.sendContent("");
+}
+
+static void apiScan() {
+  int n = scanN; if (n > SCAN_MAX_PTS) n = SCAN_MAX_PTS;
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String c;
+  c.reserve(1200);
+  char b[48];
+  snprintf(b, sizeof(b), "{\"v\":%lu,\"pts\":[", (unsigned long)scanVer);
+  c += b;
+  streamPts(c, scanPts, n, n > 1000 ? 2 : 1);
+  c += "]}";
+  server.sendContent(c);
+  server.sendContent("");
+}
+
+static void apiKey() {
+  String k = server.arg("k");
+  char ch = k.length() ? k.c_str()[0] : 0;
+  if (!ch || !strchr("02456789 ", ch)) { sendJsonC("{\"ok\":false,\"err\":\"bad key\"}"); return; }
+  if (webBusy()) { sendJsonC("{\"ok\":false,\"err\":\"busy\"}"); return; }
+  g_pendingKey = ch;
+  sendJsonC("{\"ok\":true}");
+}
+
+static void apiCmd() {
+  String c = server.arg("c");
+  if (!strcmp(c.c_str(), "!") || !strcmp(c.c_str(), "stop")) {   // emergency stop: always accepted
+    g_pendingKey = 0;
+    pendingHas = false;
+    g_abortReq = true;
+    sendJsonC("{\"ok\":true}");
+    return;
+  }
+  if (webBusy()) { sendJsonC("{\"ok\":false,\"err\":\"busy\"}"); return; }
+  if (c.length() == 0 || c.length() >= sizeof(pendingCmd)) { sendJsonC("{\"ok\":false,\"err\":\"bad command\"}"); return; }
+  bool ok;
+  portENTER_CRITICAL(&g_mux);
+  ok = !pendingHas;
+  if (ok) {
+    strncpy(pendingCmd, c.c_str(), sizeof(pendingCmd) - 1);
+    pendingCmd[sizeof(pendingCmd) - 1] = 0;
+    pendingHas = true;
+  }
+  portEXIT_CRITICAL(&g_mux);
+  sendJsonC(ok ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue full\"}");
+}
+
+static void apiSettingsGet() {
+  String o;
+  o.reserve(1500);
+  o += '{';
+  char b[120];
+  for (size_t i = 0; i < N_SETDEFS; i++) {
+    const SetDef& d = SETDEFS[i];
+    if (d.t == SF_FLOAT)    snprintf(b, sizeof(b), "\"%s\":{\"v\":%g,\"mn\":%g,\"mx\":%g},", d.key, (double)*(float*)d.p, (double)d.mn, (double)d.mx);
+    else if (d.t == SF_U16) snprintf(b, sizeof(b), "\"%s\":{\"v\":%u,\"mn\":%g,\"mx\":%g},", d.key, (unsigned)*(uint16_t*)d.p, (double)d.mn, (double)d.mx);
+    else                    snprintf(b, sizeof(b), "\"%s\":{\"v\":%d},", d.key, *(uint8_t*)d.p ? 1 : 0);
+    o += b;
+  }
+  o += "\"staSsid\":\"";
+  jsonEsc(o, cfg.staSsid);
+  o += "\",\"apSsid\":\"";
+  jsonEsc(o, cfg.apSsid);
+  snprintf(b, sizeof(b), "\",\"hasStaPass\":%d,\"hasApPass\":%d}", cfg.staPass[0] ? 1 : 0, cfg.apPass[0] ? 1 : 0);
+  o += b;
+  sendJson(o);
+}
+
+// Text setting: blank secret = keep, "-" = clear. Returns true if the value changed.
+static bool setStr(const char* key, char* dst, size_t cap, bool secret, bool ap, char* err) {
+  if (!server.hasArg(key)) return false;
+  String v = server.arg(key);
+  if (secret) {
+    if (v.length() == 0) return false;
+    if (!strcmp(v.c_str(), "-")) { bool had = dst[0] != 0; dst[0] = 0; return had; }
+  }
+  if (v.length() >= cap || (ap && secret && (v.length() < 8 || v.length() > 63))) {
+    snprintf(err, 64, ap && secret ? "AP password needs 8-63 characters" : "%s is too long", key);
+    return false;
+  }
+  if (!strcmp(dst, v.c_str())) return false;
+  strncpy(dst, v.c_str(), cap - 1);
+  dst[cap - 1] = 0;
+  return true;
+}
+
+static void apiSettingsSet() {
+  char err[64] = "";
+  for (size_t i = 0; i < N_SETDEFS; i++) {
+    const SetDef& d = SETDEFS[i];
+    if (!server.hasArg(d.key)) continue;
+    float v = server.arg(d.key).toFloat();
+    if (v < d.mn) v = d.mn;
+    if (v > d.mx) v = d.mx;
+    if (d.t == SF_FLOAT)    *(float*)d.p = v;
+    else if (d.t == SF_U16) *(uint16_t*)d.p = (uint16_t)lroundf(v);
+    else                    *(uint8_t*)d.p = v >= 0.5f ? 1 : 0;
+  }
+  bool wifi = false;
+  wifi |= setStr("staSsid", cfg.staSsid, sizeof(cfg.staSsid), false, false, err);
+  wifi |= setStr("staPass", cfg.staPass, sizeof(cfg.staPass), true,  false, err);
+  wifi |= setStr("apSsid",  cfg.apSsid,  sizeof(cfg.apSsid),  false, true,  err);
+  wifi |= setStr("apPass",  cfg.apPass,  sizeof(cfg.apPass),  true,  true,  err);
+  g_settingsDirty = true;                                       // the main loop writes the flash
+  char b[120];
+  if (err[0]) snprintf(b, sizeof(b), "{\"ok\":false,\"err\":\"%s\"}", err);
+  else snprintf(b, sizeof(b), "{\"ok\":true,\"reboot\":%d}", wifi ? 1 : 0);
+  sendJsonC(b);
+}
+
+static void apiReboot() {
+  g_rebootAt = millis() + 500;
+  g_rebootReq = true;
+  sendJsonC("{\"ok\":true}");
+}
+
+static void handleRoot() {
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
+}
+
+// Captive portal: the OS probes well-known URLs; anything unknown is sent to the UI
+static void handleNotFound() {
+  if (apActive) {
+    server.sendHeader("Location", "http://192.168.4.1/", true);
+    server.send(302, "text/plain", "");
+  } else {
+    server.send(404, "text/plain", "Not found");
+  }
+}
+
+static void webTask(void*) {
+  for (;;) {
+    server.handleClient();
+    if (apActive) dns.processNextRequest();
+    webTick();
+    vTaskDelay(2);
+  }
+}
+
+static void webBegin() {
+  netStart();
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/state", HTTP_GET, apiState);
+  server.on("/api/path", HTTP_GET, apiPath);
+  server.on("/api/scan", HTTP_GET, apiScan);
+  server.on("/api/key", HTTP_GET, apiKey);
+  server.on("/api/cmd", HTTP_GET, apiCmd);
+  server.on("/api/settings", HTTP_GET, apiSettingsGet);
+  server.on("/api/settings", HTTP_POST, apiSettingsSet);
+  server.on("/api/reboot", HTTP_GET, apiReboot);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  xTaskCreatePinnedToCore(webTask, "web", 10240, nullptr, 1, nullptr, 0);
+}
+
+// ---- main-loop side: execute what the web task queued ----
+static void processWebRequests() {
+  if (g_abortReq) {
+    g_abortReq = false;
+    pendingHas = false;
+    g_pendingKey = 0;
+    webKeyDeadline = 0;
+    abortAll("web");
+  }
+  char k = g_pendingKey;
+  if (k) {
+    g_pendingKey = 0;
+    bool moving = (k != '5' && k != ' ' && k != '0');
+    if (handleKey(k, true)) webKeyDeadline = moving ? millis() + 700 : 0;   // dead-man: no refresh -> stop
+  }
+  if (webKeyDeadline && (int32_t)(millis() - webKeyDeadline) >= 0) {
+    webKeyDeadline = 0;
+    if (state == ST_TEACH || state == ST_OVERRIDE || state == ST_MANUAL) handleKey('5', true);
+  }
+  if (pendingHas) {
+    char buf[96];
+    portENTER_CRITICAL(&g_mux);
+    strncpy(buf, pendingCmd, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    pendingHas = false;
+    portEXIT_CRITICAL(&g_mux);
+    handleCommand(buf);
+  }
+  if (g_settingsDirty) { g_settingsDirty = false; saveSettings(); }
+  if (g_rebootReq && (int32_t)(millis() - g_rebootAt) >= 0) {
+    abortAll("reboot");
+    motorsStop();
+    delay(100);
+    ESP.restart();
+  }
+}
+
+// ============================================================================
+// SETUP / LOOP
+// ============================================================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(800);
+  emit("{\"status\":\"booting\",\"v\":\"%s\"}", VERSION);
+
+  if (!LittleFS.begin(true)) emit("{\"error\":\"littlefs_failed\"}");
+
+  loadSettings();
+  paramsDefaults();
+  Params tmp;
+  if (loadBlob("/params.bin", &tmp, sizeof(tmp)) && tmp.magic == PARAMS_MAGIC) P = tmp;
+  memset(&path, 0, sizeof(path));
+  if (!(loadBlob("/path.bin", &path, sizeof(path)) && path.magic == PATH_MAGIC)) {
+    memset(&path, 0, sizeof(path));
+  }
+  emit("{\"status\":\"storage\",\"calibrated\":%d,\"marks\":%u,\"runs\":%u}", P.calibrated, path.nMarks, path.runs);
+
+  // Motors (PWM + DIR pins, or UART1 motor controller)
+  motorsBegin();
+  encodersInit();
+
+  // I2C + sensors
+  pinMode(LPN_PIN, OUTPUT);
+  digitalWrite(LPN_PIN, HIGH);
+  delay(10);
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(I2C_SPEED);
+
+  if (sensor.begin()) {
+    sensor.setResolution(64);
+    sensor.setRangingFrequency(15);
+    sensor.startRanging();
+    tofAvailable = true;
+    emit("{\"status\":\"tof_ready\"}");
+  } else {
+    emit("{\"error\":\"tof_init_failed\"}");
+  }
+
+  imu = MPU6050(MPU_ADDR_PRIMARY);
+  imu.initialize();
+  if (imu.testConnection()) {
+    imuAvailable = true;
+  } else {
+    imu = MPU6050(MPU_ADDR_SECONDARY);
+    imu.initialize();
+    if (imu.testConnection()) imuAvailable = true;
+  }
+  if (imuAvailable) {
+    imu.setFullScaleGyroRange(MPU6050_GYRO_FS_500);
+    imu.setFullScaleAccelRange(MPU6050_ACCEL_FS_2);
+    imu.setDLPFMode(MPU6050_DLPF_BW_42);
+    emit("{\"status\":\"imu_calibrating\",\"note\":\"keep the robot still\"}");
+    calibrateGyro();
+    initQuaternionFromAccel();
+    prevYaw = quatYaw();
+    lastImuUs = micros();
+    emit("{\"status\":\"imu_ready\"}");
+  } else {
+    emit("{\"error\":\"imu_not_found\"}");
+  }
+
+  floorFallback();                                    // valid model before the sensor task starts
+  xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, nullptr, 2, nullptr, 0);
+
+  // Fit the real floor plane (robot standing still on the homebase)
+  if (tofAvailable) {
+    if (!floorCalibrate())
+      emit("{\"warning\":\"floor_not_fitted\",\"note\":\"using fallback geometry; tilt the ToF down and run floorcal\"}");
+  }
+
+  webBegin();                                         // WiFi + web server (may wait up to 12 s for the router)
+
+  setPose(0, 0, 0);
+  lastTicks[0] = ticks(0);
+  lastTicks[1] = ticks(1);
+  curIdx = 0;
+  lastCtl = millis();
+
+  emit("{\"status\":\"ready\",\"note\":\"type help\"}");
+}
+
+void loop() {
+  pollSerial();
+  processWebRequests();
+  if (controlStep()) {
+    runState();
+    static uint32_t lastStatus = 0;
+    if (state != ST_IDLE && state != ST_CAL && state != ST_SCAN && millis() - lastStatus > 1000) {
+      lastStatus = millis();
+      printStatus();
+    }
+  }
+  delay(1);
+}
