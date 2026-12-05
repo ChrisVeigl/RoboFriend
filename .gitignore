@@ -1,3 +1,12 @@
 src/Pi/screenshot.jpg
+src/VoiceAssistant/AIHub/last_snapshot.jpg
 *.pyc
 *.iml
+venv
+.venv
+.vscode
+.pio
+voices
+whisper-small
+src/VoiceAssistant/AIHub/memory/
+__pycache__
