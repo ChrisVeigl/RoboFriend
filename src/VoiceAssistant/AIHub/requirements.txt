@@ -1,0 +1,41 @@
+# Robofriend voice assistant - Python dependencies
+# Tested layout: Windows 11, Python 3.10 - 3.12, NVIDIA GPU with CUDA 12
+#
+# Install inside the virtual environment:
+#   pip install -r requirements.txt
+
+# --- Audio / DSP -------------------------------------------------
+numpy
+scipy
+sounddevice
+
+# --- System monitoring -------------------------------------------
+psutil
+
+# --- Webcam / image analysis (optional) --------------------------
+# Without it the assistant runs, but the camera feature is disabled.
+opencv-python
+
+# --- Speech-to-text (Whisper on GPU) -----------------------------
+# faster-whisper also installs huggingface_hub, which provides the
+# "hf" command used to download the Whisper model.
+faster-whisper>=1.1.0
+ctranslate2>=4.5.0
+
+# CUDA 12 runtime libraries, installed via pip so no system-wide
+# CUDA toolkit is needed. The script registers the DLLs from
+# <venv>\Lib\site-packages\nvidia at startup.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
+
+# --- Text-to-speech ----------------------------------------------
+piper-tts>=1.3.0
+
+# --- Remote audio devices (ESP32-S3-BOX, listeners) --------------
+# WebSocket server, only used with --remote / --remote-only.
+websockets>=13.0
+
+# --- LLM client (talks to the local Ollama server) ---------------
+# >= 0.5 is required for the think=False option and for sending
+# camera pictures as raw bytes.
+ollama>=0.5.1
