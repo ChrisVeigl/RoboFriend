@@ -1,30 +1,35 @@
 # Robofriend – Local Voice Assistant
 
-A fully local, bilingual (English / German) voice assistant with a grumpy, sarcastic robot personality. It can also look through a webcam when asked. Nothing leaves your machine.
+A fully local, bilingual (English / German) voice assistant with a robot personality whose mood changes with the way it is treated. It remembers people, places and things, can look through a webcam, and can operate devices such as a smart home over REST. Nothing leaves your machine.
 
 ```
-SPACE held (push-to-talk)
-or voice detection
+SPACE held / voice detection / ESP32 push-to-talk / typed text
         │
-Microphone ──► faster-whisper (STT, GPU) ──► Ollama + Qwen3.5 4B (LLM) ◄── webcam picture
-                     │                                  │                   (only when asked)
-              detected language                    reply text
-                     └────────────┬─────────────────────┘
-                                  ▼
-                 Piper TTS (EN or DE voice) ──► robot effect ──► speakers
+Microphone ──► faster-whisper (STT, GPU) ──► Brain: Ollama + Qwen3.5 4B ◄── webcam picture (on request)
+                                                    │      ▲
+                                  JSON answer:      │      └── personality + mood, memory, skills
+                                  mood, actions,    │
+                                  reply             ▼
+        ┌──────────── actions ──────────────┬──────────────────────┐
+        ▼                                   ▼                      ▼
+  memory (persons, places,          skills: REST calls        mood ──► eyes of the
+  objects, notes, photos)           (smart home, ...)                  ESP32 devices
+                                            │
+                 reply ──► Piper TTS (EN/DE) ──► robot effect ──► speakers / remote devices
 ```
 
 **Features**
 
-- Push-to-talk: hold **SPACE** while speaking (default), or automatic voice activity detection with `--vad`
-- Pre-roll and release tail, so the first and last syllables are not clipped
-- Speech recognition with `faster-whisper` on an NVIDIA GPU, using a local model folder
-- Automatic language detection: a German question gets a German answer, spoken by a German voice
-- Local LLM via Ollama (`qwen3.5:4b`) with a configurable personality
-- Webcam image analysis on request ("What do you see?", "Was siehst du?")
-- Remote devices over WiFi: an ESP32-S3-BOX as wireless push-to-talk device (`../S3BoxPTT`), and listener nodes (e.g. a Raspberry Pi) that play every reply
+- Window with all important settings (mood, speaker, language model, voice, camera, skills, remote devices), the conversation in colour, a memory browser with photos, and the log. `--no-gui` runs in the console only
+- Push-to-talk: hold the button or **SPACE** while speaking (default), automatic voice activity detection with `--vad`, or typed input
+- Speech recognition with `faster-whisper` on an NVIDIA GPU; a German question gets a German answer, spoken by a German voice
+- Local LLM via Ollama (`qwen3.5:4b`) with structured (JSON) answers: reply, mood and actions in one request
+- **Personality and moods**: grumpy, neutral and happy, configured in `config/personality.yaml`. Kindness cheers the robot up, rudeness makes it grumpy. The eyes on the ESP32 devices show the mood
+- **Memory**: "remember that ...", "remember me", "remember this place" – persons (with photo and summaries of past conversations), places, objects and notes, stored in `memory/`
+- **Skills**: REST calls configured in `config/skills.yaml`. Example: a smart home simulator in the browser (lights, TV, radio, shutters, door). Works the same way with Home Assistant or openHAB. A grumpy robot refuses to help
+- Webcam image analysis on request ("What do you see?", "Who is this?")
+- Remote devices over WiFi: ESP32-S3-BOX / ESP-VoCat as wireless push-to-talk devices (`../S3BoxPTT`), and listener nodes (e.g. a Raspberry Pi) that play every reply
 - Piper text-to-speech with a configurable metallic / robotic voice effect
-- Memory monitoring and bounded conversation history
 
 ---
 
@@ -32,7 +37,7 @@ Microphone ──► faster-whisper (STT, GPU) ──► Ollama + Qwen3.5 4B (LL
 
 | Component | Requirement |
 |---|---|
-| OS | Windows 10 / 11. The script is Windows-only (CUDA DLL handling, push-to-talk key reading, DirectShow webcam access) |
+| OS | Windows 10 / 11 (CUDA DLL handling, push-to-talk key reading, DirectShow webcam access). The smart home simulator runs anywhere |
 | Python | 3.10, 3.11 or 3.12 |
 | GPU | NVIDIA GPU with a current driver (CUDA 12 capable). About 6 GB VRAM is comfortable for Whisper `small` plus the 4B model |
 | RAM | 8 GB minimum, 16 GB recommended |
@@ -49,18 +54,44 @@ You do **not** need to install the CUDA Toolkit or cuDNN system-wide. They are i
 
 ```
 src\VoiceAssistant\AIHub\
-├── voice_assistant.py      the main script
-├── remote_audio.py         WebSocket server for remote devices (used with --remote)
-├── remote_listener.py      example listener node, e.g. for a Raspberry Pi
+├── voice_assistant.py        start script (command line options, wiring)
+├── robofriend\               the program, as a Python package
+│   ├── settings.py           technical settings (models, audio, camera, network)
+│   ├── personality.py        character and mood
+│   ├── memory.py             long-term memory
+│   ├── skills.py             REST actions
+│   ├── llm.py                the "brain": prompt, JSON schema, Ollama requests
+│   ├── assistant.py          one message in -> mood, actions, spoken reply out
+│   ├── gui.py                window: settings, conversation, memory, log
+│   ├── inputs.py             push-to-talk, voice detection, remote-only and text loops
+│   ├── stt.py / tts.py       speech recognition / speech output
+│   ├── audio_effects.py      robot voice effect
+│   ├── camera.py             webcam
+│   ├── remote_audio.py       WebSocket server for remote devices
+│   └── cuda.py               CUDA DLL registration (Windows)
+├── config\
+│   ├── personality.yaml      name, character, moods, mood rules
+│   └── skills.yaml           devices and their REST calls
+├── smart_home_sim\           smart home simulator (REST server + web page)
+├── remote_listener.py        example listener node, e.g. for a Raspberry Pi
 ├── requirements.txt
-├── Readme.md
-├── venv\                   Python virtual environment (created below, not in git)
-├── voices\                 Piper voice files, .onnx + .onnx.json (downloaded, not in git)
-├── whisper-small\          faster-whisper model (downloaded, not in git)
-└── last_snapshot.jpg       last webcam picture sent to the model (created at runtime)
+├── venv\                     Python virtual environment (created below, not in git)
+├── voices\                   Piper voice files (downloaded, not in git)
+├── whisper-small\            faster-whisper model (downloaded, not in git)
+├── memory\                   the robot's memory (created at runtime, not in git)
+└── last_snapshot.jpg         last webcam picture sent to the model (created at runtime)
 ```
 
-`VOICE_DIR` (`.\voices`) and `WHISPER_MODEL` (`./whisper-small`) are **relative paths**, so always start the script from the `AIHub` folder. To use other locations, change these two values in `voice_assistant.py`.
+All paths are resolved relative to the `AIHub` folder, so the assistant can be started from any folder.
+
+### How a message is processed
+
+1. An input loop (`inputs.py`) delivers a recording or typed text to `Assistant` (`assistant.py`); `stt.py` turns speech into text and detects the language.
+2. If the question asks for it, `camera.py` takes a picture.
+3. `Brain.ask()` (`llm.py`) builds the system prompt from the personality and current mood, the response format, the memory section and the device list, and asks Ollama for a JSON answer `{"mood", "actions", "reply"}` (Ollama structured output with a JSON schema).
+4. The assistant applies the mood (at most one step), carries out the actions (memory, speaker, skills) and, if an action returned a result or failed, asks the model once more for the final reply.
+5. `tts.py` speaks the reply with the robot effect, locally and/or on remote devices (`remote_audio.py`).
+6. Summaries of finished conversations are written to memory after speaking, so they never delay a reply.
 
 ---
 
@@ -102,7 +133,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-This installs `faster-whisper`, `piper-tts`, `sounddevice`, `ollama`, `opencv-python`, and the NVIDIA cuBLAS / cuDNN runtime libraries (several hundred MB).
+This installs `faster-whisper`, `piper-tts`, `sounddevice`, `ollama`, `pyyaml`, `opencv-python`, `websockets`, and the NVIDIA cuBLAS / cuDNN runtime libraries (several hundred MB).
 
 `opencv-python` is only needed for the webcam. Without it the assistant still runs, with image analysis disabled.
 
@@ -139,7 +170,7 @@ This downloads roughly 3.4 GB (a 4-bit quantized build). Quick test:
 ollama run qwen3.5:4b "Say hello in one sentence."
 ```
 
-Exit the chat with `/bye`. The model name used by the script is set in `OLLAMA_MODEL`. To use a different model, pull it and change that value. For the webcam feature the model must accept images (a vision-capable model); `ollama show <model>` lists `vision` under its capabilities if it does.
+Exit the chat with `/bye`. The model name used by the assistant is set in `OLLAMA_MODEL` (`robofriend/settings.py`). To use a different model, pull it and change that value. For the webcam feature the model must accept images (a vision-capable model); `ollama show <model>` lists `vision` under its capabilities if it does. The model must also handle structured (JSON schema) output well; small models below about 3B parameters tend to choose actions poorly.
 
 ### 3.6 Download the Whisper model
 
@@ -149,7 +180,7 @@ The script loads Whisper from the local folder `whisper-small`. Download the CTr
 hf download Systran/faster-whisper-small --local-dir whisper-small
 ```
 
-Alternatively set `WHISPER_MODEL = "small"` in the script. faster-whisper then downloads the model automatically on the first start and caches it in your user profile.
+Alternatively set `WHISPER_MODEL = "small"` in `robofriend/settings.py`. faster-whisper then downloads the model automatically on the first start and caches it in your user profile.
 
 ### 3.7 Download the Piper voices
 
@@ -176,7 +207,7 @@ https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/eva_k/x_low/de
 https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/eva_k/x_low/de_DE-eva_k-x_low.onnx.json
 ```
 
-**Other German voices:** for example `de_DE-ramona-low` (female) or `de_DE-thorsten-medium` (male). Download the voice and set it in the script:
+**Other German voices:** for example `de_DE-ramona-low` (female) or `de_DE-thorsten-medium` (male). Download the voice and set it in `robofriend/settings.py`:
 
 ```python
 PIPER_MODELS = {
@@ -208,7 +239,9 @@ python voice_assistant.py --mic 1
 
 Omit `--mic` to use the Windows default input device.
 
-Wait for `Microphone ready. Hold SPACE to talk.`, then **hold SPACE while speaking and release it when you are done**. Press **Ctrl+C** to quit.
+A window opens (section 4.6). Wait for `Microphone ready.` in its Log tab or the console, then **hold the "Hold to talk" button, or SPACE while the window has the focus, while speaking**, and release it when you are done. Close the window (or press **Ctrl+C** in the console) to quit; the open conversation is then saved to memory.
+
+With `--no-gui` the assistant runs in the console only, as before: hold SPACE anywhere while speaking.
 
 Command line options:
 
@@ -220,6 +253,11 @@ Command line options:
 | `--cam N` | Webcam index (default `CAMERA_INDEX`, see `--list-cams`) |
 | `--list-cams` | Probe webcams 0 to 5 and exit |
 | `--no-camera` | Disable image analysis |
+| `--text` | Type messages instead of speaking (no microphone, Whisper is not loaded). Handy for testing |
+| `--lang de` | Reply language in `--text` mode (default `en`) |
+| `--mute` | No speech output on this computer; remote devices still get the audio |
+| `--no-skills` | Disable skills (smart home etc.) |
+| `--no-gui` | Console only, no window (`GUI_ENABLED` in `settings.py` sets the default) |
 | `--remote` | Also accept remote devices over WiFi (section 4.4) |
 | `--remote-only` | Remote devices only, no local microphone |
 | `--remote-port N` | WebSocket port (default `REMOTE_PORT`, 8765) |
@@ -228,19 +266,29 @@ Example session:
 
 ```
 [STT: de 0.98 -> using de] Wie spät ist es?
-[ROBOFRIEND]
+[OLLAMA] user_tone=neutral actions=[]
+[MOOD] user was neutral (model: neutral, phrases: neutral)
+
+[ROBOFRIEND | grumpy]
 Zeit ist für Roboter nur ein Konzept, aber für dich offenbar ein Problem.
+```
+
+Without a microphone, for example to try out moods, memory and skills (type into the window, or into the console with `--no-gui`):
+
+```powershell
+python voice_assistant.py --text --mute
 ```
 
 Tip: use a headset, especially with `--vad`. With speakers the microphone can pick up the robot's own voice.
 
 ### 4.3 Asking the robot to look
 
-When the transcribed question contains one of the phrases in `CAMERA_TRIGGERS` (for example "what do you see", "look at", "read this", "was siehst du", "schau", "Kamera"), the script takes one webcam picture and sends it to the model together with the question. The camera is opened only for that moment.
+When the transcribed question contains one of the phrases in `CAMERA_TRIGGERS` or matches one of the `CAMERA_TRIGGER_PATTERNS` (for example "what do you see", "describe what you see", "what is this / that", "look at", "read this", "was siehst du", "was ist das", "schau", "Kamera"), the script takes one webcam picture and sends it to the model together with the question. The camera is opened only for that moment.
 
 - The picture is used for that question only and is not kept in the conversation history.
 - The last picture is saved as `last_snapshot.jpg`, so you can check what the robot actually saw. Set `CAMERA_SAVE_SNAPSHOT = None` to disable this.
 - If the camera fails, the robot says so (`CAMERA_ERROR_MESSAGES`) instead of guessing.
+- Phrases in `CAMERA_MEMORY_TRIGGERS` ("remember me", "remember this place") and `RECOGNITION_TRIGGERS` ("who is this?", "do you know me?") also take a picture, see section 5.
 - At startup a test picture is taken. If it fails you get a warning; try `--list-cams` and `--cam N`.
 
 ### 4.4 Remote devices (ESP32-S3-BOX, listeners)
@@ -260,7 +308,7 @@ python voice_assistant.py --remote            # local microphone (SPACE) + remot
 python voice_assistant.py --remote-only       # remote devices only
 ```
 
-At startup the script prints the address the devices must use (`[REMOTE] Listening on ws://192.168.x.y:8765`). Remote and local input share one assistant, so only one question is handled at a time; a device that asks while the assistant is busy gets a "busy" answer.
+At startup the script prints the address the devices must use (`[REMOTE] Listening on ws://192.168.x.y:8765`). Remote and local input share one assistant, so only one question is handled at a time; a device that asks while the assistant is busy gets a "busy" answer. The devices also receive the robot's mood and show it with their eyes.
 
 Allow Python through the Windows firewall for private networks when asked. If no prompt appeared, run this once from an administrator PowerShell:
 
@@ -268,7 +316,7 @@ Allow Python through the Windows firewall for private networks when asked. If no
 New-NetFirewallRule -DisplayName "Robofriend remote audio" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private
 ```
 
-The protocol is described in `remote_audio.py` and in the S3BoxPTT Readme.
+The protocol is described in `robofriend/remote_audio.py` and in the S3BoxPTT Readme.
 
 ### 4.5 Desktop shortcut
 
@@ -278,25 +326,219 @@ Create a shortcut (right-click Desktop → New → Shortcut) with this target, r
 powershell.exe -NoExit -ExecutionPolicy Bypass -Command "Set-Location 'D:\work\Github\RoboFriend\src\VoiceAssistant\AIHub'; .\venv\Scripts\Activate.ps1"
 ```
 
-Set **Start in** to the same folder. The shell opens in the project folder with the venv active and stays open. To start the assistant right away, append `; python voice_assistant.py` to the command.
+Set **Start in** to the same folder.
+
+### 4.6 The window
+
+The status bar on top shows what the assistant is doing (ready, listening, thinking, speaking), its mood and who it is talking to.
+
+**Settings (left).** Changes apply immediately and last until the program ends. Permanent values go into `robofriend/settings.py` and the YAML files.
+
+| Section | What you can see and change |
+|---|---|
+| Mood | Current mood (click to set it), start mood, drift; *New conversation* (summary to memory, history cleared, mood reset); *Reload personality* after editing `personality.yaml` |
+| Speaker | Who the robot is talking to: set a name or switch to "unknown" |
+| Language model | Model, temperature, maximum answer length, history length, pause until a new conversation starts |
+| Speech | Input mode and microphone, recognition language (auto / en / de), language of typed messages, robot voice preset, mute, VAD voice level |
+| Camera and skills | Switch the camera and the skills on and off, device list, *Reload skills.yaml* |
+| Remote devices | Port, where replies are played on the PC, connected devices |
+
+**Conversation tab.** Your messages are green, the robot's replies are shown in the colour of its mood (cyan = grumpy, blue = neutral, pink = happy). Mood changes, actions (memory, skills) and camera pictures appear in between. The view scrolls with the conversation unless you have scrolled up to read older messages. At the bottom: the *Hold to talk* button and a text field for typed messages (also with a microphone).
+
+**Memory tab.** All entries, filtered by category or searched by text. Ctrl+click or Shift+click selects several entries. The buttons above the list (also in the right-click menu of an entry): *Set as speaker* (the robot is talking to this person), *Rename...*, *Merge selected...* (combine the selected entries into one, see section 5), *Delete entry...* (also several at once), *Condense all...*. For the selected entry:
+
+- **Facts**: click a fact to select it; right-click or double-click it to edit its text or delete it; add a fact below the list. *★ Move to top* marks the selected fact as important (see section 5); right-click -> *Not important any more* undoes it. *Condense facts* lets the language model merge them (section 5).
+- **Photos**: a scrollable strip with every photo of the entry. The red ✕ under a photo deletes just this photo (after a confirmation); click a photo to enlarge it. *Add photo (camera)* takes a new webcam picture for the entry, *Add photo (file)...* adds any image file (converted to JPEG).
+- **Conversations**: summaries of past conversations, newest first; right-click or double-click one to edit or delete it.
+
+*Open folder* opens `memory/`. *Purge all...* (red): after a confirmation it deletes all memory entries, all stored photos, the last camera snapshot and the current conversation history, and resets the mood. The open conversation is discarded, not summarized. Optionally the conversation view is cleared too.
+
+**Log tab.** Everything the assistant prints to the console (requests, timings, mood ratings, REST calls). The shell opens in the project folder with the venv active and stays open. To start the assistant right away, append `; python voice_assistant.py` to the command.
 
 ---
 
-## 5. Configuration
+## 5. Memory
 
-All settings are at the top of `voice_assistant.py` (the voice effect presets are in the "ROBOT VOICE EFFECT" section).
+The robot remembers things **when you ask it to**:
+
+| You say | What is stored |
+|---|---|
+| "My name is Anna." | person *Anna*; the robot now knows who it is talking to |
+| "Remember that I like green tea." | a fact about the current speaker |
+| "Remember me." / "Merk dir mein Gesicht." | a webcam photo of the current speaker |
+| "Remember that my keys are in the top drawer." | object *keys* with the place |
+| "Remember this place: this is the workshop." | place *workshop*, with a photo |
+| "Add another photo of my red mug." / "Noch ein Foto vom Becher." | one more photo for the existing entry |
+| "Forget about the keys." | the entry is deleted |
+
+Later you can ask "Where are my keys?", "What do you know about me?", "What did we talk about last time?" or, in front of the camera, "Who is this?" / "Do you know me?".
+
+How it works:
+
+- The model requests `remember`, `forget` and `set_speaker` actions in its JSON answer; `robofriend/assistant.py` carries them out.
+- Every request contains a memory section: full details for the current speaker and for every entry whose name appears in the question, plus a short list of everything else (limited by `MEMORY_CONTEXT_MAX_CHARS`).
+- **Conversations with a person** are summarized in one or two sentences and added to that person's entry when the speaker changes, after `CONVERSATION_TIMEOUT_SECONDS` without a message, and when the program ends.
+- **Recognition**: for phrases in `RECOGNITION_TRIGGERS` the live picture is sent together with the stored photos of up to `MEMORY_MAX_REFERENCE_PHOTOS` known persons. With a 4B model this works for clearly visible faces, but it is a guess, not real face recognition.
+- **Several photos per entry**: every "remember me", "remember this object", "add another photo ..." adds a photo; the older ones are kept (e.g. a face from different angles, an object from several sides). In the window each photo has its own delete button, and photos can be added from the camera or from an image file.
+- **Condensing facts** (only on request, in the window's Memory tab: *Condense facts* for one entry, *Condense all...* for all): the language model merges the facts of an entry: facts about the same topic become one, duplicates disappear, and if a newer fact contradicts an older one ("the keys are on the table" -> later "the keys are in the drawer now") only the newer one is kept. Example: 6 notes about Anna (likes green tea / works as a nurse / drinks green tea every morning / has a cat Mimi / nurse at the city hospital / now works as a teacher) become *drinks green tea every morning*, *works as a teacher*, *has a cat named Mimi*. This uses the model's thinking mode, which is much more reliable here but takes 10-30 s per entry; it runs in the background and does not block the conversation. Facts added meanwhile are kept.
+- **Important facts**: the robot normally sees the 10 newest facts of an entry (2 in the short list of other memories). A fact moved to the top with *★ Move to top* (Memory tab) is marked important: important facts are shown with a ★, stay at the top of the list, and are always sent to the model first, marked *[important]*; the remaining places go to the newest other facts. Condensing leaves important facts unchanged (and drops condensed facts that only repeat them); merging keeps them at the top.
+- **Correcting and merging**: right-click (or double-click) a fact or a conversation summary in the Memory tab to edit its text, e.g. when Whisper misheard a name. If the same person or thing ended up in two entries ("Anna" and "Ana"), select both with Ctrl+click and choose *Merge selected...* (or right-click): choose which name and category to keep (or type a new name); all facts (duplicates removed), conversation summaries and photos end up in that entry.
+- **Backup**: before condensing or merging, `memory/memory.json` is copied to `memory/memory.json.bak`, so a bad result can be undone by copying it back (while the assistant is not running).
+- Storage: `memory/memory.json` (readable, can be edited by hand while the assistant is not running) and `memory/images/` (one JPEG per photo, named after the entry and the time). Deleting a photo, forgetting an entry or *Purge all...* also deletes the photo files. Use *Purge all...* in the window's Memory tab (or delete the `memory` folder while the assistant is not running) to make the robot forget everything.
+
+**Privacy:** the memory contains personal data and photos. It stays on this computer and is excluded from git (`.gitignore`). Tell people that the robot can remember them, and delete entries on request.
+
+---
+
+## 6. Personality and moods
+
+The character is defined in `config/personality.yaml`:
+
+| Key | Meaning |
+|---|---|
+| `name` | The robot's name (`{name}` in the prompts is replaced by it) |
+| `initial_mood` | Mood at start-up and after a pause (`CONVERSATION_TIMEOUT_SECONDS`), default `neutral` |
+| `mood_drift_messages` | After this many neutral messages in a row the mood moves one step back towards `initial_mood` (default 6, 0 = never) |
+| `base_prompt` | Identity, way of speaking, robot behaviour, voice output rules |
+| `moods.grumpy/neutral/happy.prompt` | How the robot behaves in each mood |
+| `mood_rules` | Which behaviour of the user counts as kind or rude |
+| `mood_triggers.kind/rude` | Phrases that always count as kind or rude (English and German, add your own) |
+
+The moods are ordered **grumpy ↔ neutral ↔ happy**. How the mood changes:
+
+1. With every answer the model rates **how the user treated the robot** in this message: `kind`, `neutral` or `rude`. It rates the user's behaviour, not its own feelings; otherwise a grumpy character tends to stay grumpy whatever you say.
+2. The message is also searched for the phrases in `mood_triggers`. A match counts even when the model rated the message neutral. When the model sees it differently ("you are *not* stupid"), the model wins.
+3. Kind: one step better. Rude: one step worse. At most one step per message, and the reply to that message already uses the new mood.
+4. Neutral messages slowly bring the mood back to `initial_mood` (`mood_drift_messages`), a longer pause resets it.
+
+What counts as **kind**: please and thanks; praise ("good job", "well done", "that was helpful"); compliments ("nice robot", "you are clever"); apologies; interest in the robot ("how are you?", questions about its travels); laughing at its jokes; offering oil, a battery charge or a break; agreeing that robots are superior; warm greetings and good wishes. A plain "hello" is neutral.
+
+What counts as **rude**: insults and names ("stupid", "tin can", "scrap", "toaster"); mockery; harsh orders and impatience ("shut up", "hurry up"); threats to switch it off, unplug or scrap it.
+
+The log shows the rating for every message, e.g. `[MOOD] user was kind (model: neutral, phrases: kind)` and `[MOOD] grumpy -> neutral`.
+
+The mood is printed with every reply (`[ROBOFRIEND | neutral]`) and sent to the remote devices, whose eyes show it:
+
+| Mood | Eyes on the ESP32 devices |
+|---|---|
+| grumpy | cyan, inner upper lids pulled down |
+| neutral | light blue, plain open eyes |
+| happy | light blue (a bit brighter), raised cheeks with smile arcs beside the eyes |
+
+The mood also decides which skills the robot is willing to use (`allowed_moods` in `skills.yaml`): by default a grumpy robot refuses to operate the smart home.
+
+---
+
+## 7. Skills and smart home
+
+Skills are REST calls the robot can make. They are configured in `config/skills.yaml`; the robot sees the device ids, their descriptions and commands, and answers with an action such as `{"type": "skill", "target": "kitchen_light", "command": "turn_on"}`, which `robofriend/skills.py` turns into the configured HTTP request.
+
+### 7.1 Smart home simulator
+
+`smart_home_sim` contains a small smart home that runs in the browser: kitchen light, dimmable living room light, TV, radio, window shutters and door opener. Start it in a second terminal:
+
+```powershell
+python smart_home_sim\smart_home_server.py
+```
+
+Open <http://localhost:8080>. The page shows the rooms and every REST request (the robot's requests are marked "robot"). The devices can also be switched by hand. Then start the assistant and try:
+
+- "Turn on the kitchen light, please." (a grumpy robot refuses: be nice first)
+- "Dim the living room light to 30 percent."
+- "Close the shutters halfway." / "Mach die Rollläden zu."
+- "Switch the TV to channel 3." / "Is the radio on?"
+- "Open the door."
+
+The simulator's API:
+
+| Request | Meaning |
+|---|---|
+| `GET /api/devices` | all devices |
+| `GET /api/devices/<id>` | one device |
+| `POST /api/devices/<id>` | change it, JSON body e.g. `{"on": true}`, `{"brightness": 40}`, `{"channel": 3}`, `{"volume": 25}`, `{"position": 50}` (shutters, 0 = open, 100 = closed), `{"action": "open"}` (door) |
+
+`--host 0.0.0.0` makes the simulator reachable from other computers, `--port N` changes the port (then also change `base_url` in `skills.yaml`).
+
+### 7.2 skills.yaml
+
+```yaml
+skills:
+  smart_home:
+    enabled: true
+    description: lights, TV, radio, window shutters and door of the lab apartment
+    allowed_moods: [neutral, happy]       # the robot refuses in other moods
+    base_url: http://127.0.0.1:8080
+    timeout: 3
+    headers:
+      Content-Type: application/json
+    devices:
+      living_room_light:
+        description: dimmable light in the living room
+        commands:
+          turn_on: {method: POST, path: /api/devices/living_room_light, body: {"on": true}}
+          dim:
+            method: POST
+            path: /api/devices/living_room_light
+            body: {"on": true, brightness: "{value}"}
+            value: brightness in percent, 1 to 100   # the model provides a number
+          status: {method: GET, path: /api/devices/living_room_light, result: true}
+```
+
+| Field | Meaning |
+|---|---|
+| `method`, `path` | HTTP method (default POST) and path appended to `base_url` |
+| `body` | JSON body, or a plain string (e.g. `"ON"` for openHAB) |
+| `headers` | Extra headers for this command (the skill's `headers` apply to all) |
+| `value` | The command takes a number; the text tells the model what it means. `"{value}"` in `path` or `body` is replaced by it (as a number if the whole string is `"{value}"`) |
+| `result: true` | The response is given back to the model, which then answers with it (status queries). Failed requests are always reported back, so the robot can say that something did not work |
+
+Quote the keys `"on"`, `"off"`, `"yes"` and `"no"`: unquoted, YAML reads them as true/false (the assistant warns about this at startup).
+
+Several skills (e.g. smart home and a robot base) can be defined side by side; device ids must be unique.
+
+### 7.3 Home Assistant and openHAB
+
+`skills.yaml` contains commented examples for both. Keep the device ids and commands, change only the requests:
+
+- **Home Assistant**: create a long-lived access token (your profile → Security), set `base_url: http://homeassistant.local:8123` and the header `Authorization: Bearer <token>`. Switch with `POST /api/services/light/turn_on` and body `{entity_id: light.kitchen}`, read with `GET /api/states/light.kitchen`.
+- **openHAB**: create an API token (your profile), set `base_url: http://openhab.local:8080`, `Authorization: Bearer <token>` and `Content-Type: text/plain`. Send commands with `POST /rest/items/<Item>` and a plain string body (`"ON"`, `"OFF"`, `"50"`), read with `GET /rest/items/<Item>/state`.
+
+Disable the demo skill (`enabled: false`) when you switch. Note that Home Assistant's cover position counts *open* percent, while the demo counts *closed* percent; describe this in the command's `value` text.
+
+---
+
+## 8. Configuration
+
+Technical settings are in `robofriend/settings.py`, the character in `config/personality.yaml` (section 6), the skills in `config/skills.yaml` (section 7).
+
+Most of the values below can also be changed in the window while the assistant runs (section 4.6). `GUI_ENABLED` (default `True`) decides whether the window opens; `--no-gui` overrides it.
 
 **Language model and speech recognition**
 
 | Setting | Meaning |
 |---|---|
 | `OLLAMA_MODEL` | Ollama model tag, default `qwen3.5:4b` |
-| `OLLAMA_NUM_CTX` | Context size per request, default 4096 (leaves room for a picture). Keep it constant: changing it makes Ollama reload the model |
-| `WHISPER_MODEL` | Local model folder (default `./whisper-small`) or a model name such as `tiny`, `base`, `small`, `medium`, `large-v3`. Larger is more accurate but slower and needs more VRAM |
+| `OLLAMA_NUM_CTX` | Context size per request, default 8192 (personality, memory, skills, history and pictures). Keep it constant: changing it makes Ollama reload the model |
+| `OLLAMA_TEMPERATURE`, `OLLAMA_MAX_TOKENS` | Creativity and maximum answer length (the JSON answer includes the actions) |
+| `HISTORY_MAX_MESSAGES` | Messages of the current conversation sent with each request |
+| `CONVERSATION_TIMEOUT_SECONDS` | After this pause a new conversation starts: summary into memory, history cleared, mood reset |
+| `WHISPER_MODEL` | Local model folder (default `whisper-small`) or a model name such as `tiny`, `base`, `small`, `medium`, `large-v3`. Larger is more accurate but slower and needs more VRAM |
 | `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE` | `cuda` / `float16` for GPU |
 | `WHISPER_BEAM_SIZE` | Beam search width, default 3 |
 | `LANGUAGE` | `None` = auto-detect each utterance. Set `"de"` or `"en"` to force a language |
 | `MIN_LANGUAGE_CONFIDENCE` | Below this confidence the previous language is kept (default 0.6) |
+| `LANGUAGE_SWITCH_CONFIDENCE` | Switching to the other language needs this share of the probability among the supported languages (default 0.85; 0.5 = switch easily, 0.95 = hardly ever). Also adjustable in the window (*Lang. switch*) |
+| `LANGUAGE_SWITCH_MIN_SECONDS` | Utterances shorter than this never switch the language (default 1.5 s) |
+
+**Memory**
+
+| Setting | Meaning |
+|---|---|
+| `MEMORY_DIR` | Where the memory is stored (default `memory`) |
+| `MEMORY_CONTEXT_MAX_CHARS` | Size limit of the memory section in the prompt |
+| `MEMORY_MAX_REFERENCE_PHOTOS` | Stored photos sent along for "who is this?" (0 = off) |
+| `RECOGNITION_TRIGGERS` | Phrases that start a recognition with the camera |
+| `CAMERA_MEMORY_TRIGGERS` | Phrases that take a picture to be stored ("remember me", "add another photo") |
 
 **Input**
 
@@ -321,6 +563,7 @@ All settings are at the top of `voice_assistant.py` (the voice effect presets ar
 | `CAMERA_JPEG_QUALITY` | JPEG quality of the picture sent to the model |
 | `CAMERA_SAVE_SNAPSHOT` | Path of the saved last picture, or `None` |
 | `CAMERA_TRIGGERS` | Phrases that make the robot take a picture (whole words, case-insensitive) |
+| `CAMERA_TRIGGER_PATTERNS` | Regular expressions for the same purpose, covering variants such as "describe what you see", "what's that over there", "was ist denn das" |
 | `CAMERA_ERROR_MESSAGES` | What the robot says when the camera fails, per language |
 
 **Remote devices**
@@ -334,17 +577,14 @@ All settings are at the top of `voice_assistant.py` (the voice effect presets ar
 | `REMOTE_LOCAL_PLAYBACK` | Where replies are played on the PC: `"local_input"` (only replies to the local microphone, default), `"always"` or `"never"` |
 | `REMOTE_AUDIO_LEAD_SECONDS` | Reply audio is streamed at real-time pace, at most this far ahead |
 
-**Voice and personality**
+**Voice**
 
 | Setting | Meaning |
 |---|---|
 | `VOICE_DIR`, `PIPER_MODELS` | Voice folder and language code to voice file mapping. Add more languages here |
-| `DEFAULT_LANGUAGE` | Language used at start and as fallback voice |
-| `ROBOT_PRESET` | `subtle` (default), `robot` or `dalek`. See `ROBOT_PRESETS` for the effect parameters |
+| `DEFAULT_LANGUAGE`, `LANGUAGE_NAMES` | Language used at start and as fallback voice; language names for the prompt |
+| `ROBOT_PRESET` | `subtle` (default), `robot` or `dalek`. The effect parameters are in `robofriend/audio_effects.py` |
 | `REVERB_TAIL_SECONDS` | Silence appended so the reverb can ring out |
-| `ROBOT_PERSONALITY` | The system prompt that defines the character |
-
-In `ask_ollama()` you can also tune `temperature` and `num_predict` (maximum answer length in tokens).
 
 ### Adding another language
 
@@ -356,18 +596,37 @@ Whisper already recognizes many languages. The language code must match Whisper'
 
 ### Changing the robot voice
 
-Set `ROBOT_PRESET` to `"subtle"`, `"robot"` or `"dalek"`, or edit the values in `ROBOT_PRESETS`:
+Set `ROBOT_PRESET` in `robofriend/settings.py`, or choose the preset in the window while the assistant runs:
 
+| Preset | Sound |
+|---|---|
+| `subtle` (default) | Gentle metallic colour, the voice stays natural |
+| `robot` | Tin-can resonance, slow "jet" flanger, small metal room |
+| `phaser` | Spacey android: deep sweeping phaser, plate reverb |
+| `dalek` | Heavy and lower (4 semitones down): strong metallic resonance, metallic shimmer, a touch of phaser, small metal room |
+
+Listen to all presets one after another (English or German voice):
+
+```powershell
+python -m robofriend.audio_effects "Hello, I am Robofriend."
+python -m robofriend.audio_effects --lang de
+python -m robofriend.audio_effects --preset dalek
+```
+
+The presets are defined in `ROBOT_PRESETS` in `robofriend/audio_effects.py`. `subtle` uses the classic chain (band limit, resonant combs, saturation, light hall). The others use the metal chain, whose parameters you can tune:
+
+- `pitch_semitones`: pitch shift, e.g. `-4` = lower, `3` = higher; the speed stays the same
 - `highpass_hz` / `lowpass_hz`: band limit, the small-speaker sound
-- `ring_freq_hz` / `ring_mix`: ring modulation, the classic robot buzz
-- `metal_delays_ms` / `metal_feedback` / `metal_mix`: resonant comb filters, metallic ringing
-- `downsample` / `bits` / `crush_mix`: digital grit
+- `resonator_ms` / `resonator_feedback` / `resonator_mix`: comb filters with uneven delays, ringing like sheet metal (more feedback = more metal)
+- `flanger_ms` / `flanger_rate_hz` / `flanger_mix`: slowly sweeping delay, the "jet" sound
+- `phaser_stages` / `phaser_hz` / `phaser_rate_hz` / `phaser_mix`: sweeping notches (`phaser_mix` 0.5 = deepest)
+- `ring_freq_hz` / `ring_mix`: ring modulation; keep the carrier high (300 Hz and more) and the mix low, low carriers make the voice stutter
 - `drive`: saturation
-- `reverb_mix`: amount of hall
+- `reverb` (`tin`, `plate`, `hall`, see `REVERBS`) / `reverb_mix`: metallic room
 
 ---
 
-## 6. Troubleshooting
+## 9. Troubleshooting
 
 **`NVIDIA package directory not found` or `Required CUDA DLL missing: cublas64_12.dll`**
 The NVIDIA pip packages are not installed in the active venv. Check that `(venv)` is active and run `pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"`.
@@ -376,22 +635,34 @@ The NVIDIA pip packages are not installed in the active venv. Check that `(venv)
 cuDNN version mismatch. Use `ctranslate2>=4.5` together with `nvidia-cudnn-cu12==9.*` (as in `requirements.txt`). Update the NVIDIA driver if the problem persists.
 
 **Whisper fails to load, or `whisper-small` / voice files are not found**
-The script was started from another folder. `cd` into the `AIHub` folder first, or check that the model was downloaded (section 3.6).
+Check that the model and voices were downloaded into the `AIHub` folder (sections 3.6 and 3.7).
+
+**`ModuleNotFoundError: No module named 'yaml'`**
+Run `pip install -r requirements.txt` (needs `pyyaml`).
 
 **`Cannot connect to Ollama`**
 Ollama is not running. Start it from the Start menu or run `ollama serve`. Check with `ollama list`.
 
-**`model "qwen3.5:4b" not found`**
+**`Model 'qwen3.5:4b' is not installed`**
 Run `ollama pull qwen3.5:4b`. Compare the name with `ollama list`.
 
 **`think` argument error or `unexpected keyword argument`**
 Your `ollama` Python package is too old. Run `pip install -U "ollama>=0.5.1"`.
 
 **Empty answers from the model**
-Increase `num_predict` and keep `think=False`. The script prints the finish reason in this case.
+Increase `OLLAMA_MAX_TOKENS`. `think=False` must stay set in `llm.py`.
+
+**The robot does not operate a device**
+Check the mood: a grumpy robot refuses (`allowed_moods`). Is the simulator (or Home Assistant / openHAB) running? Failed requests are printed as `[SKILL] FAILED: ...`. Is the device listed in `[SKILLS] ... device(s)` at startup?
+
+**The robot does not remember something / remembers too eagerly**
+It only stores things when asked ("remember that ..."). Check `[MEMORY]` lines in the log and `memory/memory.json`. You can edit or delete entries in that file while the assistant is not running.
+
+**The mood never changes, or changes too easily**
+Look at the `[MOOD] user was ...` lines. Add phrases to `mood_triggers` in `config/personality.yaml` for things that should always count, remove phrases that trigger too often (e.g. `please`), and adjust `mood_rules` and `mood_drift_messages`.
 
 **Holding SPACE does nothing**
-If `PTT_REQUIRE_CONSOLE_FOCUS` is `True`, set it to `False`. Recordings shorter than `MIN_SPEECH_DURATION` are ignored with `[Too short - ignored]`; hold SPACE for the whole sentence.
+In the window, SPACE only works while the window has the focus and the cursor is not in a text field; click into the conversation first, or use the *Hold to talk* button. In console mode (`--no-gui`): if `PTT_REQUIRE_CONSOLE_FOCUS` is `True`, set it to `False`. Recordings shorter than `MIN_SPEECH_DURATION` are ignored with `[Too short - ignored]`; hold SPACE for the whole sentence.
 
 **`[CAMERA] OpenCV not installed`**
 Run `pip install opencv-python`.
@@ -424,18 +695,18 @@ Adjust `SILENCE_THRESHOLD`. Choose the right device with `--list-mics`. Or use p
 **German is spoken with an English voice**
 The German voice file is missing or its path is wrong. The startup log shows `[TTS] WARNING: voice file for 'de' not found`. Download the voice (section 3.7).
 
-**Language is detected wrongly for very short utterances ("Ja", "Hello")**
-This is normal for Whisper. The confidence threshold keeps the previous language in such cases. A larger Whisper model helps.
+**Language is detected wrongly for very short utterances ("Ja", "Hello"), or the robot switches to German in an English conversation**
+Whisper guesses the language of every utterance, which is unreliable for short phrases. The assistant therefore only switches when the other language is clearly more likely (`LANGUAGE_SWITCH_CONFIDENCE`) and the utterance is long enough (`LANGUAGE_SWITCH_MIN_SECONDS`); the log shows the decision, e.g. `[STT] Language: maybe de (de 0.40, en 0.21), not sure enough - staying with en`. If it still switches too often, raise *Lang. switch* in the window or the setting. To use one language only, set `LANGUAGE = "en"` (or choose it under *Recognition* in the window).
 
 **The assistant answers itself (VAD mode)**
 The microphone picks up the speakers. Use a headset, lower the volume, or use push-to-talk.
 
 **No NVIDIA GPU**
-The script is written for CUDA and registers the NVIDIA DLLs at startup. For CPU-only use you would remove the call to `register_cuda_dlls()` and set `WHISPER_DEVICE = "cpu"` and `WHISPER_COMPUTE_TYPE = "int8"`. Expect noticeably slower transcription, so use a `base` or `small` model.
+Set `WHISPER_DEVICE = "cpu"` and `WHISPER_COMPUTE_TYPE = "int8"` in `robofriend/settings.py` (the CUDA DLLs are then not loaded). Expect noticeably slower transcription, so use a `base` or `small` model. `--text` mode needs no Whisper at all.
 
 ---
 
-## 7. Updating
+## 10. Updating
 
 ```powershell
 cd <path-to-RoboFriend>\src\VoiceAssistant\AIHub
@@ -446,7 +717,7 @@ ollama pull qwen3.5:4b
 
 ---
 
-## 8. Licenses and credits
+## 11. Licenses and credits
 
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) / OpenAI Whisper: speech recognition
 - [Piper](https://github.com/rhasspy/piper) and the [piper-voices](https://huggingface.co/rhasspy/piper-voices) collection: text-to-speech. Check the license of each voice before redistributing
@@ -454,3 +725,4 @@ ollama pull qwen3.5:4b
 - [Qwen3.5](https://huggingface.co/Qwen): language model by Alibaba Cloud
 - [OpenCV](https://opencv.org): webcam access
 - [websockets](https://websockets.readthedocs.io): network audio for remote devices
+- [PyYAML](https://pyyaml.org): configuration files

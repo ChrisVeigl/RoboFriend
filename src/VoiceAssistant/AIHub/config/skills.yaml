@@ -1,0 +1,174 @@
+# Robofriend skills: things the robot can do by sending REST requests.
+#
+# Each skill has a set of devices (targets), each device a set of commands.
+# The language model sees device ids, descriptions and command names, and
+# answers with an action such as
+#     {"type": "skill", "target": "kitchen_light", "command": "turn_on"}
+# which is translated into the HTTP request configured here.
+#
+# Command fields:
+#   method   GET | POST | PUT | PATCH | DELETE          (default POST)
+#   path     appended to the skill's base_url
+#   body     JSON object/list/number, or a string (sent as-is, e.g. "ON").
+#            Quote the keys "on", "off", "yes" and "no": unquoted, YAML
+#            reads them as true/false.
+#   headers  extra/overriding headers for this command (optional)
+#   value    if set, the command takes a number from the model; describe it
+#            here. "{value}" in path or body is replaced by the number.
+#   result   true = the response is given back to the robot, which then
+#            answers with it (use for status queries)
+#
+# allowed_moods: in which moods the robot is willing to use the skill
+# (grumpy / neutral / happy). In other moods it refuses.
+#
+# Device ids must be unique over all skills.
+
+skills:
+
+  # ------------------------------------------------------------------
+  # Demo smart home: smart_home_sim/smart_home_server.py
+  # (start it, then open http://localhost:8080 in the browser)
+  # ------------------------------------------------------------------
+  smart_home:
+    enabled: true
+    description: lights, TV, radio, window shutters and door of the lab apartment
+    allowed_moods: [neutral, happy]
+    base_url: http://127.0.0.1:8080
+    timeout: 3
+    headers:
+      Content-Type: application/json
+
+    devices:
+
+      kitchen_light:
+        description: ceiling light in the kitchen
+        commands:
+          turn_on:  {method: POST, path: /api/devices/kitchen_light, body: {"on": true}}
+          turn_off: {method: POST, path: /api/devices/kitchen_light, body: {"on": false}}
+          status:   {method: GET,  path: /api/devices/kitchen_light, result: true}
+
+      living_room_light:
+        description: dimmable light in the living room
+        commands:
+          turn_on:  {method: POST, path: /api/devices/living_room_light, body: {"on": true}}
+          turn_off: {method: POST, path: /api/devices/living_room_light, body: {"on": false}}
+          dim:
+            method: POST
+            path: /api/devices/living_room_light
+            body: {"on": true, brightness: "{value}"}
+            value: brightness in percent, 1 to 100
+          status:   {method: GET,  path: /api/devices/living_room_light, result: true}
+
+      tv:
+        description: TV set in the living room
+        commands:
+          turn_on:  {method: POST, path: /api/devices/tv, body: {"on": true}}
+          turn_off: {method: POST, path: /api/devices/tv, body: {"on": false}}
+          set_channel:
+            method: POST
+            path: /api/devices/tv
+            body: {"on": true, channel: "{value}"}
+            value: channel number, 1 to 9
+          status:   {method: GET,  path: /api/devices/tv, result: true}
+
+      radio:
+        description: radio on the sideboard
+        commands:
+          turn_on:  {method: POST, path: /api/devices/radio, body: {"on": true}}
+          turn_off: {method: POST, path: /api/devices/radio, body: {"on": false}}
+          set_volume:
+            method: POST
+            path: /api/devices/radio
+            body: {volume: "{value}"}
+            value: volume in percent, 0 to 100
+          status:   {method: GET,  path: /api/devices/radio, result: true}
+
+      shutters:
+        description: window shutters (0 = fully open, 100 = fully closed)
+        commands:
+          open:  {method: POST, path: /api/devices/shutters, body: {position: 0}}
+          close: {method: POST, path: /api/devices/shutters, body: {position: 100}}
+          set_position:
+            method: POST
+            path: /api/devices/shutters
+            body: {position: "{value}"}
+            value: percent closed, 0 = open, 100 = closed
+          status: {method: GET, path: /api/devices/shutters, result: true}
+
+      door:
+        description: front door with electric door opener (opens for a few seconds)
+        commands:
+          open:   {method: POST, path: /api/devices/door, body: {action: open}}
+          status: {method: GET,  path: /api/devices/door, result: true}
+
+
+  # ------------------------------------------------------------------
+  # Example: Home Assistant (REST API, long-lived access token from your
+  # Home Assistant profile page). Disable the demo skill above and use
+  # the same device ids, so nothing else has to change.
+  # ------------------------------------------------------------------
+  # home_assistant:
+  #   enabled: true
+  #   description: lights and devices of the house
+  #   allowed_moods: [neutral, happy]
+  #   base_url: http://homeassistant.local:8123
+  #   timeout: 5
+  #   headers:
+  #     Authorization: Bearer YOUR_LONG_LIVED_ACCESS_TOKEN
+  #     Content-Type: application/json
+  #   devices:
+  #     kitchen_light:
+  #       description: ceiling light in the kitchen
+  #       commands:
+  #         turn_on:  {method: POST, path: /api/services/light/turn_on,  body: {entity_id: light.kitchen}}
+  #         turn_off: {method: POST, path: /api/services/light/turn_off, body: {entity_id: light.kitchen}}
+  #         status:   {method: GET,  path: /api/states/light.kitchen, result: true}
+  #     living_room_light:
+  #       description: dimmable light in the living room
+  #       commands:
+  #         dim:
+  #           method: POST
+  #           path: /api/services/light/turn_on
+  #           body: {entity_id: light.living_room, brightness_pct: "{value}"}
+  #           value: brightness in percent, 1 to 100
+  #     shutters:
+  #       description: window shutters
+  #       commands:
+  #         open:  {method: POST, path: /api/services/cover/open_cover,  body: {entity_id: cover.living_room}}
+  #         close: {method: POST, path: /api/services/cover/close_cover, body: {entity_id: cover.living_room}}
+  #         set_position:
+  #           method: POST
+  #           path: /api/services/cover/set_cover_position
+  #           body: {entity_id: cover.living_room, position: "{value}"}
+  #           value: percent OPEN in Home Assistant, 0 = closed, 100 = open
+
+
+  # ------------------------------------------------------------------
+  # Example: openHAB (REST API, API token from your openHAB profile).
+  # Item commands are plain text ("ON", "OFF", "50").
+  # ------------------------------------------------------------------
+  # openhab:
+  #   enabled: true
+  #   description: lights and devices of the house
+  #   allowed_moods: [neutral, happy]
+  #   base_url: http://openhab.local:8080
+  #   timeout: 5
+  #   headers:
+  #     Authorization: Bearer YOUR_OPENHAB_API_TOKEN
+  #     Content-Type: text/plain
+  #     Accept: application/json
+  #   devices:
+  #     kitchen_light:
+  #       description: ceiling light in the kitchen
+  #       commands:
+  #         turn_on:  {method: POST, path: /rest/items/KitchenLight, body: "ON"}
+  #         turn_off: {method: POST, path: /rest/items/KitchenLight, body: "OFF"}
+  #         status:   {method: GET,  path: /rest/items/KitchenLight/state, result: true}
+  #     shutters:
+  #       description: window shutters (0 = open, 100 = closed)
+  #       commands:
+  #         set_position:
+  #           method: POST
+  #           path: /rest/items/LivingRoomShutter
+  #           body: "{value}"
+  #           value: percent closed, 0 = open, 100 = closed

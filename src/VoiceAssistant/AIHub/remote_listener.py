@@ -65,6 +65,9 @@ async def listen(url, token, device, name):
             elif kind == "state":
                 print(f"[state] {msg['state']}")
 
+            elif kind == "mood":
+                print(f"[mood] {msg['mood']}")
+
             elif kind == "error":
                 print("[error]", msg.get("message"))
 

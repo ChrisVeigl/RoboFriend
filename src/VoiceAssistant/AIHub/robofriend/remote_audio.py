@@ -22,8 +22,11 @@ client -> server
   {"type": "stop"}                     end of the utterance (ptt only)
 
 server -> client
-  {"type": "welcome", "sample_rate": 16000, "channels": 1, "format": "s16le"}
+  {"type": "welcome", "sample_rate": 16000, "channels": 1, "format": "s16le",
+   "mood": "grumpy"}
   {"type": "state", "state": "idle" | "processing" | "speaking"}
+  {"type": "mood", "mood": "grumpy" | "neutral" | "happy"}
+                                       robot mood changed (eyes of the device)
   {"type": "busy"}                     utterance rejected, assistant busy
   {"type": "error", "message": "..."}
   {"type": "audio_start", "sample_rate": 16000, "channels": 1,
@@ -103,6 +106,9 @@ class RemoteAudioServer:
         # Set by the assistant while it processes or speaks.
         self.busy = threading.Event()
 
+        # Current robot mood, sent to devices on connect and on change.
+        self.mood = "neutral"
+
         self._clients = {}           # websocket -> info dict
         self._loop = None
         self._error = None
@@ -163,6 +169,11 @@ class RemoteAudioServer:
 
         return info["name"] if info else "disconnected device"
 
+    def clients(self):
+        """[(name, role)] of the connected devices."""
+
+        return [(info["name"], info["role"]) for info in list(self._clients.values())]
+
     def output_targets(self, reply_to=None):
         """Clients that should hear a reply: all listeners + the asker."""
 
@@ -184,6 +195,20 @@ class RemoteAudioServer:
             return
 
         message = json.dumps({"type": "state", "state": state})
+
+        asyncio.run_coroutine_threadsafe(
+            self._broadcast(message), self._loop
+        )
+
+    def broadcast_mood(self, mood):
+        """Tell every connected device the robot's new mood."""
+
+        self.mood = mood
+
+        if self._loop is None:
+            return
+
+        message = json.dumps({"type": "mood", "mood": mood})
 
         asyncio.run_coroutine_threadsafe(
             self._broadcast(message), self._loop
@@ -324,6 +349,7 @@ class RemoteAudioServer:
                         "sample_rate": self.sample_rate,
                         "channels": 1,
                         "format": "s16le",
+                        "mood": self.mood,
                     }))
 
                     await self._send(ws, json.dumps({
