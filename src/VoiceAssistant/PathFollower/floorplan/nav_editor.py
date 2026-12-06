@@ -26,10 +26,12 @@ HELP = {
     'select': 'Drag locations or path points. Double-click a path to add a point. Right-click for more. '
               'Drag empty space to pan, wheel to zoom.',
     'home': 'Press where the homebase is and drag in the direction the robot faces.',
-    'waypoint': 'Press at the location, optionally drag to give a heading, then type a caption.',
+    'waypoint': 'Press at the location, optionally drag to give a heading, then type a caption. '
+                'Pressing an existing location switches to Select.',
     'draw': 'Click a start location, then points along the way, then the end location. '
-            'Backspace = undo point, Esc = cancel.',
-    'auto': 'Click a start location, then an end location: the path is planned on the drivable area.',
+            'Backspace = undo point, Esc = cancel. Dragging a location or clicking a path switches to Select.',
+    'auto': 'Click a start location, then an end location: the path is planned on the drivable area. '
+            'Dragging a location or clicking a path switches to Select.',
 }
 SNAP_PX = 14
 COL = dict(path='#1565c0', path_sel='#ff6f00', bad='#e53935', node='#6a1b9a', home='#ef6c00',
@@ -313,8 +315,13 @@ class Editor:
                 for i, v in enumerate(p['via']):
                     sx, sy = self.w2s(*v)
                     on = self.sel[0] == 'vertex' and self.sel[2] == i
-                    c.create_rectangle(sx - 5, sy - 5, sx + 5, sy + 5, fill='#ffeb3b' if on else 'white',
-                                       outline=COL['path_sel'], width=2)
+                    h = 8 if on else 5
+                    c.create_rectangle(sx - h, sy - h, sx + h, sy + h, fill='#ffeb3b' if on else 'white',
+                                       outline=COL['path_sel'], width=3 if on else 2)
+                # the path's end locations
+                for nid in (p['a'], p['b']):
+                    sx, sy = self.w2s(*self.node_xy(nid))
+                    c.create_oval(sx - 13, sy - 13, sx + 13, sy + 13, outline=COL['path_sel'], width=2)
 
     def draw_nodes(self):
         c = self.canvas
@@ -325,7 +332,10 @@ class Editor:
             col = COL['home'] if is_home else COL['node']
             selected = self.sel == ('node', n['id'])
             c.create_oval(sx - rpx, sy - rpx, sx + rpx, sy + rpx, outline=col, dash=(3, 3))
-            rr = 9 if is_home else 7
+            rr = (9 if is_home else 7) + (4 if selected else 0)
+            if selected:                                      # halo: easy to spot at any zoom
+                c.create_oval(sx - rr - 6, sy - rr - 6, sx + rr + 6, sy + rr + 6, outline='#ffeb3b', width=4)
+                c.create_oval(sx - rr - 9, sy - rr - 9, sx + rr + 9, sy + rr + 9, outline=col, width=1)
             c.create_oval(sx - rr, sy - rr, sx + rr, sy + rr, fill=col, outline='#ffeb3b' if selected else 'white',
                           width=3 if selected else 2)
             if is_home:
@@ -336,7 +346,8 @@ class Editor:
                 c.create_line(sx, sy, sx + L * math.cos(t), sy - L * math.sin(t), fill=col, width=3, arrow='last',
                               arrowshape=(12, 14, 5))
             label = n['name']
-            c.create_text(sx + 12, sy - 12, text=label, anchor='sw', fill=COL['text'],
+            off = 12 + (8 if selected else 0)
+            c.create_text(sx + off, sy - off, text=label, anchor='sw', fill=COL['text'],
                           font=('TkDefaultFont', 10, 'bold'))
 
     def draw_pending(self):
@@ -382,7 +393,8 @@ class Editor:
             return None
         for i, v in enumerate(p['via']):
             sx, sy = self.w2s(*v)
-            if abs(sx - X) <= 7 and abs(sy - Y) <= 7:
+            h = 9 if self.sel[0] == 'vertex' and self.sel[2] == i else 7
+            if abs(sx - X) <= h and abs(sy - Y) <= h:
                 return (p['id'], i)
         return None
 
@@ -484,15 +496,21 @@ class Editor:
                         self.sel = None; self.drag = dict(kind='pan', x=e.x, y=e.y, vx=self.vx, vy=self.vy)
             self.sync_list_selection(); self.redraw()
         elif t in ('home', 'waypoint'):
+            n = self.hit_node(e.x, e.y)
+            if self.hit_vertex(e.x, e.y) or (n is not None and not (t == 'home' and n == 0)):
+                self.switch_to_select(e); return            # an existing location: select / move it
             self.drag = dict(kind='home_new' if t == 'home' else 'wp_new', p=(x, y), q=None)
             self.redraw()
         elif t == 'draw':
             n = self.hit_node(e.x, e.y)
             if self.pending is None:
-                if n is None:
+                if n is not None:                             # click = start here, drag = move the location
+                    self.drag = dict(kind='maybe_node', n=n, x=e.x, y=e.y)
+                elif self.hit_vertex(e.x, e.y) or self.hit_path(e.x, e.y):
+                    self.switch_to_select(e)
+                else:
                     self.set_status('Start the path on a location (or the homebase).')
-                    return
-                self.pending = dict(a=n, via=[])
+                return
             elif n is not None and n != self.pending['a']:
                 self.finish_path(n)
             elif n is None:
@@ -500,13 +518,31 @@ class Editor:
             self.redraw()
         elif t == 'auto':
             n = self.hit_node(e.x, e.y)
-            if n is None:
+            if n is not None:                                 # click = use it, drag = move the location
+                self.drag = dict(kind='maybe_node', n=n, x=e.x, y=e.y)
+            elif self.auto_start is None and (self.hit_vertex(e.x, e.y) or self.hit_path(e.x, e.y)):
+                self.switch_to_select(e)
+            else:
                 self.set_status('Click a location (or the homebase).')
-            elif self.auto_start is None:
-                self.auto_start = n; self.redraw()
+
+    def switch_to_select(self, e=None):
+        self.tool.set('select'); self.tool_changed()
+        if e is not None:
+            self.on_press(e)
+
+    def node_click(self, n):
+        """A click (without dragging) on location n in the draw or auto tool."""
+        t = self.tool.get()
+        if t == 'draw' and self.pending is None:
+            self.pending = dict(a=n, via=[])
+        elif t == 'auto':
+            if self.auto_start is None:
+                self.auto_start = n
             elif n != self.auto_start:
-                self.auto_path(self.auto_start, n)
-                self.auto_start = None
+                a = self.auto_start; self.auto_start = None
+                self.auto_path(a, n)
+                return
+        self.redraw()
 
     def on_drag(self, e):
         d = self.drag
@@ -518,6 +554,13 @@ class Editor:
             self.redraw(fast=True); return
         if d['kind'] in ('home_new', 'wp_new'):
             d['q'] = (x, y); self.redraw(fast=True); return
+        if d['kind'] == 'maybe_node':                         # dragging a location: switch to select and move it
+            if math.hypot(e.x - d['x'], e.y - d['y']) < 5:
+                return
+            n = d['n']
+            self.switch_to_select()
+            self.sel = ('node', n); self.sync_list_selection()
+            d = self.drag = dict(kind='node', moved=False)
         if not d['moved']:
             self.push_undo(); d['moved'] = True
         if d['kind'] == 'node':
@@ -534,6 +577,8 @@ class Editor:
         d = self.drag; self.drag = None
         if not d:
             return
+        if d['kind'] == 'maybe_node':
+            self.node_click(d['n']); return
         if d['kind'] in ('home_new', 'wp_new'):
             px, py = d['p']; q = d.get('q')
             heading = None
@@ -881,10 +926,19 @@ class Editor:
         except ValueError as ex:
             messagebox.showerror('Export', f'Fix these problems first:\n\n{ex}', parent=self.root); return
         warns = [m for lvl, m in self.proj.check(self.map) if lvl == 'warn']
-        msg = 'Written:\n' + '\n'.join(files)
+        folder = os.path.dirname(files[0]) if files else out
+        try:
+            shown = os.path.relpath(folder, HERE)
+            if shown.startswith('..'):
+                shown = folder
+        except ValueError:
+            shown = folder
+        detail = '\n'.join(f'{os.path.basename(f)}  ({os.path.getsize(f):,} bytes)' for f in files)
+        detail += f'\n\nFolder: {shown}'
         if warns:
-            msg += '\n\nWarnings:\n' + '\n'.join(warns)
-        messagebox.showinfo('Export for robot', msg, parent=self.root)
+            detail += '\n\nWarnings:\n' + '\n'.join(warns)
+        messagebox.showinfo('Export for robot', f'Exported {len(files)} files', detail=detail,
+                            parent=self.root)
 
     def quit(self):
         if self.confirm_discard():

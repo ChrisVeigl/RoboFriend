@@ -27,15 +27,17 @@
 #include <ctype.h>
 
 #ifndef NAV_MAX_NODES
-#define NAV_MAX_NODES 16          // home included (= MAX_MARKS in main.cpp)
+#define NAV_MAX_NODES 32          // home included
 #endif
 #ifndef NAV_MAX_EDGES
-#define NAV_MAX_EDGES 32
+#define NAV_MAX_EDGES 50
 #endif
 #ifndef NAV_MAX_VERTS
-#define NAV_MAX_VERTS 512         // polyline vertices of all edges together
+#define NAV_MAX_VERTS 1024        // polyline vertices of all edges together
 #endif
 #define NAV_FORMAT_VERSION 1
+static_assert(NAV_MAX_NODES <= 127 && NAV_MAX_EDGES <= 127, "node and edge ids are stored in (u)int8_t");
+static_assert(NAV_MAX_VERTS <= 65535, "vertex indices are uint16_t");
 
 struct NavPt   { float x, y; };                                  // mm
 struct NavNode { char name[16]; float x, y, th; bool hasTh; };   // mm, mm, rad (homebase frame)
@@ -242,10 +244,13 @@ static int navRoute(const NavGraph& g, int from, int to, NavPt* out, int maxOut,
       last = q;
     }
   }
-  // goal exactly (the last step may be shorter than `spacing`; skip it only if it would be a duplicate)
+  // end exactly on the goal (the last step may be shorter than `spacing`); a breadcrumb within 1 mm of the
+  // goal is moved onto it instead of adding a near-duplicate
   if (hypotf(out[n - 1].x - last.x, out[n - 1].y - last.y) > 1.0f) {
     if (n >= maxOut) return -3;
     out[n++] = last;
+  } else if (n > 1) {
+    out[n - 1] = last;
   }
   if (lenOut) *lenOut = total;
   return n;

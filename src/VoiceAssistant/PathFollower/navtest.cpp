@@ -41,6 +41,33 @@ static bool parseText(NavGraph& g, const char* text) {
   return navFinish(g);
 }
 
+// A chain of NAV_MAX_NODES nodes 1 m apart, filled up to NAV_MAX_EDGES with shortcut edges.
+static std::string fullGraph(int nodes, int edges) {
+  std::string s = "NAV 1\n"; char b[96];
+  for (int i = 0; i < nodes; i++) {
+    snprintf(b, sizeof b, i ? "NODE %d %d 0 - n%d\n" : "NODE %d %d 0 0 home\n", i, i * 1000, i); s += b;
+  }
+  for (int k = 0; k < edges; k++) {
+    int a, c;
+    if (k < nodes - 1) { a = k; c = k + 1; }                          // the chain
+    else { a = (k * 7) % (nodes - 2); c = a + 2; }                    // shortcuts over two nodes (same length)
+    snprintf(b, sizeof b, "EDGE %d %d %d 2\nV %d 0\nV %d 0\n", k, a, c, a * 1000, c * 1000); s += b;
+  }
+  return s + "END\n";
+}
+
+static void capacityTests() {
+  static NavGraph g;
+  CHECK(parseText(g, fullGraph(NAV_MAX_NODES, NAV_MAX_EDGES).c_str()), "full graph rejected: %s line %d",
+        g.error, g.errorLine);
+  CHECK(g.nNodes == NAV_MAX_NODES && g.nEdges == NAV_MAX_EDGES, "full graph counts %d %d", g.nNodes, g.nEdges);
+  static NavPt pts[1500]; float len = 0;
+  int n = navRoute(g, 0, NAV_MAX_NODES - 1, pts, 1500, 50.0f, &len);
+  CHECK(n > 0 && fabsf(len - (NAV_MAX_NODES - 1) * 1000.0f) < 1.0f, "route over the full graph: %d, %.1f", n, len);
+  CHECK(!parseText(g, fullGraph(NAV_MAX_NODES + 1, NAV_MAX_EDGES).c_str()), "too many nodes accepted");
+  CHECK(!parseText(g, fullGraph(NAV_MAX_NODES, NAV_MAX_EDGES + 1).c_str()), "too many edges accepted");
+}
+
 static void syntheticTests() {
   NavGraph g;
   // a square: home(0,0) - A(1000,0) - B(1000,1000), and a long detour home - B
@@ -83,6 +110,7 @@ static void syntheticTests() {
   // disconnected node
   CHECK(parseText(g, "NAV 1\nNODE 0 0 0 0 home\nNODE 1 500 0 - Island\nEND\n"), "island file");
   CHECK(navRoute(g, 0, 1, pts, 200, 50.0f, &len) == -2, "no route expected");
+  capacityTests();
 }
 
 int main(int argc, char** argv) {
@@ -121,8 +149,9 @@ int main(int argc, char** argv) {
       CHECK(fabsf(pts[n - 1].x - g.nodes[b].x) < 0.5f && fabsf(pts[n - 1].y - g.nodes[b].y) < 0.5f, "goal");
       for (int i = 1; i < n; i++) {
         float d = hypotf(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
-        CHECK(d <= 50.01f, "spacing %.2f at %d (%s -> %s)", d, i, g.nodes[a].name, g.nodes[b].name);
-        if (d > 50.01f) break;
+        float maxD = i == n - 1 ? 51.01f : 50.01f;                     // the last breadcrumb snaps onto the goal
+        CHECK(d <= maxD, "spacing %.2f at %d (%s -> %s)", d, i, g.nodes[a].name, g.nodes[b].name);
+        if (d > maxD) break;
       }
       if (haveGrid)
         for (int i = 0; i < n; i++) { total++; if (!navGridFree(grid, g, pts[i].x, pts[i].y)) offGrid++; }

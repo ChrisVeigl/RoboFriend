@@ -54,8 +54,8 @@
       "id": 1,
       "name": "Open office",
       "floor_area_m2": 90.85,
-      "free_area_m2": 88.72,
-      "drivable_centre_area_m2": 53.09,
+      "free_area_m2": 88.43,
+      "drivable_centre_area_m2": 49.1,
       "clear_width_m": 11.22,
       "clear_depth_m": 6.78,
       "width_line_m": [
@@ -366,8 +366,8 @@
       "id": 9,
       "name": "Lounge / kitchen",
       "floor_area_m2": 155.93,
-      "free_area_m2": 154.29,
-      "drivable_centre_area_m2": 120.54,
+      "free_area_m2": 152.3,
+      "drivable_centre_area_m2": 89.27,
       "clear_width_m": 7.78,
       "clear_depth_m": 7.88,
       "width_line_m": [
@@ -448,6 +448,6 @@
   ],
   "totals": {
     "floor_area_m2": 360.5,
-    "drivable_centre_area_m2": 246.23
+    "drivable_centre_area_m2": 210.96
   }
 }

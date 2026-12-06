@@ -1,0 +1,91 @@
+# RoboFriend navigation map - written by nav_editor.py, do not edit by hand
+# Frame: homebase. x = direction the robot faces on the homebase, y = to its left.
+# Units: millimetres, headings in degrees counter-clockwise ("-" = no heading).
+# NODE <id> <x> <y> <heading> <name>      id 0 = homebase
+# EDGE <id> <from> <to> <n>  followed by n lines "V <x> <y>" (from and to included)
+NAV 1
+MAPPOSE 16998 2423 90.30
+NODE 0 0 0 0 home
+NODE 1 2151 6217 - kitchen
+NODE 2 3191 12891 - livingroom
+NODE 3 5845 12821 - bedroom
+NODE 4 13046 10880 - iotlab
+NODE 5 14447 2567 - office-b4.02
+NODE 6 14269 -3312 - office-b4.03
+NODE 7 6277 148 - entrance
+NODE 8 2818 13 - wp1
+NODE 9 3698 4676 - wp2
+NODE 10 4820 10725 - wp3
+NODE 11 12430 10628 - wp4
+NODE 12 12312 2566 - wp5
+NODE 13 12315 -3351 - wp6
+NODE 14 5750 -1339 - wp8
+NODE 15 6244 4688 - wp7
+EDGE 0 0 8 3
+V 0 -0
+V 1823 -52
+V 2818 13
+EDGE 1 8 14 3
+V 2818 13
+V 3843 -1076
+V 5750 -1339
+EDGE 2 14 7 2
+V 5750 -1339
+V 6277 148
+EDGE 3 14 13 6
+V 5750 -1339
+V 6349 -3011
+V 6373 -4568
+V 6805 -4907
+V 12092 -4980
+V 12315 -3351
+EDGE 4 13 6 2
+V 12315 -3351
+V 14269 -3312
+EDGE 5 13 12 2
+V 12315 -3351
+V 12312 2566
+EDGE 6 12 5 2
+V 12312 2566
+V 14447 2567
+EDGE 7 12 11 2
+V 12312 2566
+V 12430 10628
+EDGE 8 11 4 2
+V 12430 10628
+V 13046 10880
+EDGE 9 11 10 2
+V 12430 10628
+V 4820 10725
+EDGE 10 10 3 3
+V 4820 10725
+V 4864 11840
+V 5845 12821
+EDGE 11 10 2 2
+V 4820 10725
+V 3191 12891
+EDGE 12 9 1 2
+V 3698 4676
+V 2151 6217
+EDGE 13 8 9 3
+V 2818 13
+V 2894 3723
+V 3698 4676
+EDGE 14 7 15 2
+V 6277 148
+V 6244 4688
+EDGE 15 9 15 2
+V 3698 4676
+V 6244 4688
+EDGE 16 15 10 3
+V 6244 4688
+V 6242 9369
+V 4820 10725
+EDGE 17 1 10 5
+V 2151 6217
+V 3113 7218
+V 3285 9571
+V 4306 9928
+V 4820 10725
+GRID grid.bin
+END

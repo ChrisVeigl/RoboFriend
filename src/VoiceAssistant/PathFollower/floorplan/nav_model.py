@@ -24,9 +24,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 NAV_FORMAT_VERSION = 1
 
 # Limits of the firmware (src/main.cpp and src/nav_map.h): keep the export within them
-MAX_NODES = 16          # = MAX_MARKS, home included
-MAX_EDGES = 32
-MAX_VERTS = 512         # polyline vertices of all edges together
+MAX_NODES = 32          # home included
+MAX_EDGES = 50
+MAX_VERTS = 1024        # polyline vertices of all edges together
 MAX_ROUTE_M = 75.0      # MAX_POINTS (1500) x PATH_SPACING_MM (50)
 MAX_NAME_BYTES = 15     # char name[16] in the firmware
 
