@@ -23,11 +23,7 @@
 #include "display.h"
 #include "touch.h"
 
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#error "include/secrets.h is missing: copy include/secrets.h.example to include/secrets.h and fill in your WiFi and server settings."
-#endif
+#include "device_secrets.h"
 
 // ------------------------------------------------------------------
 // Globals

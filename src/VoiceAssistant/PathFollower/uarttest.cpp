@@ -9,9 +9,7 @@
 #include <SparkFun_VL53L5CX_Library.h>
 #include <MPU6050.h>
 #include <WiFi.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <ESPmDNS.h>
+#include <WebSocketsClient.h>
 #include <vector>
 #include <cstdlib>
 #include "stubs_impl.h"

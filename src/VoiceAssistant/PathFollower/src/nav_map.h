@@ -16,7 +16,7 @@
 //   -> pts[0..n-1] is a breadcrumb chain (50 mm spacing) for the existing pure-pursuit follower.
 //
 // No dynamic memory, no Arduino dependency (also builds on the host: see navtest.cpp).
-// RAM: about 5 KB for the graph with the default limits.
+// RAM: about 10 KB for the graph with the limits in nav_limits.h.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -26,21 +26,13 @@
 #include <math.h>
 #include <ctype.h>
 
-#ifndef NAV_MAX_NODES
-#define NAV_MAX_NODES 32          // home included
-#endif
-#ifndef NAV_MAX_EDGES
-#define NAV_MAX_EDGES 50
-#endif
-#ifndef NAV_MAX_VERTS
-#define NAV_MAX_VERTS 1024        // polyline vertices of all edges together
-#endif
+#include "nav_limits.h"
 #define NAV_FORMAT_VERSION 1
 static_assert(NAV_MAX_NODES <= 127 && NAV_MAX_EDGES <= 127, "node and edge ids are stored in (u)int8_t");
 static_assert(NAV_MAX_VERTS <= 65535, "vertex indices are uint16_t");
 
 struct NavPt   { float x, y; };                                  // mm
-struct NavNode { char name[16]; float x, y, th; bool hasTh; };   // mm, mm, rad (homebase frame)
+struct NavNode { char name[NAV_MAX_NAME_BYTES + 1]; float x, y, th; bool hasTh; };   // mm, mm, rad (homebase frame)
 struct NavEdge { uint8_t a, b; uint16_t first, n; float len; };  // vertices verts[first .. first+n-1], a -> b
 
 struct NavGraph {
@@ -118,7 +110,7 @@ static bool navParseLine(NavGraph& g, const char* raw) {
     if (id != g.nNodes) return navFail(g, "node_ids_not_sequential");
     if (g.nNodes >= NAV_MAX_NODES) return navFail(g, "too_many_nodes");
     const char* name = s + 5 + used;
-    if (!*name || strlen(name) > 15) return navFail(g, "bad_node_name");
+    if (!*name || strlen(name) > NAV_MAX_NAME_BYTES) return navFail(g, "bad_node_name");
     NavNode& nd = g.nodes[g.nNodes++];
     strcpy(nd.name, name);
     nd.x = x; nd.y = y;

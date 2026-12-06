@@ -1,5 +1,5 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.4.0
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.5.0
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
@@ -13,8 +13,9 @@
  *                             matched to the stored ones and the pose (x, y, heading) is corrected.
  * Manual  : while driving a route, the numpad keys take over; the robot rejoins the path afterwards.
  *
- * Web UI  : own access point with captive portal, or join a local WiFi (settings in the web UI).
- *            Live map, movement, training, marks, settings. Runs in its own task.
+ * Hub link: joins the WiFi and connects to the Robofriend voice assistant (WebSocket client, role
+ *            "robot"). Live map, movement, training, settings and the navigation files are handled
+ *            in the assistant's window. WiFi and hub address: ../common/robofriend_secrets.h.
  *
  * Motors  : PWM + DIR pins (default) or text commands on UART1 (UART_MOTOR_CONTROL).
  *
@@ -36,13 +37,23 @@
 #include <SparkFun_VL53L5CX_Library.h>
 #include <MPU6050.h>
 #include <WiFi.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <ESPmDNS.h>
-#include "web_ui.h"
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include "nav_limits.h"
+#include "nav_map.h"
+
+// WiFi network, hub address and token (shared with the S3BoxPTT firmware)
+#if __has_include("robofriend_secrets.h")
+#include "robofriend_secrets.h"
+#else
+#error "WiFi settings missing: copy ../common/robofriend_secrets.h.example to ../common/robofriend_secrets.h and fill it in."
+#endif
+#ifndef ROBOT_NAME
+#define ROBOT_NAME "pathfollower"      // name shown in the voice assistant
+#endif
 #include "soc/gpio_struct.h"
 
-#define VERSION "0.4.0"
+#define VERSION "0.5.0"
 
 // ============================================================================
 // CONFIGURATION
@@ -203,15 +214,10 @@
 #define CORR_MAX_RMS_MM     40.0f
 #define ARRIVE_REFINE_MM    60.0f      // after a correction, re-approach if still this far from the mark
 
-// ---- Web interface / WiFi (defaults; changeable in the web UI and stored in flash) ----
-#define WIFI_STA_SSID ""            // local WiFi to join; empty = start the access point
-#define WIFI_STA_PASS ""
-#define WIFI_AP_SSID  "TeachBot"    // access point name (captive portal)
-#define WIFI_AP_PASS  ""            // empty = open network; 8+ characters = WPA2
-
-// ---- Storage ----
-#define MAX_POINTS 1500                // 75 m at 50 mm spacing
-#define MAX_MARKS  16
+// ---- Storage (limits shared with the floor-plan editor: nav_limits.h) ----
+#define MAX_POINTS NAV_MAX_ROUTE_PTS   // 75 m at 50 mm spacing
+#define MAX_MARKS  NAV_MAX_NODES       // marks of a taught route = locations of the map
+#define MAX_MARKS_V4 16                // path.bin written by firmware 0.4 and older
 
 // ============================================================================
 // TYPES
@@ -221,7 +227,7 @@ struct Pose { float x, y, th; };                       // mm, mm, rad (th unwrap
 struct Pt   { float x, y; };
 struct Line { float th, rho, len; uint16_t n; };       // n.x = rho (relative to the scan centre), rho >= 0
 struct Mark {
-  char     name[16];
+  char     name[NAV_MAX_NAME_BYTES + 1];
   uint16_t idx;
   float    x, y, th;
   float    cx, cy;                                     // scan centre (training frame)
@@ -265,9 +271,10 @@ struct Settings {
   float    vCruise, vTeleop, wTeleop, lookahead, obstStop, cliffStop, halfWidth, tofOffsetX;
   uint16_t resumeMs;
   uint8_t  cliffOn, col0Left, scanMarks, scanArrival, snap, motorInvL, motorInvR;
-  char     staSsid[33], staPass[65], apSsid[33], apPass[65];
 };
-#define SETTINGS_MAGIC 0x53455435
+#define SETTINGS_MAGIC    0x53455436
+#define SETTINGS_MAGIC_V4 0x53455435   // firmware 0.4: the same fields followed by 196 bytes of WiFi settings
+#define SETTINGS_V4_EXTRA 196
 
 enum State { ST_IDLE, ST_TEACH, ST_FOLLOW, ST_ALIGN, ST_OVERRIDE, ST_SCAN, ST_CAL, ST_MANUAL };
 static const char* STATE_NAMES[] = {"IDLE", "TEACH", "FOLLOW", "ALIGN", "OVERRIDE", "SCAN", "CAL", "MANUAL"};
@@ -343,11 +350,12 @@ static unsigned long lastImuUs = 0;
 static float prevYaw = 0, yawAccum = 0;
 
 // Scan buffer
-static Pt       scanPts[SCAN_MAX_PTS];
+// On the heap: the static RAM segment of the ESP32 is too small for all large buffers (checked in setup)
+static Pt*      scanPts = (Pt*)calloc(SCAN_MAX_PTS, sizeof(Pt));
 static int      scanN = 0;
 static uint32_t scanSeqSeen = 0;
 
-// Runtime settings: defaults come from the DEF_* constants above, editable in the web UI
+// Runtime settings: defaults come from the DEF_* constants above, editable in the voice assistant
 static Settings cfg;
 #define V_CRUISE_MM_S       (cfg.vCruise)
 #define V_TELEOP            (cfg.vTeleop)
@@ -363,16 +371,23 @@ static Settings cfg;
 #define SNAP_POSE_TO_MARK   (cfg.snap)
 #define TOF_COL0_IS_LEFT    (cfg.col0Left)
 
-// Event log (the web UI shows it)
+// Event log (sent to the hub)
 #define EV_N   24
-#define EV_LEN 200
+#define EV_LEN 300                     // = the buffer of emit(): lines are never cut
 static char evBuf[EV_N][EV_LEN];
 static volatile uint32_t evSeq = 0;
 
-// Versions of the data the web UI caches
+// Versions of the data the hub caches
 static uint32_t pathVer = 1, scanVer = 0;
 
-// Hand-over between the web task and the control loop (the web task never runs control logic)
+// Navigation graph drawn in the floor-plan editor (/nav.txt, uploaded through the hub link)
+static NavGraph nav;
+static bool     navLoaded = false;
+static uint32_t navCrc = 0;                  // CRC32 of /nav.txt: the hub compares it with its export
+static uint32_t navGridBytes = 0;            // size of /grid.bin, 0 = none
+static volatile bool g_navReloadReq = false;
+
+// Hand-over between the link task and the control loop (the link task never runs control logic)
 static volatile int  g_busyDepth = 0;
 static volatile bool g_abortReq = false;
 static volatile char g_pendingKey = 0;
@@ -426,13 +441,31 @@ static bool saveBlob(const char* fn, const void* d, size_t n) {
   f.close();
   return w == n;
 }
-static bool loadBlob(const char* fn, void* d, size_t n) {
+static size_t blobSize(const char* fn) {
+  File f = LittleFS.open(fn, "r");
+  if (!f) return 0;
+  size_t n = f.size();
+  f.close();
+  return n;
+}
+// Reads the first n bytes of a file that is exactly fileSize bytes long
+static bool loadBlob(const char* fn, void* d, size_t n, size_t fileSize) {
   File f = LittleFS.open(fn, "r");
   if (!f) return false;
-  if ((size_t)f.size() != n) { f.close(); return false; }
+  if ((size_t)f.size() != fileSize || n > fileSize) { f.close(); return false; }
   size_t r = f.read((uint8_t*)d, n);
   f.close();
   return r == n;
+}
+static bool loadBlob(const char* fn, void* d, size_t n) { return loadBlob(fn, d, n, n); }
+
+static uint32_t crc32buf(const uint8_t* d, size_t n) {       // standard CRC-32 (zlib.crc32 in Python)
+  uint32_t c = 0xFFFFFFFFu;
+  for (size_t i = 0; i < n; i++) {
+    c ^= d[i];
+    for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+  }
+  return ~c;
 }
 
 static void paramsDefaults() {
@@ -467,20 +500,24 @@ static void settingsDefaults() {
   cfg.snap = DEF_SNAP_POSE_TO_MARK ? 1 : 0;
   cfg.motorInvL = DEF_MOTOR_L_INVERT ? 1 : 0;
   cfg.motorInvR = DEF_MOTOR_R_INVERT ? 1 : 0;
-  strncpy(cfg.staSsid, WIFI_STA_SSID, sizeof(cfg.staSsid) - 1);
-  strncpy(cfg.staPass, WIFI_STA_PASS, sizeof(cfg.staPass) - 1);
-  strncpy(cfg.apSsid, WIFI_AP_SSID, sizeof(cfg.apSsid) - 1);
-  strncpy(cfg.apPass, WIFI_AP_PASS, sizeof(cfg.apPass) - 1);
 }
 
-static void loadSettings() {
+// Returns 1 = loaded, 2 = loaded from a firmware 0.4 file (the WiFi fields at its end are dropped), 0 = defaults
+static int loadSettings() {
   settingsDefaults();
   Settings t;
-  if (loadBlob("/settings.bin", &t, sizeof(t)) && t.magic == SETTINGS_MAGIC) {
-    t.staSsid[sizeof(t.staSsid) - 1] = 0; t.staPass[sizeof(t.staPass) - 1] = 0;
-    t.apSsid[sizeof(t.apSsid) - 1] = 0;   t.apPass[sizeof(t.apPass) - 1] = 0;
+  size_t n = blobSize("/settings.bin");
+  if (n == sizeof(t) && loadBlob("/settings.bin", &t, sizeof(t), sizeof(t)) && t.magic == SETTINGS_MAGIC) {
     cfg = t;
+    return 1;
   }
+  if (n == sizeof(t) + SETTINGS_V4_EXTRA && loadBlob("/settings.bin", &t, sizeof(t), n) &&
+      t.magic == SETTINGS_MAGIC_V4) {
+    cfg = t;
+    cfg.magic = SETTINGS_MAGIC;
+    return 2;
+  }
+  return 0;
 }
 
 static void saveSettings() {
@@ -1465,7 +1502,7 @@ static bool recMark(const char* name) {
   return true;
 }
 
-static float cumBuf[MAX_POINTS];
+static float* cumBuf = (float*)calloc(MAX_POINTS, sizeof(float));   // heap, see scanPts
 
 static bool mergeRuns(PathData& A, const PathData& B) {
   if (A.nMarks != B.nMarks || A.nMarks < 2) return false;
@@ -1516,6 +1553,55 @@ static bool mergeRuns(PathData& A, const PathData& B) {
 static void savePath() {
   path.magic = PATH_MAGIC;
   if (!saveBlob("/path.bin", &path, sizeof(path))) emit("{\"error\":\"path_save_failed\"}");
+}
+
+// Returns 1 = loaded, 2 = loaded from a firmware 0.4 file (fewer marks, otherwise the same layout), 0 = no path
+static int loadPath() {
+  memset(&path, 0, sizeof(path));
+  size_t n = blobSize("/path.bin");
+  size_t v4 = offsetof(PathData, marks) + MAX_MARKS_V4 * sizeof(Mark);
+  int rc = 0;
+  if (n == sizeof(path)) rc = loadBlob("/path.bin", &path, sizeof(path)) ? 1 : 0;
+  else if (n == v4 && v4 < sizeof(path)) rc = loadBlob("/path.bin", &path, v4, v4) ? 2 : 0;
+  if (rc && (path.magic != PATH_MAGIC || path.nPts > MAX_POINTS || path.nMarks > MAX_MARKS ||
+             (rc == 2 && path.nMarks > MAX_MARKS_V4))) rc = 0;
+  if (!rc) memset(&path, 0, sizeof(path));
+  return rc;
+}
+
+// Loads /nav.txt (the map graph from the floor-plan editor) and notes whether /grid.bin exists
+static void loadNavFiles(bool announce) {
+  navLoaded = false;
+  navCrc = 0;
+  navGridBytes = (uint32_t)blobSize("/grid.bin");
+  size_t n = blobSize("/nav.txt");
+  if (n == 0 || n > 32 * 1024) { navInit(nav); return; }
+  uint8_t* buf = (uint8_t*)malloc(n);
+  if (!buf) { emit("{\"error\":\"nav_out_of_memory\"}"); return; }
+  if (loadBlob("/nav.txt", buf, n)) {
+    navInit(nav);
+    char line[200];
+    size_t a = 0;
+    bool ok = true;
+    while (ok && a < n) {
+      size_t e = a;
+      while (e < n && buf[e] != '\n') e++;
+      size_t L = e - a;
+      if (L >= sizeof(line)) { navFail(nav, "line_too_long"); break; }
+      memcpy(line, buf + a, L);
+      line[L] = 0;
+      ok = navParseLine(nav, line);
+      a = e + 1;
+    }
+    navLoaded = navFinish(nav);
+    navCrc = crc32buf(buf, n);
+    if (!navLoaded) emit("{\"error\":\"nav_file_invalid\",\"reason\":\"%s\",\"line\":%d}",
+                         nav.error ? nav.error : "?", nav.errorLine);
+  }
+  free(buf);
+  if (navLoaded && announce)
+    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"crc\":%lu}",
+         nav.nNodes, nav.nEdges, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc);
 }
 
 static int findMark(const char* s) {
@@ -2209,7 +2295,7 @@ static void handleCommand(char* line) {
 static char lineBuf[96];
 static uint8_t lineLen = 0;
 
-// Movement keys. Used by the serial console and the web UI (fromWeb also allows driving while idle).
+// Movement keys. Used by the serial console and the hub (fromWeb = from the hub: also allows driving while idle).
 static bool handleKey(char ch, bool fromWeb) {
   if (ch == 0 || !strchr("02456789 ", ch)) return false;
   bool drive = (ch != '5' && ch != ' ' && ch != '0');
@@ -2256,16 +2342,38 @@ static void pollSerial() {
 }
 
 // ============================================================================
-// WEB INTERFACE: own access point + captive portal, or join a local WiFi
-// The web server runs in its own task. It never runs control logic: it only reads
-// status and hands requests (keys, commands, abort, settings) to the main loop.
+// HUB LINK: the robot joins the WiFi and connects to the Robofriend voice assistant (the hub)
+// as a WebSocket client with the role "robot" (same server as the push-to-talk devices).
+// It pushes status, events, the route and scans; the hub sends commands, keys, settings and
+// the navigation files. WiFi, hub address and token come from ../common/robofriend_secrets.h.
+//
+// The link runs in its own task. It never runs control logic: it only reads the robot state
+// and hands requests (keys, commands, abort, settings) to the main loop.
+//
+// Text frames are JSON objects with a "type". Binary frames start with a 4-byte tag:
+//   robot -> hub   "PATH" / "SCAN" + uint16 first point + int16 x, y per point (cm)
+//   hub -> robot   "FILE" + file content, in pieces of at most LINK_FILE_CHUNK bytes
 // ============================================================================
 
-static WebServer server(80);
-static DNSServer dns;
-static const IPAddress apIP(192, 168, 4, 1);
-static bool     apActive = false;
-static uint32_t staLostSince = 0;
+#define LINK_STATUS_MOVING_MS 100        // status interval while the robot does something
+#define LINK_STATUS_IDLE_MS   500
+#define LINK_CHUNK_PTS        400        // points per binary frame
+#define LINK_FILE_MAX         (32 * 1024)
+#define LINK_FILE_CHUNK       4096       // the WebSockets library accepts frames of up to 15 KB
+#define LINK_FILE_TIMEOUT_MS  5000
+
+static WebSocketsClient ws;
+static bool     wsStarted = false;
+static volatile bool linkUp = false;                 // the hub accepted us ("welcome" received)
+static volatile uint8_t g_linkNote = 0;              // 1 = up, 2 = down, 3 = refused: the main loop reports it
+static uint32_t evSent = 0, pathSent = 0, scanSent = 0, lastStatusMs = 0;
+static bool     settingsSendReq = false, pathSendReq = false, scanSendReq = false;
+
+// File upload in progress (link task only)
+static uint8_t* fileBuf = nullptr;
+static size_t   fileSize = 0, fileGot = 0;
+static uint32_t fileCrc = 0, fileLastMs = 0;
+static char     fileName[16] = "";
 
 enum { SF_FLOAT, SF_U16, SF_BOOL };
 struct SetDef { const char* key; uint8_t t; void* p; float mn, mx; };
@@ -2300,328 +2408,419 @@ static void jsonEsc(String& o, const char* s) {
 
 static void safeName(char* out, const char* in) {            // names go into JSON: keep them plain
   int i = 0;
-  for (; in[i] && i < 15; i++) {
+  for (; in[i] && i < NAV_MAX_NAME_BYTES; i++) {
     char c = in[i];
     out[i] = (isalnum((unsigned char)c) || c == '_' || c == '-') ? c : '_';
   }
   out[i] = 0;
 }
 
-static void sendJson(const String& s) {
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", s);
-}
-static void sendJsonC(const char* s) { sendJson(String(s)); }
+static bool linkBusy() { return state == ST_CAL || state == ST_SCAN || g_busyDepth > 0; }
 
-static bool webBusy() { return state == ST_CAL || state == ST_SCAN || g_busyDepth > 0; }
-
-// ---- network ----
-
-static void startAP(bool alsoSta) {
-  WiFi.mode(alsoSta ? WIFI_AP_STA : WIFI_AP);
-  WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
-  const char* ssid = cfg.apSsid[0] ? cfg.apSsid : "TeachBot";
-  const char* pw = (strlen(cfg.apPass) >= 8) ? cfg.apPass : nullptr;
-  WiFi.softAP(ssid, pw);
-  WiFi.setSleep(false);
-  dns.setErrorReplyCode(DNSReplyCode::NoError);
-  dns.start(53, "*", apIP);                                  // captive portal: every name -> robot
-  apActive = true;
-  emit("{\"wifi\":\"ap\",\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"secured\":%d,\"portal\":1}", ssid, pw ? 1 : 0);
-}
-
-static void netStart() {
-  bool sta = false;
-  if (cfg.staSsid[0]) {
-    WiFi.mode(WIFI_STA);
-    WiFi.setHostname("teachbot");
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(cfg.staSsid, cfg.staPass);
-    emit("{\"wifi\":\"joining\",\"ssid\":\"%s\"}", cfg.staSsid);
-    uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(250);
-    sta = (WiFi.status() == WL_CONNECTED);
-  }
-  if (sta) {
-    WiFi.setSleep(false);
-    MDNS.begin("teachbot");
-    MDNS.addService("http", "tcp", 80);
-    emit("{\"wifi\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"host\":\"teachbot.local\"}",
-         cfg.staSsid, WiFi.localIP().toString().c_str());
-  } else {
-    if (cfg.staSsid[0]) emit("{\"warning\":\"wifi_join_failed\",\"fallback\":\"access_point\"}");
-    startAP(cfg.staSsid[0] != 0);                            // keep retrying the configured network
-  }
-}
+static void linkSend(const String& s) { ws.sendTXT(s.c_str(), s.length()); }
+static void linkSendC(const char* s) { ws.sendTXT(s, strlen(s)); }
 
 static void printWifi() {
-  bool staNow = (WiFi.status() == WL_CONNECTED);
-  emit("{\"wifi\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"ap\":%d,\"host\":\"teachbot.local\"}",
-       staNow ? "sta" : (apActive ? "ap" : "off"),
-       staNow ? cfg.staSsid : (cfg.apSsid[0] ? cfg.apSsid : "TeachBot"),
-       (staNow ? WiFi.localIP() : WiFi.softAPIP()).toString().c_str(), apActive ? 1 : 0);
+  bool up = (WiFi.status() == WL_CONNECTED);
+  emit("{\"wifi\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"hub\":\"%s:%d\",\"link\":\"%s\"}",
+       up ? "connected" : "offline", WIFI_SSID, up ? WiFi.localIP().toString().c_str() : "-",
+       up ? WiFi.RSSI() : 0, SERVER_HOST, (int)SERVER_PORT, linkUp ? "up" : "down");
 }
 
-// If the configured network is lost for 30 s, open the access point as well
-static void webTick() {
-  if (!apActive && cfg.staSsid[0]) {
-    if (WiFi.status() != WL_CONNECTED) {
-      if (!staLostSince) staLostSince = millis();
-      else if (millis() - staLostSince > 30000) startAP(true);
-    } else {
-      staLostSince = 0;
-    }
-  }
+// ---- robot -> hub ----
+
+static void sendHello() {
+  String o;
+  o.reserve(360);
+  o += "{\"type\":\"hello\",\"role\":\"robot\",\"name\":\"";
+  jsonEsc(o, ROBOT_NAME);
+  o += "\",\"token\":\"";
+  jsonEsc(o, SERVER_TOKEN);
+  char b[200];
+  snprintf(b, sizeof(b), "\",\"fw\":\"%s\",\"limits\":{\"nodes\":%d,\"edges\":%d,\"verts\":%d,\"name\":%d,"
+           "\"route_pts\":%d,\"marks\":%d,\"file\":%d,\"chunk\":%d}}",
+           VERSION, NAV_MAX_NODES, NAV_MAX_EDGES, NAV_MAX_VERTS, NAV_MAX_NAME_BYTES, NAV_MAX_ROUTE_PTS,
+           MAX_MARKS, LINK_FILE_MAX, LINK_FILE_CHUNK);
+  o += b;
+  linkSend(o);
 }
 
-// ---- API handlers (run in the web task: read-only access to the robot state) ----
-
-static void apiState() {
-  long since = server.arg("ev").toInt();
-  bool staNow = (WiFi.status() == WL_CONNECTED);
+static void sendStatus() {
   bool navTgt = (state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE) &&
                 navMark >= 0 && navMark < path.nMarks;
-  char tg[16] = "";
+  char tg[NAV_MAX_NAME_BYTES + 1] = "";
   if (navTgt) safeName(tg, path.marks[navMark].name);
-
-  char b[580];
+  char b[640];
   snprintf(b, sizeof(b),
-    "{\"s\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"th\":%.1f,\"idx\":%d,\"tgt\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,"
-    "\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,"
-    "\"src\":\"%s\",\"net\":\"%s\",\"ip\":\"%s\",\"rssi\":%d",
-    STATE_NAMES[state], pose.x * 0.1f, pose.y * 0.1f, wrapPi(pose.th) * RAD_TO_DEG, curIdx, tg,
+    "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
+    "\"tgt\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
+    "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
+    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d},\"up\":%lu}",
+    STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
-    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, P.calibrated, path.nMarks,
+    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, path.nMarks,
     (unsigned long)pathVer, (unsigned long)scanVer, (unsigned long)evSeq,
-    state == ST_TEACH ? "rec" : "path", staNow ? "STA" : (apActive ? "AP" : "-"),
-    (staNow ? WiFi.localIP() : WiFi.softAPIP()).toString().c_str(), staNow ? WiFi.RSSI() : 0);
-
-  String o;
-  o.reserve(1100);
-  o += b;
-  uint32_t cur = evSeq, from = (uint32_t)since;
-  if (from > cur) from = (cur > EV_N) ? cur - EV_N : 0;       // client is ahead (robot rebooted)
-  if (cur - from > EV_N) from = cur - EV_N;
-  o += ",\"evs\":[";
-  for (uint32_t m = from + 1; m <= cur; m++) {
-    if (m > from + 1) o += ',';
-    o += '"';
-    jsonEsc(o, evBuf[(m - 1) % EV_N]);
-    o += '"';
-  }
-  o += "]}";
-  sendJson(o);
+    state == ST_TEACH ? "rec" : "path", WiFi.RSSI(),
+    navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
+    navGridBytes > 0 ? 1 : 0, (unsigned long)(millis() / 1000));
+  linkSendC(b);
 }
 
-static void streamPts(String& c, const Pt* p, int n, int step) {
-  char b[28];
-  bool first = true;
-  for (int i = 0; i < n; i += step) {
-    snprintf(b, sizeof(b), "%s%d,%d", first ? "" : ",", (int)lroundf(p[i].x * 0.1f), (int)lroundf(p[i].y * 0.1f));
-    c += b;
-    first = false;
-    if (c.length() > 1000) { server.sendContent(c); c = ""; }
+// Points as int16 centimetres, in frames of LINK_CHUNK_PTS points: tag, first point, data
+static void sendPts(const char* tag, const Pt* p, int n, int first) {
+  static uint8_t buf[6 + LINK_CHUNK_PTS * 4];
+  for (int i = 0; i < n; i += LINK_CHUNK_PTS) {
+    int m = n - i; if (m > LINK_CHUNK_PTS) m = LINK_CHUNK_PTS;
+    memcpy(buf, tag, 4);
+    uint16_t f = (uint16_t)(first + i);
+    buf[4] = f & 0xFF; buf[5] = f >> 8;
+    for (int k = 0; k < m; k++) {
+      int16_t x = (int16_t)constrain(lroundf(p[i + k].x * 0.1f), -32767L, 32767L);
+      int16_t y = (int16_t)constrain(lroundf(p[i + k].y * 0.1f), -32767L, 32767L);
+      uint8_t* q = buf + 6 + k * 4;
+      q[0] = x & 0xFF; q[1] = (uint16_t)x >> 8; q[2] = y & 0xFF; q[3] = (uint16_t)y >> 8;
+    }
+    ws.sendBIN(buf, 6 + m * 4);
   }
 }
 
-static void apiPath() {
+// Header with the marks, then the points: the route (or the recording), then the stored route as "base"
+static void sendPath() {
+  uint32_t ver = pathVer;
   bool useRec = (state == ST_TEACH);
   const PathData& pd = useRec ? rec : path;
-  int n = pd.nPts;   if (n > MAX_POINTS) n = MAX_POINTS;
+  int n = pd.nPts;    if (n > MAX_POINTS) n = MAX_POINTS;
   int nm = pd.nMarks; if (nm > MAX_MARKS) nm = MAX_MARKS;
-  server.sendHeader("Cache-Control", "no-store");
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "application/json", "");
-  String c;
-  c.reserve(1200);
-  char b[140];
-  snprintf(b, sizeof(b), "{\"v\":%lu,\"src\":\"%s\",\"pts\":[", (unsigned long)pathVer, useRec ? "rec" : "path");
-  c += b;
-  streamPts(c, pd.pts, n, 1);
-  c += "],\"base\":[";
-  if (useRec && path.nMarks > 0) {                              // show the stored route faintly while training
-    int nb = path.nPts; if (nb > MAX_POINTS) nb = MAX_POINTS;
-    streamPts(c, path.pts, nb, 1);
-  }
-  c += "],\"marks\":[";
+  int nb = (useRec && path.nMarks > 0) ? path.nPts : 0;
+  if (nb > MAX_POINTS) nb = MAX_POINTS;
+  String o;
+  o.reserve(200 + nm * 90);
+  char b[160];
+  snprintf(b, sizeof(b), "{\"type\":\"path\",\"v\":%lu,\"src\":\"%s\",\"n\":%d,\"nb\":%d,\"marks\":[",
+           (unsigned long)ver, useRec ? "rec" : "path", n, nb);
+  o += b;
   for (int i = 0; i < nm; i++) {
     const Mark& m = pd.marks[i];
-    char nmx[16];
+    char nmx[NAV_MAX_NAME_BYTES + 1];
     safeName(nmx, m.name);
-    snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%d,\"y\":%d,\"th\":%.0f,\"l\":%u}", i ? "," : "", nmx,
-             (int)lroundf(m.x * 0.1f), (int)lroundf(m.y * 0.1f), m.th * RAD_TO_DEG, (unsigned)m.nLines);
-    c += b;
+    snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"idx\":%u,\"l\":%u}", i ? "," : "", nmx,
+             m.x, m.y, m.th * RAD_TO_DEG, (unsigned)m.idx, (unsigned)m.nLines);
+    o += b;
   }
-  c += "]}";
-  server.sendContent(c);
-  server.sendContent("");
+  o += "]}";
+  linkSend(o);
+  sendPts("PATH", pd.pts, n, 0);
+  if (nb) sendPts("PATH", path.pts, nb, n);
+  pathSent = ver;
 }
 
-static void apiScan() {
+static void sendScan() {
+  uint32_t ver = scanVer;
   int n = scanN; if (n > SCAN_MAX_PTS) n = SCAN_MAX_PTS;
-  server.sendHeader("Cache-Control", "no-store");
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "application/json", "");
-  String c;
-  c.reserve(1200);
-  char b[48];
-  snprintf(b, sizeof(b), "{\"v\":%lu,\"pts\":[", (unsigned long)scanVer);
-  c += b;
-  streamPts(c, scanPts, n, n > 1000 ? 2 : 1);
-  c += "]}";
-  server.sendContent(c);
-  server.sendContent("");
+  char b[80];
+  snprintf(b, sizeof(b), "{\"type\":\"scan\",\"v\":%lu,\"n\":%d}", (unsigned long)ver, n);
+  linkSendC(b);
+  sendPts("SCAN", scanPts, n, 0);
+  scanSent = ver;
 }
 
-static void apiKey() {
-  String k = server.arg("k");
-  char ch = k.length() ? k.c_str()[0] : 0;
-  if (!ch || !strchr("02456789 ", ch)) { sendJsonC("{\"ok\":false,\"err\":\"bad key\"}"); return; }
-  if (webBusy()) { sendJsonC("{\"ok\":false,\"err\":\"busy\"}"); return; }
-  g_pendingKey = ch;
-  sendJsonC("{\"ok\":true}");
+static void sendSettings() {
+  String o;
+  o.reserve(1200);
+  o += "{\"type\":\"settings\",\"values\":{";
+  char b[120];
+  for (size_t i = 0; i < N_SETDEFS; i++) {
+    const SetDef& d = SETDEFS[i];
+    const char* sep = i ? "," : "";
+    if (d.t == SF_FLOAT)    snprintf(b, sizeof(b), "%s\"%s\":{\"v\":%g,\"mn\":%g,\"mx\":%g}", sep, d.key, (double)*(float*)d.p, (double)d.mn, (double)d.mx);
+    else if (d.t == SF_U16) snprintf(b, sizeof(b), "%s\"%s\":{\"v\":%u,\"mn\":%g,\"mx\":%g}", sep, d.key, (unsigned)*(uint16_t*)d.p, (double)d.mn, (double)d.mx);
+    else                    snprintf(b, sizeof(b), "%s\"%s\":{\"v\":%d}", sep, d.key, *(uint8_t*)d.p ? 1 : 0);
+    o += b;
+  }
+  o += "}}";
+  linkSend(o);
 }
 
-static void apiCmd() {
-  String c = server.arg("c");
-  if (!strcmp(c.c_str(), "!") || !strcmp(c.c_str(), "stop")) {   // emergency stop: always accepted
+static void sendEvents() {
+  uint32_t cur = evSeq;
+  if (evSent > cur) evSent = 0;
+  if (cur - evSent > EV_N) evSent = cur - EV_N;
+  for (int k = 0; k < 6 && evSent < cur; k++) {              // a few per round keeps the status flowing
+    uint32_t m = ++evSent;
+    String o;
+    o.reserve(EV_LEN + 60);
+    char b[48];
+    snprintf(b, sizeof(b), "{\"type\":\"event\",\"seq\":%lu,\"line\":\"", (unsigned long)m);
+    o += b;
+    jsonEsc(o, evBuf[(m - 1) % EV_N]);
+    o += "\"}";
+    linkSend(o);
+  }
+}
+
+static void sendAck(long id, bool ok, const char* err) {
+  if (id < 0) return;
+  char b[120];
+  if (ok) snprintf(b, sizeof(b), "{\"type\":\"ack\",\"id\":%ld,\"ok\":true}", id);
+  else    snprintf(b, sizeof(b), "{\"type\":\"ack\",\"id\":%ld,\"ok\":false,\"err\":\"%s\"}", id, err);
+  linkSendC(b);
+}
+
+static void sendFileResult(const char* name, const char* err) {
+  char b[140];
+  if (!err) snprintf(b, sizeof(b), "{\"type\":\"file_ok\",\"name\":\"%s\"}", name);
+  else      snprintf(b, sizeof(b), "{\"type\":\"file_error\",\"name\":\"%s\",\"err\":\"%s\"}", name, err);
+  linkSendC(b);
+}
+
+// ---- hub -> robot ----
+
+static void fileDrop() {
+  if (fileBuf) free(fileBuf);
+  fileBuf = nullptr;
+  fileSize = fileGot = 0;
+}
+
+// Checks the content before it replaces the stored file. Returns nullptr or the reason.
+static const char* fileCheck() {
+  if (crc32buf(fileBuf, fileSize) != fileCrc) return "crc_mismatch";
+  if (!strcmp(fileName, "nav.txt")) {
+    NavGraph* tp = (NavGraph*)malloc(sizeof(NavGraph));      // parse completely before accepting
+    if (!tp) return "out_of_memory";
+    NavGraph& tmp = *tp;
+    navInit(tmp);
+    char line[200];
+    size_t a = 0;
+    bool ok = true;
+    while (ok && a < fileSize) {
+      size_t e = a;
+      while (e < fileSize && fileBuf[e] != '\n') e++;
+      size_t L = e - a;
+      if (L >= sizeof(line)) { navFail(tmp, "line_too_long"); break; }
+      memcpy(line, fileBuf + a, L);
+      line[L] = 0;
+      ok = navParseLine(tmp, line);
+      a = e + 1;
+    }
+    bool good = navFinish(tmp);
+    const char* why = tmp.error ? tmp.error : "bad_nav_file";   // error texts are string constants
+    free(tp);
+    if (!good) return why;
+  } else {
+    NavGrid gr;
+    if (!navGridInit(gr, fileBuf, fileSize)) return "bad_grid_file";
+  }
+  return nullptr;
+}
+
+static void fileFinish() {
+  const char* err = fileCheck();
+  if (!err && state != ST_IDLE) err = "robot_not_idle";
+  if (!err) {
+    char tmpName[24], dst[24];
+    snprintf(tmpName, sizeof(tmpName), "/%s.tmp", fileName);
+    snprintf(dst, sizeof(dst), "/%s", fileName);
+    if (!saveBlob(tmpName, fileBuf, fileSize)) err = "write_failed";
+    else {
+      LittleFS.remove(dst);
+      if (!LittleFS.rename(tmpName, dst)) err = "rename_failed";
+    }
+  }
+  sendFileResult(fileName, err);
+  fileDrop();
+  if (!err) g_navReloadReq = true;                           // the main loop loads the new files
+}
+
+static void linkOnText(const char* text, size_t len) {
+  JsonDocument doc;
+  if (deserializeJson(doc, text, len)) return;
+  const char* type = doc["type"] | "";
+
+  if (!strcmp(type, "welcome")) {
+    uint32_t cur = evSeq;
+    evSent = cur > EV_N ? cur - EV_N : 0;                    // the hub gets the recent events as well
+    pathSendReq = true;
+    scanSendReq = scanVer != 0;
+    settingsSendReq = true;
+    lastStatusMs = 0;
+    linkUp = true;
+    g_linkNote = 1;
+  }
+  else if (!strcmp(type, "error")) {
+    const char* m = doc["message"] | "";
+    if (strstr(m, "token")) g_linkNote = 3;
+  }
+  else if (!linkUp) return;
+  else if (!strcmp(type, "stop")) {                          // emergency stop: always accepted
     g_pendingKey = 0;
     pendingHas = false;
     g_abortReq = true;
-    sendJsonC("{\"ok\":true}");
-    return;
   }
-  if (webBusy()) { sendJsonC("{\"ok\":false,\"err\":\"busy\"}"); return; }
-  if (c.length() == 0 || c.length() >= sizeof(pendingCmd)) { sendJsonC("{\"ok\":false,\"err\":\"bad command\"}"); return; }
-  bool ok;
-  portENTER_CRITICAL(&g_mux);
-  ok = !pendingHas;
-  if (ok) {
-    strncpy(pendingCmd, c.c_str(), sizeof(pendingCmd) - 1);
-    pendingCmd[sizeof(pendingCmd) - 1] = 0;
-    pendingHas = true;
+  else if (!strcmp(type, "key")) {
+    const char* k = doc["k"] | "";
+    char ch = k[0];
+    if (ch && strchr("02456789 ", ch) && !linkBusy()) g_pendingKey = ch;
   }
-  portEXIT_CRITICAL(&g_mux);
-  sendJsonC(ok ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue full\"}");
-}
-
-static void apiSettingsGet() {
-  String o;
-  o.reserve(1500);
-  o += '{';
-  char b[120];
-  for (size_t i = 0; i < N_SETDEFS; i++) {
-    const SetDef& d = SETDEFS[i];
-    if (d.t == SF_FLOAT)    snprintf(b, sizeof(b), "\"%s\":{\"v\":%g,\"mn\":%g,\"mx\":%g},", d.key, (double)*(float*)d.p, (double)d.mn, (double)d.mx);
-    else if (d.t == SF_U16) snprintf(b, sizeof(b), "\"%s\":{\"v\":%u,\"mn\":%g,\"mx\":%g},", d.key, (unsigned)*(uint16_t*)d.p, (double)d.mn, (double)d.mx);
-    else                    snprintf(b, sizeof(b), "\"%s\":{\"v\":%d},", d.key, *(uint8_t*)d.p ? 1 : 0);
-    o += b;
+  else if (!strcmp(type, "cmd")) {
+    const char* c = doc["c"] | "";
+    long id = doc["id"] | -1L;
+    if (!strcmp(c, "!") || !strcmp(c, "stop")) {
+      g_pendingKey = 0;
+      pendingHas = false;
+      g_abortReq = true;
+      sendAck(id, true, "");
+      return;
+    }
+    if (linkBusy()) { sendAck(id, false, "busy"); return; }
+    size_t n = strlen(c);
+    if (n == 0 || n >= sizeof(pendingCmd)) { sendAck(id, false, "bad command"); return; }
+    bool ok;
+    portENTER_CRITICAL(&g_mux);
+    ok = !pendingHas;
+    if (ok) {
+      strncpy(pendingCmd, c, sizeof(pendingCmd) - 1);
+      pendingCmd[sizeof(pendingCmd) - 1] = 0;
+      pendingHas = true;
+    }
+    portEXIT_CRITICAL(&g_mux);
+    sendAck(id, ok, "queue full");
   }
-  o += "\"staSsid\":\"";
-  jsonEsc(o, cfg.staSsid);
-  o += "\",\"apSsid\":\"";
-  jsonEsc(o, cfg.apSsid);
-  snprintf(b, sizeof(b), "\",\"hasStaPass\":%d,\"hasApPass\":%d}", cfg.staPass[0] ? 1 : 0, cfg.apPass[0] ? 1 : 0);
-  o += b;
-  sendJson(o);
-}
-
-// Text setting: blank secret = keep, "-" = clear. Returns true if the value changed.
-static bool setStr(const char* key, char* dst, size_t cap, bool secret, bool ap, char* err) {
-  if (!server.hasArg(key)) return false;
-  String v = server.arg(key);
-  if (secret) {
-    if (v.length() == 0) return false;
-    if (!strcmp(v.c_str(), "-")) { bool had = dst[0] != 0; dst[0] = 0; return had; }
+  else if (!strcmp(type, "get")) {
+    const char* what = doc["what"] | "";
+    if (!strcmp(what, "path")) pathSendReq = true;
+    else if (!strcmp(what, "scan")) scanSendReq = true;
+    else if (!strcmp(what, "settings")) settingsSendReq = true;
   }
-  if (v.length() >= cap || (ap && secret && (v.length() < 8 || v.length() > 63))) {
-    snprintf(err, 64, ap && secret ? "AP password needs 8-63 characters" : "%s is too long", key);
-    return false;
+  else if (!strcmp(type, "set")) {
+    JsonObjectConst vals = doc["values"];
+    for (size_t i = 0; i < N_SETDEFS; i++) {
+      const SetDef& d = SETDEFS[i];
+      JsonVariantConst jv = vals[d.key];
+      if (jv.isNull()) continue;
+      float v = jv.is<bool>() ? (jv.as<bool>() ? 1.0f : 0.0f) : jv.as<float>();
+      if (v < d.mn) v = d.mn;
+      if (v > d.mx) v = d.mx;
+      if (d.t == SF_FLOAT)    *(float*)d.p = v;
+      else if (d.t == SF_U16) *(uint16_t*)d.p = (uint16_t)lroundf(v);
+      else                    *(uint8_t*)d.p = v >= 0.5f ? 1 : 0;
+    }
+    g_settingsDirty = true;                                  // the main loop writes the flash
+    settingsSendReq = true;                                  // answer with the values really in use
   }
-  if (!strcmp(dst, v.c_str())) return false;
-  strncpy(dst, v.c_str(), cap - 1);
-  dst[cap - 1] = 0;
-  return true;
-}
-
-static void apiSettingsSet() {
-  char err[64] = "";
-  for (size_t i = 0; i < N_SETDEFS; i++) {
-    const SetDef& d = SETDEFS[i];
-    if (!server.hasArg(d.key)) continue;
-    float v = server.arg(d.key).toFloat();
-    if (v < d.mn) v = d.mn;
-    if (v > d.mx) v = d.mx;
-    if (d.t == SF_FLOAT)    *(float*)d.p = v;
-    else if (d.t == SF_U16) *(uint16_t*)d.p = (uint16_t)lroundf(v);
-    else                    *(uint8_t*)d.p = v >= 0.5f ? 1 : 0;
+  else if (!strcmp(type, "file")) {
+    const char* name = doc["name"] | "";
+    long size = doc["size"] | 0L;
+    fileDrop();
+    if (strcmp(name, "nav.txt") && strcmp(name, "grid.bin")) { sendFileResult("?", "unknown_file"); return; }
+    strncpy(fileName, name, sizeof(fileName) - 1);
+    fileName[sizeof(fileName) - 1] = 0;
+    if (size <= 0 || size > LINK_FILE_MAX) { sendFileResult(fileName, "bad_size"); return; }
+    if (state != ST_IDLE || linkBusy()) { sendFileResult(fileName, "robot_not_idle"); return; }
+    fileBuf = (uint8_t*)malloc((size_t)size);
+    if (!fileBuf) { sendFileResult(fileName, "out_of_memory"); return; }
+    fileSize = (size_t)size;
+    fileGot = 0;
+    fileCrc = doc["crc"] | 0UL;
+    fileLastMs = millis();
   }
-  bool wifi = false;
-  wifi |= setStr("staSsid", cfg.staSsid, sizeof(cfg.staSsid), false, false, err);
-  wifi |= setStr("staPass", cfg.staPass, sizeof(cfg.staPass), true,  false, err);
-  wifi |= setStr("apSsid",  cfg.apSsid,  sizeof(cfg.apSsid),  false, true,  err);
-  wifi |= setStr("apPass",  cfg.apPass,  sizeof(cfg.apPass),  true,  true,  err);
-  g_settingsDirty = true;                                       // the main loop writes the flash
-  char b[120];
-  if (err[0]) snprintf(b, sizeof(b), "{\"ok\":false,\"err\":\"%s\"}", err);
-  else snprintf(b, sizeof(b), "{\"ok\":true,\"reboot\":%d}", wifi ? 1 : 0);
-  sendJsonC(b);
-}
-
-static void apiReboot() {
-  g_rebootAt = millis() + 500;
-  g_rebootReq = true;
-  sendJsonC("{\"ok\":true}");
-}
-
-static void handleRoot() {
-  server.sendHeader("Cache-Control", "no-cache");
-  server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
-}
-
-// Captive portal: the OS probes well-known URLs; anything unknown is sent to the UI
-static void handleNotFound() {
-  if (apActive) {
-    server.sendHeader("Location", "http://192.168.4.1/", true);
-    server.send(302, "text/plain", "");
-  } else {
-    server.send(404, "text/plain", "Not found");
+  else if (!strcmp(type, "reboot")) {
+    g_rebootAt = millis() + 500;
+    g_rebootReq = true;
   }
 }
 
-static void webTask(void*) {
+static void linkOnBinary(const uint8_t* d, size_t len) {
+  if (len < 4 || memcmp(d, "FILE", 4) || !fileBuf) return;
+  size_t n = len - 4;
+  if (fileGot + n > fileSize) { sendFileResult(fileName, "too_much_data"); fileDrop(); return; }
+  memcpy(fileBuf + fileGot, d + 4, n);
+  fileGot += n;
+  fileLastMs = millis();
+  if (fileGot == fileSize) fileFinish();
+}
+
+static void linkEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      sendHello();
+      break;
+    case WStype_DISCONNECTED:
+      if (linkUp) g_linkNote = 2;
+      linkUp = false;
+      fileDrop();
+      break;
+    case WStype_TEXT:
+      linkOnText((const char*)payload, length);
+      break;
+    case WStype_BIN:
+      linkOnBinary(payload, length);
+      break;
+    default:
+      break;
+  }
+}
+
+// One round of the link task
+static void linkTick() {
+  if (!wsStarted) {
+    if (WiFi.status() != WL_CONNECTED) return;
+    ws.begin(SERVER_HOST, SERVER_PORT, "/");
+    ws.onEvent(linkEvent);
+    ws.setReconnectInterval(3000);
+    ws.enableHeartbeat(15000, 4000, 2);                      // notice a hub that vanished
+    wsStarted = true;
+  }
+  ws.loop();
+  if (!linkUp) return;
+
+  if (fileBuf && millis() - fileLastMs > LINK_FILE_TIMEOUT_MS) {
+    sendFileResult(fileName, "timeout");
+    fileDrop();
+  }
+  sendEvents();
+  uint32_t now = millis();
+  if (now - lastStatusMs >= (uint32_t)(state == ST_IDLE ? LINK_STATUS_IDLE_MS : LINK_STATUS_MOVING_MS)) {
+    lastStatusMs = now;
+    sendStatus();
+  }
+  if (pathSendReq || pathSent != pathVer) { pathSendReq = false; sendPath(); }
+  if (scanSendReq || scanSent != scanVer) { scanSendReq = false; sendScan(); }
+  if (settingsSendReq) { settingsSendReq = false; sendSettings(); }
+}
+
+static void linkTask(void*) {
   for (;;) {
-    server.handleClient();
-    if (apActive) dns.processNextRequest();
-    webTick();
+    linkTick();
     vTaskDelay(2);
   }
 }
 
-static void webBegin() {
-  netStart();
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/api/state", HTTP_GET, apiState);
-  server.on("/api/path", HTTP_GET, apiPath);
-  server.on("/api/scan", HTTP_GET, apiScan);
-  server.on("/api/key", HTTP_GET, apiKey);
-  server.on("/api/cmd", HTTP_GET, apiCmd);
-  server.on("/api/settings", HTTP_GET, apiSettingsGet);
-  server.on("/api/settings", HTTP_POST, apiSettingsSet);
-  server.on("/api/reboot", HTTP_GET, apiReboot);
-  server.onNotFound(handleNotFound);
-  server.begin();
-  xTaskCreatePinnedToCore(webTask, "web", 10240, nullptr, 1, nullptr, 0);
+static void linkBegin() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(ROBOT_NAME);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  emit("{\"wifi\":\"joining\",\"ssid\":\"%s\",\"hub\":\"%s:%d\"}", WIFI_SSID, SERVER_HOST, (int)SERVER_PORT);
+  xTaskCreatePinnedToCore(linkTask, "link", 10240, nullptr, 1, nullptr, 0);
 }
 
-// ---- main-loop side: execute what the web task queued ----
-static void processWebRequests() {
+// ---- main-loop side: execute what the link task queued ----
+static void processLinkRequests() {
+  uint8_t note = g_linkNote;
+  if (note) {
+    g_linkNote = 0;
+    if (note == 1)      emit("{\"link\":\"up\",\"hub\":\"%s:%d\",\"ip\":\"%s\"}", SERVER_HOST, (int)SERVER_PORT,
+                             WiFi.localIP().toString().c_str());
+    else if (note == 2) emit("{\"link\":\"down\"}");
+    else                emit("{\"error\":\"hub_refused_token\",\"hint\":\"SERVER_TOKEN must match REMOTE_TOKEN of the hub\"}");
+  }
   if (g_abortReq) {
     g_abortReq = false;
     pendingHas = false;
     g_pendingKey = 0;
     webKeyDeadline = 0;
-    abortAll("web");
+    abortAll("hub");
   }
   char k = g_pendingKey;
   if (k) {
@@ -2643,6 +2842,10 @@ static void processWebRequests() {
     handleCommand(buf);
   }
   if (g_settingsDirty) { g_settingsDirty = false; saveSettings(); }
+  if (g_navReloadReq && state == ST_IDLE) {
+    g_navReloadReq = false;
+    loadNavFiles(true);
+  }
   if (g_rebootReq && (int32_t)(millis() - g_rebootAt) >= 0) {
     abortAll("reboot");
     motorsStop();
@@ -2661,16 +2864,20 @@ void setup() {
   emit("{\"status\":\"booting\",\"v\":\"%s\"}", VERSION);
 
   if (!LittleFS.begin(true)) emit("{\"error\":\"littlefs_failed\"}");
+  if (!scanPts || !cumBuf) {
+    emit("{\"error\":\"out_of_memory\",\"note\":\"halted\"}");
+    for (;;) delay(1000);
+  }
 
-  loadSettings();
+  int sv = loadSettings();
+  if (sv == 2) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.4\"}"); }
   paramsDefaults();
   Params tmp;
   if (loadBlob("/params.bin", &tmp, sizeof(tmp)) && tmp.magic == PARAMS_MAGIC) P = tmp;
-  memset(&path, 0, sizeof(path));
-  if (!(loadBlob("/path.bin", &path, sizeof(path)) && path.magic == PATH_MAGIC)) {
-    memset(&path, 0, sizeof(path));
-  }
+  int pv = loadPath();
+  if (pv == 2) { savePath(); emit("{\"status\":\"path_converted\",\"from\":\"0.4\",\"marks\":%u}", path.nMarks); }
   emit("{\"status\":\"storage\",\"calibrated\":%d,\"marks\":%u,\"runs\":%u}", P.calibrated, path.nMarks, path.runs);
+  loadNavFiles(true);
 
   // Motors (PWM + DIR pins, or UART1 motor controller)
   motorsBegin();
@@ -2725,7 +2932,7 @@ void setup() {
       emit("{\"warning\":\"floor_not_fitted\",\"note\":\"using fallback geometry; tilt the ToF down and run floorcal\"}");
   }
 
-  webBegin();                                         // WiFi + web server (may wait up to 12 s for the router)
+  linkBegin();                                        // WiFi + link to the voice assistant (does not wait)
 
   setPose(0, 0, 0);
   lastTicks[0] = ticks(0);
@@ -2738,7 +2945,7 @@ void setup() {
 
 void loop() {
   pollSerial();
-  processWebRequests();
+  processLinkRequests();
   if (controlStep()) {
     runState();
     static uint32_t lastStatus = 0;

@@ -73,14 +73,14 @@ Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, 0 fits the
 
 The firmware's pose comes from odometry and the gyro, in a frame anchored at the homebase. The export already uses that frame, so the robot never has to convert coordinates to follow a route:
 
-1. Load `nav.txt` into a `NavGraph` (`src/nav_map.h`) once at boot, about 5 KB of RAM.
+1. Load `nav.txt` into a `NavGraph` (`src/nav_map.h`) once at boot, about 10 KB of RAM.
 2. For "go to Kitchen", find the shortest chain of paths from the nearest node with Dijkstra, at most 16 nodes and 32 edges.
 3. Join the path polylines and resample them into breadcrumbs 50 mm apart, the same as a taught route (`navRoute()`).
 4. Drive the breadcrumbs with the existing pure-pursuit follower, with obstacle and stairs stops and scan-based pose correction at locations.
 
 `grid.bin` is not needed for driving. It lets the robot check whether a pose is plausible, for example after manual driving, or plan a detour later. `MAPPOSE` in `nav.txt` places the homebase frame on the grid.
 
-`src/nav_map.h` and its host test are ready. Wiring them into `main.cpp` (upload of `nav.txt`, a `goto` that uses the graph, scans at locations) is the next step.
+`src/nav_map.h` and its host test are ready. The firmware already receives `nav.txt` and `grid.bin` through the hub link, checks them and loads the graph at boot (see `../README.md`, "Hub link"). A `goto` that uses the graph and scans at locations are the next step.
 
 ### `nav.txt` format (version 1)
 
@@ -99,7 +99,7 @@ END
 - **Frame:** all `NODE` and `V` coordinates are in the homebase frame: x = the direction the robot faces on the homebase, y = to its left, headings counter-clockwise.
 - **Nodes:** `NODE 0` is always `home` at `0 0 0`. Node ids run from 0 without gaps.
 - **Names:** the name is the rest of the line, so it may contain spaces. Lines starting with `#` are comments.
-- **Limits** (`nav_map.h`, the editor checks them): 32 nodes (home included), 50 edges, 1024 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs).
+- **Limits** (defined once in `src/nav_limits.h`; the firmware and the editor both read that file, and the editor checks them): 32 nodes (home included), 50 edges, 1024 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs).
 
 ### `grid.bin` format
 

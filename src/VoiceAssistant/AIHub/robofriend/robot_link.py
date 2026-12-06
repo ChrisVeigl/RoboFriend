@@ -1,0 +1,434 @@
+"""
+Link to the PathFollower robot.
+
+The robot connects to the assistant's WebSocket server (remote_audio.py)
+with the role "robot". This module keeps what the robot reports and sends
+it commands. It is used by the Robot tab of the window and by the robot
+skill; all methods can be called from any thread.
+
+Protocol (JSON text frames with a "type", see ../PathFollower/README.md)
+-----------------------------------------------------------------------
+robot -> hub
+  hello      role, name, token, fw, limits {nodes, edges, verts, name,
+             route_pts, marks, file, chunk}
+  status     s (state), x, y (mm), th (deg), v, w, idx, tgt, obst, cliff,
+             blk, clf, fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
+             nav {ok, crc, nodes, edges, grid}, up        (2 - 10 per second)
+  event      seq, line (one JSON line of the robot's console)
+  path       v, src, n, nb, marks [{n, x, y, th, idx, l}]
+             followed by binary frames "PATH" + uint16 first point +
+             int16 x, y per point (cm): n route points, then nb points of
+             the stored route while a new one is recorded
+  scan       v, n, followed by binary frames "SCAN" (same layout)
+  settings   values {key: {v, mn, mx}}  (switches have only v)
+  ack        id, ok, err      answer to a cmd with an id
+  file_ok / file_error        name, err
+
+hub -> robot
+  welcome
+  cmd        c (console command, e.g. "goto kitchen"), id
+  key        k (one of 8 2 4 6 7 9 5 0 or space): manual driving. The
+             robot stops 0.7 s after the last key (dead-man)
+  stop       emergency stop, always accepted
+  get        what: path | scan | settings
+  set        values {key: number}
+  file       name (nav.txt | grid.bin), size, crc (CRC-32), followed by
+             binary frames "FILE" + data until size bytes arrived
+  reboot
+"""
+
+import json
+import struct
+import threading
+import time
+import zlib
+from collections import deque
+
+# Without a status message for this long the robot counts as not responding.
+STATUS_TIMEOUT_SECONDS = 3.0
+
+DEFAULT_LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15,
+                  "route_pts": 1500, "marks": 32, "file": 32768, "chunk": 4096}
+
+UPLOAD_NAMES = ("grid.bin", "nav.txt")       # in this order: the map last
+
+
+class RobotLink:
+
+    def __init__(self, server, max_events=500):
+        """server: remote_audio.RemoteAudioServer (it calls the on_... methods)."""
+
+        self.server = server
+        self._lock = threading.RLock()
+
+        self._ws = None
+        self.name = None
+        self.address = None
+        self.firmware = None
+        self.limits = dict(DEFAULT_LIMITS)
+        self.connected_since = None
+
+        self.status = {}                 # last status message
+        self.status_time = 0.0           # time.monotonic() of it
+        self.settings = {}               # key -> {"v", "mn", "mx"}
+        self.path = {"v": 0, "src": "path", "marks": [], "pts": [], "base": []}
+        self.scan = {"v": 0, "pts": []}
+        self.events = deque(maxlen=max_events)   # (seq, dict or None, raw line)
+
+        # Counters the window polls to see what changed.
+        self.rev = {"link": 0, "status": 0, "settings": 0, "path": 0, "scan": 0, "events": 0}
+
+        self._pending = {}               # "PATH" / "SCAN" -> header being filled
+        self._acks = {}                  # command id -> [Event, result]
+        self._next_id = 1
+        self._file_events = {}           # file name -> [Event, result]
+        self._upload_lock = threading.Lock()
+
+        self.on_event = None             # optional callback(dict) for robot events
+
+        server.robot = self
+
+    # --------------------------------------------------------
+    # State
+    # --------------------------------------------------------
+
+    @property
+    def connected(self):
+        return self._ws is not None
+
+    @property
+    def responding(self):
+        """Connected and a status message arrived recently."""
+
+        return self._ws is not None and \
+            time.monotonic() - self.status_time < STATUS_TIMEOUT_SECONDS
+
+    def snapshot(self):
+        """Copy of what the window needs for one refresh."""
+
+        with self._lock:
+            return {
+                "connected": self._ws is not None,
+                "responding": self.responding,
+                "name": self.name,
+                "address": self.address,
+                "firmware": self.firmware,
+                "limits": dict(self.limits),
+                "status": dict(self.status),
+                "status_age": time.monotonic() - self.status_time if self.status else None,
+                "rev": dict(self.rev),
+            }
+
+    def pose(self):
+        """(x mm, y mm, heading deg) in the homebase frame, or None."""
+
+        with self._lock:
+            s = self.status
+            if not s:
+                return None
+            return (s.get("x", 0.0), s.get("y", 0.0), s.get("th", 0.0))
+
+    def events_after(self, seq):
+        """Events with a sequence number above seq: [(seq, dict or None, line)]."""
+
+        with self._lock:
+            return [e for e in self.events if e[0] > seq]
+
+    def map_matches(self, nav_txt):
+        """True if the robot holds exactly this nav.txt (bytes)."""
+
+        nav = self.status.get("nav") or {}
+
+        return bool(nav.get("ok")) and nav.get("crc") == zlib.crc32(nav_txt)
+
+    # --------------------------------------------------------
+    # Commands (any thread)
+    # --------------------------------------------------------
+
+    def _send(self, message):
+
+        ws = self._ws
+
+        if ws is None:
+            return False
+
+        if not isinstance(message, (bytes, bytearray)):
+            message = json.dumps(message, separators=(",", ":"))
+
+        return self.server.send_to(ws, message)
+
+    def command(self, text, wait=None):
+        """
+        Send a console command such as "goto kitchen" or "at home".
+        wait: seconds to wait for the robot's acknowledgement.
+        Returns (ok, error text). Without wait: (sent, "").
+        The command is only queued on the robot; what it does with it
+        arrives as events.
+        """
+
+        with self._lock:
+            cid = self._next_id
+            self._next_id += 1
+            entry = [threading.Event(), None]
+            if wait:
+                self._acks[cid] = entry
+
+        if not self._send({"type": "cmd", "c": str(text), "id": cid}):
+            self._acks.pop(cid, None)
+            return False, "robot not connected"
+
+        if not wait:
+            return True, ""
+
+        done = entry[0].wait(wait)
+        self._acks.pop(cid, None)
+
+        if not done:
+            return False, "no answer from the robot"
+
+        return bool(entry[1].get("ok")), str(entry[1].get("err") or "")
+
+    def key(self, key):
+        """Manual driving: 8 2 4 6 7 9, 5 or space = stop, 0 = rejoin the path. Repeat while held."""
+
+        return self._send({"type": "key", "k": str(key)[:1]})
+
+    def stop(self):
+        """Emergency stop."""
+
+        return self._send({"type": "stop"})
+
+    def goto(self, target, wait=2.0):
+        return self.command(f"goto {target}", wait=wait)
+
+    def request(self, what):
+        """Ask the robot to send its path, scan or settings again."""
+
+        return self._send({"type": "get", "what": what})
+
+    def set_settings(self, values):
+        """values: {key: number or bool}. The robot answers with the values it uses."""
+
+        clean = {k: (bool(v) if isinstance(v, bool) else float(v)) for k, v in values.items()}
+
+        return self._send({"type": "set", "values": clean})
+
+    def reboot(self):
+        return self._send({"type": "reboot"})
+
+    def upload(self, files, timeout=10.0):
+        """
+        Send navigation files to the robot: {"nav.txt": bytes, "grid.bin": bytes}
+        (grid.bin is optional). The robot checks each file before it
+        replaces its copy and refuses while it is driving.
+        Blocks until the robot answered; returns (ok, message).
+        """
+
+        unknown = [n for n in files if n not in UPLOAD_NAMES]
+        if unknown:
+            return False, f"cannot upload {', '.join(unknown)}"
+
+        if not self.connected:
+            return False, "robot not connected"
+
+        max_size = int(self.limits.get("file", DEFAULT_LIMITS["file"]))
+        chunk = int(self.limits.get("chunk", DEFAULT_LIMITS["chunk"]))
+
+        for name, data in files.items():
+            if len(data) > max_size:
+                return False, f"{name} is too large for the robot ({len(data)} > {max_size} bytes)"
+
+        with self._upload_lock:
+
+            for name in UPLOAD_NAMES:
+
+                if name not in files:
+                    continue
+
+                data = bytes(files[name])
+                entry = [threading.Event(), None]
+                self._file_events[name] = entry
+
+                try:
+                    ok = self._send({"type": "file", "name": name, "size": len(data),
+                                     "crc": zlib.crc32(data)})
+
+                    for offset in range(0, len(data), chunk):
+                        ok = ok and self._send(b"FILE" + data[offset:offset + chunk])
+
+                    if not ok:
+                        return False, "robot not connected"
+
+                    if not entry[0].wait(timeout):
+                        return False, f"{name}: no answer from the robot"
+
+                    if entry[1].get("type") != "file_ok":
+                        return False, f"{name}: {_upload_error(entry[1].get('err'))}"
+
+                finally:
+                    self._file_events.pop(name, None)
+
+        return True, "stored on the robot: " + ", ".join(n for n in UPLOAD_NAMES if n in files)
+
+    # --------------------------------------------------------
+    # Called by the server (asyncio thread)
+    # --------------------------------------------------------
+
+    def on_connect(self, ws, name, hello, address):
+
+        with self._lock:
+            if self._ws is not None and self._ws is not ws:
+                print(f"[ROBOT] {name} replaces the connection of {self.name}")
+
+            self._ws = ws
+            self.name = name
+            self.address = address
+            self.firmware = hello.get("fw")
+            limits = dict(DEFAULT_LIMITS)
+            limits.update({k: v for k, v in (hello.get("limits") or {}).items()
+                           if isinstance(v, int)})
+            self.limits = limits
+            self.connected_since = time.time()
+            self.status = {}
+            self.status_time = 0.0
+            self._pending.clear()
+            self.rev["link"] += 1
+
+        print(f"[ROBOT] {name}: firmware {self.firmware or '?'}, "
+              f"{limits['nodes']} locations / {limits['edges']} paths")
+
+    def on_disconnect(self, ws):
+
+        with self._lock:
+            if ws is not self._ws:
+                return
+
+            self._ws = None
+            self._pending.clear()
+            self.rev["link"] += 1
+
+            waiting = list(self._acks.values()) + list(self._file_events.values())
+
+        for entry in waiting:                # nobody waits for a robot that is gone
+            entry[1] = {"ok": False, "err": "robot disconnected", "type": "file_error"}
+            entry[0].set()
+
+    def on_message(self, ws, msg):
+
+        if ws is not self._ws:
+            return
+
+        kind = msg.get("type")
+        callback = None
+
+        with self._lock:
+
+            if kind == "status":
+                self.status = msg
+                self.status_time = time.monotonic()
+                self.rev["status"] += 1
+
+            elif kind == "event":
+                line = str(msg.get("line", ""))
+                try:
+                    data = json.loads(line)
+                    if not isinstance(data, dict):
+                        data = None
+                except ValueError:
+                    data = None
+                self.events.append((int(msg.get("seq", 0)), data, line))
+                self.rev["events"] += 1
+                if data is not None:
+                    callback = (self.on_event, data)
+
+            elif kind == "settings":
+                values = msg.get("values")
+                if isinstance(values, dict):
+                    self.settings = values
+                    self.rev["settings"] += 1
+
+            elif kind in ("path", "scan"):
+                tag = kind.upper()
+                total = int(msg.get("n", 0)) + int(msg.get("nb", 0))
+                msg["_pts"] = [None] * total
+                msg["_got"] = 0
+                self._pending[tag] = msg
+                if total == 0:
+                    self._finish_points(tag)
+
+            elif kind == "ack":
+                entry = self._acks.get(msg.get("id"))
+                if entry is not None:
+                    entry[1] = msg
+                    entry[0].set()
+
+            elif kind in ("file_ok", "file_error"):
+                entry = self._file_events.get(msg.get("name"))
+                if entry is not None:
+                    entry[1] = msg
+                    entry[0].set()
+
+        if callback and callback[0] is not None:
+            try:
+                callback[0](callback[1])
+            except Exception as error:  # noqa: BLE001
+                print("[ROBOT] event callback failed:", repr(error))
+
+    def on_binary(self, ws, data):
+
+        if ws is not self._ws or len(data) < 6:
+            return
+
+        tag = data[:4].decode("ascii", "replace")
+
+        with self._lock:
+
+            head = self._pending.get(tag)
+            if head is None:
+                return
+
+            first = struct.unpack_from("<H", data, 4)[0]
+            count = (len(data) - 6) // 4
+            pts = head["_pts"]
+
+            if first + count > len(pts):
+                return
+
+            values = struct.unpack_from(f"<{count * 2}h", data, 6)
+
+            for i in range(count):                  # centimetres -> mm
+                if pts[first + i] is None:
+                    head["_got"] += 1
+                pts[first + i] = (values[2 * i] * 10.0, values[2 * i + 1] * 10.0)
+
+            if head["_got"] >= len(pts):
+                self._finish_points(tag)
+
+    def _finish_points(self, tag):
+
+        head = self._pending.pop(tag)
+        pts = head["_pts"]
+
+        if tag == "PATH":
+            n = int(head.get("n", 0))
+            self.path = {"v": head.get("v", 0), "src": head.get("src", "path"),
+                         "marks": head.get("marks") or [], "pts": pts[:n], "base": pts[n:]}
+            self.rev["path"] += 1
+        else:
+            self.scan = {"v": head.get("v", 0), "pts": pts}
+            self.rev["scan"] += 1
+
+
+def _upload_error(code):
+
+    return {
+        "robot_not_idle": "the robot is busy (stop it first)",
+        "crc_mismatch": "the data was damaged on the way",
+        "bad_size": "the file is too large for the robot",
+        "out_of_memory": "the robot is out of memory",
+        "write_failed": "the robot could not write the file",
+        "rename_failed": "the robot could not write the file",
+        "timeout": "the transfer stopped",
+        "bad_grid_file": "the robot does not accept the grid file",
+        "robot disconnected": "the robot disconnected",
+    }.get(code, f"the robot refused the file ({code})")

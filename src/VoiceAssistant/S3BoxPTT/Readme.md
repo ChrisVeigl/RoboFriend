@@ -41,8 +41,8 @@ S3BoxPTT\
 ├── platformio.ini
 ├── include\
 │   ├── config.h               pins, audio and button settings
-│   ├── secrets.h.example      template for WiFi / server settings
-│   └── secrets.h              your copy (not in git)
+│   ├── device_secrets.h       includes the WiFi / server settings (see 3.1)
+│   └── secrets.h.example      template of the older, project-local settings file
 └── src\
     ├── main.cpp               WiFi, WebSocket, button, audio streaming
     ├── codec.cpp / .h         ES8311 (speaker) and ES7210 (mic) setup
@@ -56,7 +56,7 @@ S3BoxPTT\
 
 ### 3.1 WiFi and server
 
-Copy `include/secrets.h.example` to `include/secrets.h` and fill it in:
+The WiFi and server settings live in one file that this firmware shares with the PathFollower robot: `../common/robofriend_secrets.h`. Copy `../common/robofriend_secrets.h.example` to that name and fill it in:
 
 ```cpp
 #define WIFI_SSID       "your-wifi-name"
@@ -64,8 +64,10 @@ Copy `include/secrets.h.example` to `include/secrets.h` and fill it in:
 #define SERVER_HOST     "192.168.1.20"   // IP of the PC running the assistant
 #define SERVER_PORT     8765             // REMOTE_PORT in voice_assistant.py
 #define SERVER_TOKEN    ""               // REMOTE_TOKEN, "" if not used
-#define DEVICE_NAME     "esp32-s3-box"
+#define DEVICE_NAME     "esp32-s3-box"   // optional
 ```
+
+The file is ignored by git. An existing `include/secrets.h` from an earlier version still works: it is used if the shared file does not exist.
 
 `voice_assistant.py --remote` prints the address to use at startup (`[REMOTE] Listening on ws://...`). On Windows you can also find it with `ipconfig`. Give the PC a fixed IP address, or a DHCP reservation in your router, so the address stays the same.
 
@@ -114,7 +116,7 @@ The VoCat pins come from Espressif's official board definitions (`esp_boards` co
 ### VS Code (PlatformIO extension)
 
 1. **File → Open Folder** and select `src/VoiceAssistant/S3BoxPTT`.
-2. Create `include/secrets.h` (section 3.1).
+2. Create `../common/robofriend_secrets.h` (section 3.1).
 3. Choose your board with the **environment selector** in the status bar (for example `env:esp-vocat-v1_2`).
 4. Connect the board with USB-C.
 5. Click **PlatformIO: Upload** (→ in the status bar), then **Serial Monitor** (plug icon).
@@ -197,7 +199,7 @@ The serial monitor (115200 baud) logs the WiFi, connection, recording and reply 
 ## 6. Troubleshooting
 
 **The status screen keeps showing "WiFi connecting..."**
-Check the SSID and password in `secrets.h`. The ESP32-S3 only supports 2.4 GHz networks.
+Check the SSID and password in `robofriend_secrets.h`. The ESP32-S3 only supports 2.4 GHz networks.
 
 **WiFi connected, but "Server connecting..." with growing attempt count**
 - Is the assistant running with `--remote` or `--remote-only`?

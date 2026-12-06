@@ -16,22 +16,21 @@ SerialClass Serial; SerialClass Serial1; std::string g_uartOut; int g_uartFree =
 void SerialClass::begin(unsigned long, uint32_t, int, int){}
 int SerialClass::availableForWrite(){ return g_uartFree; }
 size_t SerialClass::write(const uint8_t* b, size_t n){ g_uartOut.append((const char*)b, n); return n; }
-TwoWire Wire; FSX LittleFS; GPIOdev GPIO; EspClass ESP; WiFiClass WiFi; MDNSResponder MDNS;
-void EspClass::restart(){}
+TwoWire Wire; FSX LittleFS; GPIOdev GPIO; EspClass ESP; WiFiClass WiFi; int g_wifiStatus = 3; int g_restarts = 0;
+void EspClass::restart(){ g_restarts++; }
 void TwoWire::begin(int,int){} void TwoWire::setClock(uint32_t){}
-File::operator bool() const {return false;} size_t File::write(const uint8_t*,size_t){return 0;} size_t File::size(){return 0;} size_t File::read(uint8_t*,size_t){return 0;} void File::close(){}
-bool FSX::begin(bool){return true;} File FSX::open(const char*,const char*){return File();} bool FSX::remove(const char*){return true;}
+size_t File::write(const uint8_t* b, size_t n){ if(!d||!wr||LittleFS.failWrites) return 0; d->append((const char*)b, n); return n; }
+size_t File::size(){ return d ? d->size() : 0; }
+size_t File::read(uint8_t* b, size_t n){ if(!d) return 0; size_t m = d->size()-pos; if(m>n) m=n; memcpy(b, d->data()+pos, m); pos+=m; return m; }
+void File::close(){ d=nullptr; }
+bool FSX::begin(bool){return true;}
+File FSX::open(const char* fn, const char* mode){ File f; if(mode[0]=='w'){ files[fn].clear(); f.d=&files[fn]; f.wr=true; } else { auto it=files.find(fn); if(it!=files.end()) f.d=&it->second; } return f; }
+bool FSX::remove(const char* fn){ return files.erase(fn)>0; }
+bool FSX::rename(const char* a, const char* b){ auto it=files.find(a); if(it==files.end()) return false; files[b]=it->second; files.erase(a); return true; }
+bool FSX::exists(const char* fn){ return files.count(fn)>0; }
 bool SparkFun_VL53L5CX::begin(){return false;} void SparkFun_VL53L5CX::setResolution(int){} void SparkFun_VL53L5CX::setRangingFrequency(int){} void SparkFun_VL53L5CX::startRanging(){} bool SparkFun_VL53L5CX::isDataReady(){return false;} bool SparkFun_VL53L5CX::getRangingData(VL53L5CX_ResultsData*){return false;}
 MPU6050::MPU6050(uint8_t){} void MPU6050::initialize(){} bool MPU6050::testConnection(){return false;} void MPU6050::getMotion6(int16_t*,int16_t*,int16_t*,int16_t*,int16_t*,int16_t*){} void MPU6050::setFullScaleGyroRange(int){} void MPU6050::setFullScaleAccelRange(int){} void MPU6050::setDLPFMode(int){}
-void WiFiClass::mode(WiFiMode_t){} void WiFiClass::begin(const char*, const char*){} int WiFiClass::status(){return 0;} bool WiFiClass::softAP(const char*, const char*){return true;}
+void WiFiClass::mode(WiFiMode_t){} void WiFiClass::begin(const char*, const char*){} int WiFiClass::status(){return g_wifiStatus;} bool WiFiClass::softAP(const char*, const char*){return true;}
 bool WiFiClass::softAPConfig(IPAddress, IPAddress, IPAddress){return true;} IPAddress WiFiClass::softAPIP(){return IPAddress(192,168,4,1);} IPAddress WiFiClass::localIP(){return IPAddress(10,0,0,5);}
 int WiFiClass::RSSI(){return -60;} bool WiFiClass::setHostname(const char*){return true;} void WiFiClass::setAutoReconnect(bool){} void WiFiClass::setSleep(bool){} String WiFiClass::SSID(){return String("x");}
-void DNSServer::start(int, const char*, IPAddress){} void DNSServer::processNextRequest(){} void DNSServer::setErrorReplyCode(DNSReplyCode){}
-bool MDNSResponder::begin(const char*){return true;} void MDNSResponder::addService(const char*, const char*, int){}
-void WebServer::on(const char*, THandlerFunction){} void WebServer::on(const char*, HTTPMethod, THandlerFunction){} void WebServer::onNotFound(THandlerFunction){}
-void WebServer::begin(){} void WebServer::handleClient(){}
-String WebServer::arg(const char* n){ auto it=args.find(n); return String(it==args.end()?"":it->second.c_str()); }
-bool WebServer::hasArg(const char* n){ return args.count(n)>0; }
-void WebServer::send(int, const char*, const String& c){ out += c.s; } void WebServer::send_P(int, const char*, const char* c){ out += c; }
-void WebServer::sendContent(const String& c){ out += c.s; } void WebServer::setContentLength(size_t){} void WebServer::sendHeader(const char*, const char*, bool){}
 

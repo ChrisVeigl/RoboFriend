@@ -16,19 +16,38 @@ chain, which the existing pure-pursuit follower drives.
 
 Only numpy and Pillow are needed.
 """
-import heapq, json, math, os, struct
+import heapq, json, math, os, re, struct
 import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAV_FORMAT_VERSION = 1
 
-# Limits of the firmware (src/main.cpp and src/nav_map.h): keep the export within them
-MAX_NODES = 32          # home included
-MAX_EDGES = 50
-MAX_VERTS = 1024        # polyline vertices of all edges together
-MAX_ROUTE_M = 75.0      # MAX_POINTS (1500) x PATH_SPACING_MM (50)
-MAX_NAME_BYTES = 15     # char name[16] in the firmware
+LIMITS_HEADER = os.path.join(HERE, '..', 'src', 'nav_limits.h')
+
+
+def read_limits(path=LIMITS_HEADER):
+    """The NAV_* limits of the firmware, read from src/nav_limits.h (the one place where they are defined)."""
+    vals = {}
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            m = re.match(r'\s*#define\s+(NAV_\w+)\s+(\d+)', line)
+            if m:
+                vals[m.group(1)] = int(m.group(2))
+    need = ('NAV_MAX_NODES', 'NAV_MAX_EDGES', 'NAV_MAX_VERTS', 'NAV_MAX_NAME_BYTES', 'NAV_MAX_ROUTE_PTS')
+    missing = [k for k in need if k not in vals]
+    if missing:
+        raise RuntimeError(f'{path}: missing {", ".join(missing)}')
+    return vals
+
+
+_LIM = read_limits()
+PATH_SPACING_MM = 50                         # breadcrumb spacing of the firmware (PATH_SPACING_MM in main.cpp)
+MAX_NODES = _LIM['NAV_MAX_NODES']            # home included
+MAX_EDGES = _LIM['NAV_MAX_EDGES']
+MAX_VERTS = _LIM['NAV_MAX_VERTS']            # polyline vertices of all edges together
+MAX_NAME_BYTES = _LIM['NAV_MAX_NAME_BYTES']
+MAX_ROUTE_M = _LIM['NAV_MAX_ROUTE_PTS'] * PATH_SPACING_MM / 1000.0
 
 
 # ---------------------------------------------------------------- map ------------------------------

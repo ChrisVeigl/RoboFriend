@@ -256,7 +256,9 @@ REMOTE_PORT = 8765                # --remote-port N
 # 16 bit mono PCM in both directions; must match the ESP32 firmware.
 REMOTE_SAMPLE_RATE = 16000
 
-# Optional shared secret (SERVER_TOKEN in the firmware's secrets.h).
+# Optional shared secret (SERVER_TOKEN in ../common/robofriend_secrets.h).
+# Set one if other people use your network: without it, any device there
+# can connect as a push-to-talk device or as the robot.
 REMOTE_TOKEN = None
 
 # Local speaker playback: "local_input" (only replies to the local
@@ -264,3 +266,17 @@ REMOTE_TOKEN = None
 REMOTE_LOCAL_PLAYBACK = "local_input"
 
 REMOTE_AUDIO_LEAD_SECONDS = 0.4
+
+
+# ============================================================
+# ROBOT (PathFollower)
+# ============================================================
+
+# True = the robot may connect (same port and token as the remote audio
+# devices, also without --remote). --no-robot switches it off. Then the
+# port is only opened with --remote.
+ROBOT_ENABLED = True
+
+# Floor plan and navigation project of the robot (made with
+# PathFollower/floorplan/generate_map.py and nav_editor.py).
+ROBOT_FLOORPLAN_DIR = os.path.normpath(_path("..", "PathFollower", "floorplan"))

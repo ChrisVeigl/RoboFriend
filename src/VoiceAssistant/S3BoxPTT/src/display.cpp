@@ -9,9 +9,7 @@
 
 #include "config.h"
 
-#if __has_include("secrets.h")
-#include "secrets.h"
-#endif
+#include "device_secrets.h"
 
 volatile float ui_mic_level = 0;
 volatile float ui_speaker_level = 0;

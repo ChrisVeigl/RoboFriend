@@ -39,7 +39,7 @@ def _real_name(name):
 class Assistant:
 
     def __init__(self, brain, personality, memory, skills, tts, stt=None, camera=None,
-                 remote=None, mute=False, local_playback=S.REMOTE_LOCAL_PLAYBACK):
+                 remote=None, mute=False, local_playback=S.REMOTE_LOCAL_PLAYBACK, robot=None):
 
         self.brain = brain
         self.personality = personality
@@ -49,6 +49,7 @@ class Assistant:
         self.stt = stt
         self.camera = camera
         self.remote = remote
+        self.robot = robot                  # robot_link.RobotLink or None
         self.mute = mute
         self.local_playback = local_playback
 

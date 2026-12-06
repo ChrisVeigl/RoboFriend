@@ -1,0 +1,309 @@
+// Host test of the hub link (src/main.cpp, section HUB LINK): messages to and from the voice assistant,
+// the hand-over between the link task and the main loop, file upload, and the conversion of files
+// written by firmware 0.4.
+// Build and run from the project folder (ArduinoJson comes from the PlatformIO library folder: run
+// "pio pkg install" or build the firmware once):
+//   g++ -std=gnu++17 -O1 -I test_stubs -I src -I .pio/libdeps/lolin32/ArduinoJson/src -x c++ linktest.cpp -o linktest && ./linktest
+// With a folder as argument, every JSON message the robot sent is written there (one file per type)
+// so it can be checked with a JSON parser:  ./linktest /tmp/linkmsgs
+#include "soc/gpio_struct.h"
+#include <Arduino.h>
+#include <Wire.h>
+#include <LittleFS.h>
+#include <SparkFun_VL53L5CX_Library.h>
+#include <MPU6050.h>
+#include <WiFi.h>
+#include <WebSocketsClient.h>
+#include <vector>
+#include <cstdlib>
+#include "stubs_impl.h"
+#include "src/main.cpp"
+
+static int fails = 0;
+static void check(bool c, const char* what) { printf("%s  %s\n", c ? "PASS" : "FAIL", what); if (!c) fails++; }
+static std::vector<std::string> allTxt;
+
+static bool has(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
+// last text message of a type, "" if none
+static std::string lastOf(const char* type) {
+  std::string key = std::string("{\"type\":\"") + type + "\"";
+  for (int i = (int)ws.txt.size() - 1; i >= 0; i--) if (ws.txt[i].compare(0, key.size(), key) == 0) return ws.txt[i];
+  return "";
+}
+static int countOf(const char* type) {
+  std::string key = std::string("{\"type\":\"") + type + "\""; int n = 0;
+  for (auto& t : ws.txt) if (t.compare(0, key.size(), key) == 0) n++;
+  return n;
+}
+static void flush() { for (auto& t : ws.txt) allTxt.push_back(t); ws.clear(); }
+static void tick(int n = 1, int ms = 20) { for (int i = 0; i < n; i++) { fakeNow += ms; linkTick(); } }
+static uint32_t crcOf(const std::string& s) { return crc32buf((const uint8_t*)s.data(), s.size()); }
+
+static void upload(const char* name, const std::string& data, uint32_t crc, size_t chunk = 1000) {
+  char b[160]; snprintf(b, sizeof b, "{\"type\":\"file\",\"name\":\"%s\",\"size\":%zu,\"crc\":%lu}", name, data.size(), (unsigned long)crc);
+  ws.text(b);
+  for (size_t a = 0; a < data.size() && fileBuf; a += chunk) ws.binary("FILE" + data.substr(a, chunk));
+}
+
+static const char* NAV_OK =
+    "# test\nNAV 1\nMAPPOSE 2000 3000 90\n"
+    "NODE 0 0 0 0 home\nNODE 1 1000 0 - Living room\nNODE 2 1000 1000 45.0 Kitchen\n"
+    "EDGE 0 0 1 2\nV 0 0\nV 1000 0\n"
+    "EDGE 1 1 2 2\nV 1000 0\nV 1000 1000\nEND\n";
+
+int main(int argc, char** argv) {
+  settingsDefaults(); paramsDefaults();
+
+  // ---------- files of firmware 0.4 are converted ----------
+  {
+    // settings: the same fields followed by 196 bytes of WiFi settings, old magic
+    Settings o = cfg; o.magic = SETTINGS_MAGIC_V4; o.vCruise = 222; o.cliffOn = 0; o.resumeMs = 1234;
+    std::string f((const char*)&o, sizeof(o)); f.append(SETTINGS_V4_EXTRA, 'w');
+    LittleFS.files["/settings.bin"] = f;
+    int rc = loadSettings();
+    check(rc == 2 && cfg.magic == SETTINGS_MAGIC && fabsf(cfg.vCruise - 222) < 0.01f && cfg.cliffOn == 0 && cfg.resumeMs == 1234,
+          "settings.bin of firmware 0.4 is converted (WiFi fields dropped)");
+    saveSettings();
+    check(LittleFS.files["/settings.bin"].size() == sizeof(Settings) && loadSettings() == 1, "converted settings are stored in the new size");
+    LittleFS.files["/settings.bin"] = "garbage";
+    check(loadSettings() == 0 && fabsf(cfg.vCruise - DEF_V_CRUISE_MM_S) < 0.01f, "unreadable settings fall back to the defaults");
+
+    // path: 16 marks at the end instead of 32
+    static PathData old; memset(&old, 0, sizeof(old)); old.magic = PATH_MAGIC; old.runs = 2; old.nPts = 40; old.nMarks = 16;
+    for (int i = 0; i < 40; i++) { old.pts[i].x = i * 50.0f; old.pts[i].y = 7; }
+    for (int i = 0; i < 16; i++) { snprintf(old.marks[i].name, 16, "m%d", i); old.marks[i].idx = i * 2; old.marks[i].x = i * 100.0f; old.marks[i].nLines = i % 4; }
+    size_t v4 = offsetof(PathData, marks) + MAX_MARKS_V4 * sizeof(Mark);
+    LittleFS.files["/path.bin"] = std::string((const char*)&old, v4);
+    int pr = loadPath();
+    check(pr == 2 && path.nMarks == 16 && path.nPts == 40 && path.runs == 2 && !strcmp(path.marks[15].name, "m15") &&
+          path.marks[15].idx == 30 && path.marks[15].nLines == 3 && path.marks[16].name[0] == 0 && fabsf(path.pts[39].x - 1950) < 0.01f,
+          "path.bin of firmware 0.4 (16 marks) is loaded with all marks and points");
+    savePath();
+    check(LittleFS.files["/path.bin"].size() == sizeof(PathData) && loadPath() == 1 && path.nMarks == 16, "converted path is stored in the new size");
+    check(MAX_MARKS == NAV_MAX_NODES && MAX_MARKS == 32, "MAX_MARKS equals NAV_MAX_NODES (32)");
+    LittleFS.files["/path.bin"] = std::string(1000, 'x');
+    check(loadPath() == 0 && path.nMarks == 0, "a path file of an unknown size is ignored");
+  }
+
+  // ---------- a small route for the following tests ----------
+  memset(&path, 0, sizeof(path)); path.magic = PATH_MAGIC; path.runs = 1;
+  for (int i = 0; i < 900; i++) { path.pts[i].x = i * 50.0f; path.pts[i].y = (i > 30) ? (i - 30) * 50.0f : 0; }
+  path.nPts = 900; path.nMarks = 3;
+  strcpy(path.marks[0].name, "home");    path.marks[0].idx = 0;  path.marks[0].nLines = 2;
+  strcpy(path.marks[1].name, "kitchen"); path.marks[1].idx = 30; path.marks[1].x = 1500; path.marks[1].th = 1.2f; path.marks[1].nLines = 3;
+  strcpy(path.marks[2].name, "bad\"na\\me\n"); path.marks[2].idx = 899; path.marks[2].x = 1500; path.marks[2].y = 1450;
+  pose.x = 1234; pose.y = -56; pose.th = 0.5f; state = ST_IDLE; curIdx = 12;
+  emit("{\"event\":\"hello\",\"note\":\"quote \\\" and backslash \\\\ inside\"}");
+
+  // ---------- connection ----------
+  g_wifiStatus = 0; tick(3);
+  check(!wsStarted && ws.host.empty(), "no connection attempt before the WiFi is up");
+  g_wifiStatus = WL_CONNECTED; tick(1);
+  check(wsStarted && ws.host == SERVER_HOST && ws.port == SERVER_PORT, "connects to the hub from the secrets file");
+  ws.connect();
+  std::string hello = lastOf("hello");
+  check(has(hello, "\"role\":\"robot\"") && has(hello, "\"token\":\"tok\\\"en\"") && has(hello, "\"nodes\":32") &&
+        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.5.0\""),
+        "hello carries role, escaped token, firmware version and limits");
+  tick(20);
+  check(countOf("status") == 0 && countOf("event") == 0, "nothing else is sent before the hub answers");
+  ws.text("{\"type\":\"cmd\",\"c\":\"goto kitchen\",\"id\":1}");
+  check(!pendingHas, "commands are ignored before the hub has accepted the robot");
+  flush();
+
+  ws.text("{\"type\":\"error\",\"message\":\"invalid token\"}");
+  processLinkRequests();
+  check(!linkUp && has(evBuf[(evSeq - 1) % EV_N], "hub_refused_token"), "a refused token is reported on the console");
+
+  ws.text("{\"type\":\"welcome\",\"sample_rate\":16000,\"mood\":\"neutral\"}");
+  check(linkUp, "welcome brings the link up");
+  processLinkRequests();
+  tick(30);
+  std::string st = lastOf("status");
+  check(has(st, "\"s\":\"IDLE\"") && has(st, "\"x\":1234") && has(st, "\"y\":-56") && has(st, "\"th\":28.6") && has(st, "\"nm\":3") &&
+        has(st, "\"nav\":{\"ok\":0"), "status carries state, pose in mm / degrees and the map state");
+  check(countOf("event") >= 2 && has(lastOf("event"), "\\\"link\\\":\\\"up\\\""), "recent events are sent, the link-up note included");
+  std::string pth = lastOf("path");
+  check(has(pth, "\"n\":900") && has(pth, "\"nb\":0") && has(pth, "\"n\":\"kitchen\"") && has(pth, "\"n\":\"bad_na_me_\"") && has(pth, "\"idx\":899"),
+        "path header carries the point count and the marks (names made safe)");
+  {
+    size_t pts = 0; bool tags = true, order = true; int expectFirst = 0;
+    for (auto& b : ws.bin) {
+      if (b.compare(0, 4, "PATH")) { tags = false; continue; }
+      int first = (uint8_t)b[4] | ((uint8_t)b[5] << 8);
+      if (first != expectFirst) order = false;
+      size_t n = (b.size() - 6) / 4; pts += n; expectFirst += (int)n;
+      if (b.size() > 6 + LINK_CHUNK_PTS * 4) tags = false;
+    }
+    const std::string& last = ws.bin.back();
+    int16_t lx = (int16_t)((uint8_t)last[last.size() - 4] | ((uint8_t)last[last.size() - 3] << 8));
+    int16_t ly = (int16_t)((uint8_t)last[last.size() - 2] | ((uint8_t)last[last.size() - 1] << 8));
+    check(tags && order && pts == 900 && ws.bin.size() == 3 && lx == 4495 && ly == 4345, "path points arrive in 3 binary frames, in order, in centimetres");
+  }
+  std::string se = lastOf("settings");
+  check(has(se, "\"vCruise\":{\"v\":150,\"mn\":40,\"mx\":400}") && has(se, "\"cliffOn\":{\"v\":1}") && !has(se, "ssid"),
+        "settings are sent after the welcome (no WiFi settings any more)");
+  check(countOf("scan") == 0, "no scan is sent while there is none");
+  flush();
+
+  // status rate
+  tick(100, 20);                                             // 2 s idle
+  int idleN = countOf("status"); flush();
+  state = ST_FOLLOW; navMark = 1; tick(100, 20); int movN = countOf("status");
+  check(idleN >= 3 && idleN <= 5 && movN >= 18 && movN <= 21, "status: 2 per second when idle, 10 per second while driving");
+  check(has(lastOf("status"), "\"tgt\":\"kitchen\"") && has(lastOf("status"), "\"s\":\"FOLLOW\""), "status names the target while driving");
+  int pathFrames = countOf("path"); state = ST_IDLE; flush();
+  check(pathFrames == 0, "the path is only sent again when it changes");
+  pathVer++; tick(2); check(countOf("path") == 1, "a changed path is sent again"); flush();
+
+  // scan
+  scanN = 1500; for (int i = 0; i < scanN; i++) { scanPts[i].x = i; scanPts[i].y = -i * 0.5f; }
+  scanVer++; tick(2);
+  { size_t pts = 0; for (auto& b : ws.bin) if (!b.compare(0, 4, "SCAN")) pts += (b.size() - 6) / 4;
+    check(has(lastOf("scan"), "\"n\":1500") && pts == 1500, "a new scan is sent with all its points"); }
+  flush();
+
+  // ---------- hand-over: keys, commands, abort ----------
+  state = ST_IDLE; teleV = teleW = 0;
+  ws.text("{\"type\":\"key\",\"k\":\"8\"}");
+  check(g_pendingKey == '8' && state == ST_IDLE && teleV == 0, "a key is queued, not executed by the link task");
+  processLinkRequests();
+  check(state == ST_MANUAL && teleV > 0, "the main loop executes the key (manual driving when idle)");
+  fakeNow += 500; ws.text("{\"type\":\"key\",\"k\":\"8\"}"); processLinkRequests();
+  fakeNow += 500; processLinkRequests();
+  check(teleV > 0, "repeated keys keep the robot moving");
+  fakeNow += 800; processLinkRequests();
+  check(teleV == 0 && teleW == 0, "dead-man: the robot stops 0.7 s after the last key");
+  ws.text("{\"type\":\"key\",\"k\":\"x\"}"); check(g_pendingKey == 0, "an unknown key is ignored");
+
+  state = ST_IDLE;
+  ws.text("{\"type\":\"cmd\",\"c\":\"at kitchen\",\"id\":7}");
+  check(pendingHas && has(lastOf("ack"), "\"id\":7,\"ok\":true") && fabsf(pose.x - 1234) < 0.01f, "a command is queued and acknowledged, not executed by the link task");
+  ws.text("{\"type\":\"cmd\",\"c\":\"list\",\"id\":8}");
+  check(has(lastOf("ack"), "\"id\":8,\"ok\":false,\"err\":\"queue full\""), "a second command is refused while one is queued");
+  processLinkRequests();
+  check(!pendingHas && fabsf(pose.x - 1500) < 0.01f && curIdx == 30, "the main loop executes the command");
+  state = ST_SCAN;
+  ws.text("{\"type\":\"cmd\",\"c\":\"list\",\"id\":9}");
+  check(!pendingHas && has(lastOf("ack"), "\"id\":9,\"ok\":false,\"err\":\"busy\""), "commands are refused while the robot scans");
+  ws.text("{\"type\":\"key\",\"k\":\"8\"}"); check(g_pendingKey == 0, "keys are refused while the robot scans");
+  ws.text("{\"type\":\"stop\"}");
+  check(g_abortReq, "STOP is accepted while the robot scans");
+  state = ST_FOLLOW; processLinkRequests();
+  check(state == ST_IDLE && !g_abortReq, "the main loop aborts on STOP");
+  state = ST_FOLLOW; ws.text("{\"type\":\"cmd\",\"c\":\"!\"}"); processLinkRequests();
+  check(state == ST_IDLE, "the command ! stops as well (no id: no acknowledgement needed)");
+  ws.text("not json"); ws.text("{\"type\":\"mood\",\"mood\":\"happy\"}"); ws.text("{\"type\":\"state\",\"state\":\"speaking\"}");
+  check(!pendingHas && g_pendingKey == 0 && !g_abortReq, "messages for other devices and broken JSON are ignored");
+  flush();
+
+  // ---------- settings ----------
+  ws.text("{\"type\":\"set\",\"values\":{\"vCruise\":9999,\"cliffOn\":false,\"resumeMs\":1500.4,\"snap\":0,\"nonsense\":5}}");
+  check(fabsf(cfg.vCruise - 400.0f) < 0.01f && cfg.cliffOn == 0 && cfg.resumeMs == 1500 && cfg.snap == 0, "settings are limited to their range and applied");
+  check(g_settingsDirty, "settings are written to flash by the main loop");
+  LittleFS.files.erase("/settings.bin"); processLinkRequests();
+  check(!g_settingsDirty && LittleFS.files["/settings.bin"].size() == sizeof(Settings), "the main loop stores the settings");
+  tick(2);
+  check(has(lastOf("settings"), "\"vCruise\":{\"v\":400,") && has(lastOf("settings"), "\"cliffOn\":{\"v\":0}"), "the robot answers with the values in use");
+  flush();
+  ws.text("{\"type\":\"get\",\"what\":\"settings\"}"); ws.text("{\"type\":\"get\",\"what\":\"path\"}"); tick(2);
+  check(countOf("settings") == 1 && countOf("path") == 1, "settings and path can be requested again");
+  flush();
+
+  // ---------- file upload ----------
+  std::string navTxt = NAV_OK;
+  upload("nav.txt", navTxt, crcOf(navTxt), 50);
+  check(has(lastOf("file_ok"), "\"name\":\"nav.txt\"") && LittleFS.files["/nav.txt"] == navTxt && !LittleFS.exists("/nav.txt.tmp"),
+        "nav.txt sent in pieces is checked and stored");
+  check(g_navReloadReq && !navLoaded, "the main loop is asked to load the new map");
+  processLinkRequests();
+  check(navLoaded && nav.nNodes == 3 && nav.nEdges == 2 && navCrc == crcOf(navTxt), "the main loop loads the map graph");
+  check(has(evBuf[(evSeq - 1) % EV_N], "nav_loaded"), "loading the map is reported as an event");
+  tick(30);
+  { char want[64]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0}", (unsigned long)crcOf(navTxt));
+    check(has(lastOf("status"), want), "status reports the stored map (CRC, size)"); }
+  flush();
+
+  upload("nav.txt", navTxt, crcOf(navTxt) + 1);
+  check(has(lastOf("file_error"), "crc_mismatch") && LittleFS.files["/nav.txt"] == navTxt, "a wrong CRC is refused, the stored file stays");
+  std::string broken = navTxt; broken.replace(broken.find("EDGE 1 1 2 2"), 12, "EDGE 1 1 9 2");
+  upload("nav.txt", broken, crcOf(broken));
+  check(has(lastOf("file_error"), "\"name\":\"nav.txt\"") && LittleFS.files["/nav.txt"] == navTxt && fileBuf == nullptr, "an invalid map is refused, the stored file stays");
+  std::string noEnd = navTxt.substr(0, navTxt.size() - 4);
+  upload("nav.txt", noEnd, crcOf(noEnd));
+  check(countOf("file_error") == 3 && LittleFS.files["/nav.txt"] == navTxt, "a cut-off map is refused");
+  flush();
+
+  ws.text("{\"type\":\"file\",\"name\":\"settings.bin\",\"size\":10,\"crc\":0}");
+  check(has(lastOf("file_error"), "unknown_file") && !fileBuf, "only nav.txt and grid.bin can be uploaded");
+  ws.text("{\"type\":\"file\",\"name\":\"nav.txt\",\"size\":99999999,\"crc\":0}");
+  check(has(lastOf("file_error"), "bad_size") && !fileBuf, "an oversized file is refused");
+  state = ST_FOLLOW; upload("nav.txt", navTxt, crcOf(navTxt));
+  check(has(lastOf("file_error"), "robot_not_idle") && !fileBuf, "no upload while the robot drives");
+  state = ST_IDLE; flush();
+
+  ws.text("{\"type\":\"file\",\"name\":\"nav.txt\",\"size\":100,\"crc\":0}");
+  ws.binary("FILE" + std::string(40, 'a'));
+  check(fileBuf && fileGot == 40, "an upload in progress collects the pieces");
+  tick(10, 100); check(fileBuf != nullptr, "a slow upload is kept for a while");
+  tick(60, 100);
+  check(!fileBuf && has(lastOf("file_error"), "timeout"), "an upload that stops is dropped after 5 s");
+  ws.text("{\"type\":\"file\",\"name\":\"nav.txt\",\"size\":10,\"crc\":0}");
+  ws.binary("FILE" + std::string(40, 'a'));
+  check(!fileBuf && has(lastOf("file_error"), "too_much_data"), "more data than announced is refused");
+  ws.binary("FILE" + std::string(40, 'a')); ws.binary("xx");
+  check(!fileBuf, "data without an announced file is ignored");
+  flush();
+
+  // grid.bin: header (NAVG, version, width, height, cell mm) + bits, as written by nav_model.export_grid
+  {
+    NavGrid gr; std::string bad(64, 'z');
+    upload("grid.bin", bad, crcOf(bad));
+    check(has(lastOf("file_error"), "bad_grid_file"), "an invalid grid is refused");
+    if (argc > 2) {
+      FILE* f = fopen(argv[2], "rb"); std::string g;
+      if (f) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) g.append(b, n); fclose(f); }
+      upload("grid.bin", g, crcOf(g), 4096);
+      check(has(lastOf("file_ok"), "grid.bin") && LittleFS.files["/grid.bin"] == g, "the exported grid.bin is accepted and stored");
+      processLinkRequests();
+      check(navGridBytes == g.size() && navGridInit(gr, (const uint8_t*)g.data(), g.size()), "the stored grid is noted");
+    }
+  }
+  flush();
+
+  LittleFS.failWrites = true;
+  upload("nav.txt", navTxt, crcOf(navTxt));
+  check(has(lastOf("file_error"), "write_failed") && LittleFS.files["/nav.txt"] == navTxt, "a failed write keeps the stored file");
+  LittleFS.failWrites = false; flush();
+
+  // ---------- reboot, disconnect ----------
+  ws.text("{\"type\":\"reboot\"}"); processLinkRequests();
+  check(g_restarts == 0, "reboot waits half a second (the answer can still be sent)");
+  fakeNow += 600; processLinkRequests();
+  check(g_restarts == 1, "reboot is executed by the main loop");
+  g_rebootReq = false;
+
+  ws.text("{\"type\":\"file\",\"name\":\"nav.txt\",\"size\":100,\"crc\":0}");
+  ws.disconnect(); processLinkRequests();
+  check(!linkUp && !fileBuf && has(evBuf[(evSeq - 1) % EV_N], "\"link\":\"down\""), "a lost connection is noticed, a running upload dropped");
+  flush(); tick(50);
+  check(ws.txt.empty() && ws.bin.empty(), "nothing is sent while the link is down");
+  ws.text("{\"type\":\"key\",\"k\":\"8\"}"); check(g_pendingKey == 0, "keys are ignored while the link is down");
+  ws.connect(); ws.text("{\"type\":\"welcome\"}"); tick(5);
+  check(linkUp && countOf("hello") == 1 && countOf("path") == 1 && countOf("settings") == 1 && countOf("scan") == 1,
+        "after a reconnect the robot sends hello, path, scan and settings again");
+  flush();
+
+  // ---------- the map survives a restart ----------
+  navLoaded = false; navCrc = 0; loadNavFiles(false);
+  check(navLoaded && nav.nNodes == 3 && navCrc == crcOf(navTxt), "the stored map is loaded at start-up");
+  LittleFS.files["/nav.txt"] = "NAV 1\nNODE 0 0 0 0 home\n"; loadNavFiles(false);
+  check(!navLoaded && has(evBuf[(evSeq - 1) % EV_N], "nav_file_invalid"), "a damaged stored map is reported and not used");
+
+  if (argc > 1) {                                            // every JSON message, for a check with a real parser
+    std::string fn = std::string(argv[1]) + "/messages.jsonl"; FILE* f = fopen(fn.c_str(), "w");
+    if (f) { for (auto& t : allTxt) fprintf(f, "%s\n", t.c_str()); fclose(f); printf("wrote %zu messages to %s\n", allTxt.size(), fn.c_str()); }
+  }
+  printf("%s\n", fails ? "FAILED" : "all tests passed");
+  return fails ? 1 : 0;
+}

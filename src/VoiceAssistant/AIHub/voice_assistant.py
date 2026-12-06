@@ -5,6 +5,7 @@ Robofriend voice assistant - start script.
     python voice_assistant.py --vad           automatic voice detection
     python voice_assistant.py --remote        + ESP32 push-to-talk devices
     python voice_assistant.py --remote-only   only remote devices
+    python voice_assistant.py --no-robot      do not accept the PathFollower robot
     python voice_assistant.py --text          type instead of speaking
     python voice_assistant.py --no-gui        console only, no window
 
@@ -48,6 +49,8 @@ def parse_args():
                    help="WebSocket port for remote devices")
     p.add_argument("--remote-only", action="store_true",
                    help="no local microphone, only remote devices (implies --remote)")
+    p.add_argument("--no-robot", action="store_true",
+                   help="do not accept the PathFollower robot (it uses the remote port)")
 
     return p.parse_args()
 
@@ -88,6 +91,7 @@ def main():
 
     remote_only = args.remote_only
     remote_enabled = S.REMOTE_ENABLED or args.remote or remote_only
+    robot_enabled = S.ROBOT_ENABLED and not args.no_robot
 
     # ---- speech recognition (not needed for typed input) ----
     stt = None
@@ -147,19 +151,27 @@ def main():
         else:
             print("[CAMERA] Webcam OK.")
 
-    # ---- remote devices ----
+    # ---- remote devices and the robot (one WebSocket server) ----
     remote = None
+    robot = None
 
-    if remote_enabled:
+    if remote_enabled or robot_enabled:
 
         from robofriend.remote_audio import RemoteAudioServer, local_ip_addresses
 
-        print("\nStarting remote audio server...")
+        print("\nStarting the server for " + " and ".join(
+            (["remote audio devices"] if remote_enabled else []) + (["the robot"] if robot_enabled else []))
+            + "...")
 
         remote = RemoteAudioServer(
             host=S.REMOTE_HOST, port=args.remote_port, sample_rate=S.REMOTE_SAMPLE_RATE,
             token=S.REMOTE_TOKEN, max_recording_seconds=S.MAX_RECORDING_SECONDS,
-            min_recording_seconds=S.MIN_SPEECH_DURATION, lead_seconds=S.REMOTE_AUDIO_LEAD_SECONDS)
+            min_recording_seconds=S.MIN_SPEECH_DURATION, lead_seconds=S.REMOTE_AUDIO_LEAD_SECONDS,
+            accept_audio=remote_enabled)
+
+        if robot_enabled:
+            from robofriend.robot_link import RobotLink
+            robot = RobotLink(remote)
 
         try:
             remote.start()
@@ -180,7 +192,7 @@ def main():
                   S.HISTORY_MAX_MESSAGES, S.MEMORY_CONTEXT_MAX_CHARS, S.LANGUAGE_NAMES)
 
     assistant = Assistant(brain, personality, memory, skills, tts, stt, camera, remote,
-                          mute=args.mute)
+                          mute=args.mute, robot=robot)
 
     use_gui = S.GUI_ENABLED and not args.no_gui
     vad = args.vad or not S.PUSH_TO_TALK
@@ -205,7 +217,9 @@ def main():
     print("Skills:  ", ", ".join(skills.devices) if skills else "disabled")
     print("Camera:  ", f"webcam {camera.index} (on request)" if camera else "disabled")
     print("Remote:  ", f"port {args.remote_port}, local playback: {S.REMOTE_LOCAL_PLAYBACK}"
-          if remote else "disabled")
+          if remote_enabled else "disabled")
+    print("Robot:   ", f"waiting for the PathFollower on port {args.remote_port}"
+          if robot else "disabled")
     print("Press CTRL+C to exit.\n")
 
     if use_gui:

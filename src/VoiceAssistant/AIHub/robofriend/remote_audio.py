@@ -8,6 +8,9 @@ that lets devices in the same network talk to the assistant:
     held and receive the spoken reply to their own questions.
   * "listener" clients (e.g. a Raspberry Pi with a speaker) only receive
     audio: every reply the assistant speaks, whoever asked.
+  * a "robot" client (the PathFollower) reports its position and takes
+    commands. Its messages are handled by robot_link.RobotLink; it gets
+    no audio, state or mood messages.
 
 Protocol (one WebSocket connection per device, default port 8765)
 ----------------------------------------------------------------
@@ -16,7 +19,8 @@ as raw PCM: signed 16 bit little endian, mono, REMOTE_SAMPLE_RATE Hz
 (16000 by default) in both directions.
 
 client -> server
-  {"type": "hello", "role": "ptt" | "listener", "name": "...", "token": "..."}
+  {"type": "hello", "role": "ptt" | "listener" | "robot", "name": "...",
+   "token": "..."}
   {"type": "start"}                    begin of an utterance (ptt only)
   <binary PCM frames>                  microphone audio (ptt only)
   {"type": "stop"}                     end of the utterance (ptt only)
@@ -89,6 +93,7 @@ class RemoteAudioServer:
         min_recording_seconds=0.4,
         chunk_ms=40,
         lead_seconds=0.4,
+        accept_audio=True,
     ):
 
         self.host = host
@@ -99,6 +104,12 @@ class RemoteAudioServer:
         self.min_recording_bytes = int(min_recording_seconds * sample_rate) * 2
         self.chunk_bytes = int(sample_rate * chunk_ms / 1000) * 2
         self.lead_seconds = lead_seconds
+
+        # False = only the robot may connect (started without --remote).
+        self.accept_audio = accept_audio
+
+        # robot_link.RobotLink, set by it; receives the robot's messages.
+        self.robot = None
 
         # Finished utterances: (float32 audio at sample_rate, client)
         self.recordings = queue.Queue(maxsize=2)
@@ -174,6 +185,18 @@ class RemoteAudioServer:
 
         return [(info["name"], info["role"]) for info in list(self._clients.values())]
 
+    def send_to(self, client, message):
+        """Send one text (str) or binary (bytes) frame to a client."""
+
+        if self._loop is None or client not in self._clients:
+            return False
+
+        asyncio.run_coroutine_threadsafe(
+            self._send(client, message), self._loop
+        )
+
+        return True
+
     def output_targets(self, reply_to=None):
         """Clients that should hear a reply: all listeners + the asker."""
 
@@ -245,7 +268,9 @@ class RemoteAudioServer:
 
     async def _broadcast(self, message):
 
-        clients = list(self._clients)
+        # The robot has no display or speaker for assistant state and mood.
+        clients = [ws for ws, info in list(self._clients.items())
+                   if info["role"] != "robot"]
 
         await asyncio.gather(*(self._send(ws, message) for ws in clients))
 
@@ -305,8 +330,13 @@ class RemoteAudioServer:
 
             async for message in ws:
 
-                # ---- microphone audio --------------------------------
+                # ---- binary frames: robot data or microphone audio -----
                 if isinstance(message, bytes):
+
+                    if info["role"] == "robot":
+                        if ws in self._clients and self.robot is not None:
+                            self.robot.on_binary(ws, message)
+                        continue
 
                     rec = info["recording"]
 
@@ -335,14 +365,37 @@ class RemoteAudioServer:
                         return
 
                     role = msg.get("role", "ptt")
-                    info["role"] = role if role in ("ptt", "listener") \
+                    info["role"] = role if role in ("ptt", "listener", "robot") \
                         else "ptt"
                     info["name"] = str(msg.get("name") or info["name"])
+
+                    if info["role"] == "robot" and self.robot is None:
+                        await self._send(ws, json.dumps(
+                            {"type": "error",
+                             "message": "robot support is switched off"}
+                        ))
+                        return
+
+                    if info["role"] != "robot" and not self.accept_audio:
+                        await self._send(ws, json.dumps(
+                            {"type": "error", "message":
+                             "audio devices are switched off "
+                             "(start the assistant with --remote)"}
+                        ))
+                        print(f"[REMOTE] {info['name']}: audio devices need "
+                              f"--remote, connection refused")
+                        return
 
                     self._clients[ws] = info
 
                     print(f"\n[REMOTE] {info['name']} connected "
                           f"as {info['role']} ({ws.remote_address[0]})")
+
+                    if info["role"] == "robot":
+                        await self._send(ws, json.dumps({"type": "welcome"}))
+                        self.robot.on_connect(ws, info["name"], msg,
+                                              ws.remote_address[0])
+                        continue
 
                     await self._send(ws, json.dumps({
                         "type": "welcome",
@@ -357,6 +410,11 @@ class RemoteAudioServer:
                         "state": "processing" if self.busy.is_set()
                         else "idle",
                     }))
+
+                elif ws in self._clients and info["role"] == "robot":
+
+                    if self.robot is not None:
+                        self.robot.on_message(ws, msg)
 
                 elif ws not in self._clients or info["role"] != "ptt":
 
@@ -415,3 +473,5 @@ class RemoteAudioServer:
 
             if self._clients.pop(ws, None) is not None:
                 print(f"\n[REMOTE] {info['name']} disconnected.")
+                if info["role"] == "robot" and self.robot is not None:
+                    self.robot.on_disconnect(ws)

@@ -1,17 +1,24 @@
-# Teach-and-Repeat Indoor Navigation Robot (ESP32) v0.4
+# Teach-and-Repeat Indoor Navigation Robot (ESP32) v0.5
 
 A 2-wheel differential-drive robot that learns a route, remembers named locations on it, and later drives to them. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its pose at each location using wall features seen by the ToF sensor.
 
 **Sensors:** wheel encoders, MPU6050 (gyro heading), VL53L5CX (8x8 ToF).
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
 
-> Status: the code passes a syntax check against Arduino stubs. The ToF algorithms and the web API (JSON responses, key / command / abort hand-over, settings) pass the host tests `algotest.cpp` and `webtest.cpp`, and the web page was run in a simulated browser against the recorded API responses. It has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
+> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`, and the link was run against the voice assistant with a simulated robot. It has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
+
+## What is new in v0.5
+
+- **Hub link instead of the web interface.** The robot joins your WiFi and connects to the Robofriend voice assistant (`../AIHub`), like the push-to-talk devices do. It reports its position, events, route and scans there and takes commands, keys, settings and the navigation files. The built-in web page, the access point and the captive portal are gone. See "Hub link" below.
+- **One secrets file** for WiFi, hub address and token, shared with the push-to-talk firmware: `../common/robofriend_secrets.h`.
+- **32 marks** instead of 16. The limits of the map (locations, paths, vertices) and of a taught route are defined once in `src/nav_limits.h`; the floor-plan editor reads the same file.
+- **Map upload.** `nav.txt` and `grid.bin` from the floor-plan editor (`floorplan/README.md`) are sent through the hub link, checked completely and then stored. Driving by the map is the next step; `goto` still uses the taught route.
+- A route and settings stored by v0.4 are converted at the first start. Nothing has to be taught again.
 
 ## What is new in v0.4
 
-- **Web interface** with a live auto-scaling map, movement controls, training, marks, route driving, settings and an event log. The robot opens its own access point with a **captive portal**, or joins your local WiFi if credentials are given.
-- **Settings at runtime.** Speeds, safety distances, pose-correction options, ToF/motor orientation and WiFi are edited in the browser and stored in flash.
-- **Manual driving when idle** (web UI only), to put the robot on the homebase or move it between runs.
+- **Settings at runtime.** Speeds, safety distances, pose-correction options and ToF/motor orientation can be changed while the robot runs and are stored in flash.
+- **Manual driving when idle** (from the hub), to put the robot on the homebase or move it between runs.
 - **UART motor control** as an alternative to PWM/DIR: set `UART_MOTOR_CONTROL` to `true` and the wheel speeds are sent to UART1 as `D <right> <left> <duration>` lines (see "Motor output").
 
 ## What is new in v0.3
@@ -84,28 +91,39 @@ How the lines are sent:
 
 Things to check on your hardware:
 
-- **Left and right.** The first value is the **right** wheel, as specified. With this order `D 128 0` drives only the right wheel, which makes the robot curve to the **left**, and `D 128 -128` spins it counter-clockwise. If your controller or your labelling expects the other way round, set `UART_MOTOR_SWAP_LR` to `true`. A wheel that runs the wrong way is fixed with *Invert left / right motor* in the web settings; that works in UART mode too.
+- **Left and right.** The first value is the **right** wheel, as specified. With this order `D 128 0` drives only the right wheel, which makes the robot curve to the **left**, and `D 128 -128` spins it counter-clockwise. If your controller or your labelling expects the other way round, set `UART_MOTOR_SWAP_LR` to `true`. A wheel that runs the wrong way is fixed with the settings *motorInvL* / *motorInvR*; that works in UART mode too.
 - **Safety.** In continuous mode (`duration` 0) the controller keeps running the last command if the ESP32 crashes or loses power. If your controller stops by itself after each step, set a duration (for example 250 ms): the robot then repeats the command every 125 ms and the wheels stop within 250 ms when the messages stop. Do not use step mode if the controller **queues** steps; the queue would grow.
 
-## Web interface
+## Hub link
+
+The robot has no user interface of its own. It connects to the **Robofriend voice assistant** (`../AIHub/voice_assistant.py`, "the hub") over WiFi, and everything except the serial console happens there.
 
 ### Connecting
 
-1. **Access point (default).** Power on and join the WiFi network **`TeachBot`** (open by default). The captive portal opens the control page by itself (Android shows "Sign in to network"; iOS, macOS and Windows show their portal sheet). If nothing opens, go to **http://192.168.4.1**. Portal windows can be limited; the normal browser works best. If Android warns that the network has no internet, choose to stay connected.
-2. **Local WiFi.** Open Settings, enter the network name and password under *Network*, and press *Save & reboot*. (Or set `WIFI_STA_SSID` / `WIFI_STA_PASS` in `main.cpp`.) The robot tries to join for 12 s and then answers at **http://teachbot.local** or at the IP shown in the page header and in the serial console (`wifi`). If joining fails, it starts the access point instead. If the network disappears for 30 s later, the access point opens as well.
-3. **Security.** There is no login. Anyone who can reach the page can drive the robot. Set an access-point password (8+ characters) in Settings, and keep the STOP button / Esc key in mind.
+1. Copy `../common/robofriend_secrets.h.example` to `../common/robofriend_secrets.h` and fill in your WiFi network, the IP address of the computer that runs the assistant, its port (8765) and the token. The S3BoxPTT firmware uses the same file. The firmware does not build without it.
+2. Build and upload. The robot joins the WiFi (2.4 GHz) and connects to the hub. It keeps trying every 3 s, so the order in which you start robot and assistant does not matter.
+3. Start `voice_assistant.py`. It accepts the robot by default (`--no-robot` switches that off) and prints `[REMOTE] pathfollower connected as robot`.
+4. `wifi` on the serial console shows the network, the IP address, the hub address and whether the link is up.
 
-### Using it
+To change the WiFi or the hub address, edit the secrets file and upload the firmware again.
 
-| Area | What it does |
+**Security.** A device that knows the token can drive the robot. Without a token (`REMOTE_TOKEN = None` in the assistant, `SERVER_TOKEN ""` in the secrets file), every device in your network can. Set a token if other people use the network.
+
+### What the hub can do
+
+| Function | How |
 |---|---|
-| **Map** | Auto-fits path, marks, robot and scan points, with a metre grid. Blue = stored route, orange = route being recorded, dashed grey = stored route while training, grey line = trail of where the robot really drove, filled green circle = mark with a wall scan, hollow circle = mark without one, red ring = current target, arrow = robot. |
-| **Move** | Direction pad: hold a button to drive, release to stop. Keyboard: arrows or WASD, Q / E = arcs, Space = stop, Esc = STOP. While a route is running, driving takes over and the robot rejoins the path later (see above). |
-| **Training** | *Start new training*, *Set mark* (optional name), *Save route*, *Cancel*, *Retrain*. |
-| **Drive** | Pick a mark and press *Go*. *Rejoin path* continues after a manual detour. *I'm at this mark* tells the robot where it stands. |
-| **Settings** | See the table below. |
-| **Maintenance** | Motor test, calibration, floor fit, test scan, 1 m distance test with scale input, delete route, reboot. |
-| **Log** | Events from the robot: waiting, cliff, override, rejoin, relocalized, arrived and so on. |
+| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, target, obstacle and edge distances, sensor flags, signal strength, and which map it holds. |
+| Events | Every line the robot prints on the console (`goto`, `waiting`, `cliff`, `arrived`, errors, ...) is sent as an event. |
+| Route and scans | Sent when they change: the taught route with its marks, the route being recorded, and the points of the last scan sweep. |
+| Commands | Any console command (`goto kitchen`, `teach`, `mark`, `cal`, ...). |
+| Manual driving | The movement keys. **Dead-man control:** the hub repeats a held key; if the repeats stop (WiFi drop, closed window), the robot stops after 0.7 s. |
+| STOP | Always accepted, also while the robot calibrates or scans. Other commands are refused then. |
+| Settings | Read and change the values in the table below. The robot limits each value to its range and answers with the values it uses. |
+| Map upload | `nav.txt` and `grid.bin` from the floor-plan editor. Each file is checked (size, CRC-32, complete parse) before it replaces the stored one, and only while the robot is idle. |
+| Reboot | |
+
+The window for all this (live map, driving, upload, settings) is being added to the voice assistant as a **Robot tab**. Until then the link can be used from Python (`robofriend/robot_link.py`) and tried without hardware with `../AIHub/robot_sim.py`; see `../AIHub/Readme.md`.
 
 ### Settings (stored in flash)
 
@@ -115,32 +133,18 @@ Things to check on your hardware:
 | Safety | obstacle stop distance, robot half width, edge detection on/off, edge stop distance |
 | Pose correction | scan at marks, scan and correct on arrival, snap to mark as fallback |
 | Hardware | ToF distance in front of the axle, ToF column order, invert left / right motor |
-| Network | WiFi to join, WiFi password, access-point name and password (applied after a reboot) |
 
-Blank password fields keep the stored password; type `-` to clear it. Turning edge detection off removes the stairs protection.
+Turning edge detection off removes the stairs protection.
 
 ### How it works
 
-- The web server runs in **its own task**. It reads the robot state and queues requests (keys, commands, abort, settings). Only the main control loop executes them, so a slow browser can never delay the motor control or the obstacle and edge checks.
-- **Dead-man control:** the page repeats the held key every 250 ms. If the repeats stop (WiFi drop, closed tab), the robot stops after 0.7 s.
-- **STOP** (and Esc) is always accepted. Other commands are refused while the robot calibrates or scans.
-- The page asks `/api/state` four times a second. The route is only downloaded again when it changes.
-
-### API (for your own tools)
-
-| Request | Purpose |
-|---|---|
-| `GET /api/state?ev=N` | pose (cm / degrees), state, sensors, network, and the events after number N |
-| `GET /api/path` | route points (cm), marks, and the stored route while training |
-| `GET /api/scan` | points of the last scan sweep |
-| `GET /api/key?k=8` | movement key (the same keys as the serial console) |
-| `GET /api/cmd?c=goto kitchen` | any console command; `c=!` stops |
-| `GET`/`POST /api/settings` | read / change settings |
-| `GET /api/reboot` | reboot |
+- The link runs in **its own task**. It reads the robot state and queues requests (keys, commands, abort, settings). Only the main control loop executes them, so a slow network can never delay the motor control or the obstacle and edge checks.
+- The robot is a WebSocket **client** with the role `robot` on the same server as the push-to-talk devices. Messages are JSON; route and scan points and file contents travel in binary frames. The message list is at the top of `../AIHub/robofriend/robot_link.py`.
+- Uploaded files are written to a temporary file first and then renamed, so a failed upload never damages the stored map.
 
 ## Setup
 
-1. Put this folder into a PlatformIO project (`platformio.ini` + `src/main.cpp`), build and upload.
+1. Create `../common/robofriend_secrets.h` (see "Hub link"), then build and upload with PlatformIO (`pio run -t upload`).
 2. Open the serial monitor at 115200 baud and type `help`.
 3. Edit the constants at the top of `main.cpp`: `WHEEL_DIAMETER_MM`, `TICKS_PER_WHEEL_REV`, `ROBOT_HALF_WIDTH_MM`, `TOF_OFFSET_X_MM`.
 
@@ -217,7 +221,7 @@ Dead reckoning drifts. The ToF sensor can see walls, which do not drift.
 
 ## Tuning
 
-The speeds, safety distances, scan options and orientation flags marked in the web UI Settings can be changed there at runtime; their values in `main.cpp` (`DEF_*`) are only the factory defaults.
+The speeds, safety distances, scan options and orientation flags listed under "Hub link" can be changed at runtime through the hub; their values in `main.cpp` (`DEF_*`) are only the factory defaults.
 
 | Constant | Effect |
 |---|---|
@@ -242,20 +246,21 @@ The speeds, safety distances, scan options and orientation flags marked in the w
 
 ## Host tests
 
-`algotest.cpp`, `webtest.cpp` and `test_stubs/` run parts of the firmware on a PC with stubs for the hardware and WiFi libraries:
+`algotest.cpp`, `linktest.cpp` and `test_stubs/` run parts of the firmware on a PC with stubs for the hardware and WiFi libraries. They need the ArduinoJson headers, which PlatformIO downloads when the firmware is built once (or with `pio pkg install`):
 
 ```
-g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ algotest.cpp -o algotest && ./algotest
-g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ webtest.cpp  -o webtest  && ./webtest
+J="-I .pio/libdeps/lolin32/ArduinoJson/src"
+g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ algotest.cpp -o algotest && ./algotest
+g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ linktest.cpp -o linktest && ./linktest
 ```
 
 - **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), RANSAC wall extraction, and the pose correction (a known 5° / (-60, 40) mm error is recovered).
-- **`webtest`** calls the API handlers and writes their output to `/tmp/*.json`. It checks that keys, commands and STOP are only queued by the web task and executed by the main loop, that the dead-man timer stops the robot, that commands are refused while scanning, and that settings are validated. Validate the JSON files with any parser, for example `python3 -m json.tool /tmp/state.json`.
+- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`.
 - **`uarttest`** checks the lines written to UART1: field order (right, then left), value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a step duration:
 
 ```
-g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src -x c++ uarttest.cpp -o uarttest && ./uarttest
-g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
+g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src $J -x c++ uarttest.cpp -o uarttest && ./uarttest
+g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
 ```
 
 - **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"). Give it an export folder to test real files as well:

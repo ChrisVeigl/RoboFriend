@@ -1,0 +1,582 @@
+"""
+Simulated PathFollower robot for the Robofriend voice assistant.
+
+Connects to the assistant like the real robot (role "robot") and speaks
+the same protocol, so the Robot tab, the map upload and the robot skill
+can be tried without hardware:
+
+    python robot_sim.py                           assistant on this computer
+    python robot_sim.py --server 192.168.1.20
+    python robot_sim.py --nav ../PathFollower/floorplan/nav     start with an exported map
+
+What it does: drives to locations of the uploaded map ("goto kitchen")
+along the map's paths, manual driving with the keys (stops 0.7 s after
+the last key), STOP, settings, map upload with the same checks as the
+firmware (size, CRC, content). It has no sensors: no obstacles, no
+scans, no teaching.
+
+    pip install websockets
+"""
+
+import argparse
+import asyncio
+import heapq
+import json
+import math
+import os
+import struct
+import time
+import zlib
+
+from websockets.asyncio.client import connect
+
+VERSION = "0.5.0-sim"
+LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15, "route_pts": 1500,
+          "marks": 32, "file": 32768, "chunk": 4096}
+SPACING_MM = 50.0
+CHUNK_PTS = 400
+TICK = 0.02
+
+
+def parse_nav(text):
+    """nav.txt -> {"nodes": [...], "edges": [...]}; raises ValueError like the firmware refuses."""
+
+    nodes, edges = [], []
+    started = ended = False
+    need = 0
+
+    for number, raw in enumerate(text.split("\n"), 1):
+
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ended:
+            raise ValueError(f"line {number}: text after END")
+
+        parts = line.split()
+        kw = parts[0]
+
+        try:
+            if kw == "NAV":
+                if parts[1] != "1":
+                    raise ValueError("bad_version")
+                started = True
+            elif not started:
+                raise ValueError("no_header")
+            elif kw in ("MAPPOSE", "GRID"):
+                pass
+            elif need:
+                if kw != "V":
+                    raise ValueError("vertex_expected")
+                edges[-1]["pts"].append((float(parts[1]), float(parts[2])))
+                need -= 1
+            elif kw == "NODE":
+                nid = int(parts[1])
+                name = line.split(None, 5)[5]
+                if nid != len(nodes) or nid >= LIMITS["nodes"]:
+                    raise ValueError("bad_node_id")
+                if not name or len(name.encode()) > LIMITS["name"] or (nid == 0 and name != "home"):
+                    raise ValueError("bad_node_name")
+                nodes.append({"name": name, "x": float(parts[2]), "y": float(parts[3]),
+                              "th": None if parts[4] == "-" else float(parts[4])})
+            elif kw == "EDGE":
+                a, b, n = int(parts[2]), int(parts[3]), int(parts[4])
+                if int(parts[1]) != len(edges) or len(edges) >= LIMITS["edges"]:
+                    raise ValueError("bad_edge_id")
+                if not (0 <= a < len(nodes) and 0 <= b < len(nodes)) or a == b or n < 2:
+                    raise ValueError("bad_edge")
+                edges.append({"a": a, "b": b, "pts": []})
+                need = n
+            elif kw == "END":
+                ended = True
+            else:
+                raise ValueError("unknown_line")
+        except (IndexError, ValueError) as error:
+            raise ValueError(f"line {number}: {error}") from None
+
+    if not ended or need or not nodes:
+        raise ValueError("incomplete_file")
+    if sum(len(e["pts"]) for e in edges) > LIMITS["verts"]:
+        raise ValueError("too_many_vertices")
+
+    for e in edges:
+        e["len"] = sum(math.dist(p, q) for p, q in zip(e["pts"], e["pts"][1:]))
+
+    return {"nodes": nodes, "edges": edges}
+
+
+def valid_grid(data):
+    """grid.bin: "NAVG", version 1, width, height, cell size (uint16 each), 4 unused bytes, then the bits."""
+
+    if len(data) < 16 or data[:4] != b"NAVG":
+        return False
+
+    version, w, h, cell = struct.unpack_from("<4H", data, 4)
+
+    return version == 1 and cell > 0 and len(data) >= 16 + (w + 7) // 8 * h
+
+
+def route_points(nav, start, goal):
+    """Shortest route along the edges as points every 50 mm, or None."""
+
+    dist = {start: 0.0}
+    prev = {}
+    heap = [(0.0, start)]
+
+    while heap:
+        d, u = heapq.heappop(heap)
+        if d > dist.get(u, 1e18):
+            continue
+        for k, e in enumerate(nav["edges"]):
+            if u not in (e["a"], e["b"]):
+                continue
+            v = e["b"] if u == e["a"] else e["a"]
+            if d + e["len"] < dist.get(v, 1e18):
+                dist[v] = d + e["len"]
+                prev[v] = (u, k)
+                heapq.heappush(heap, (dist[v], v))
+
+    if goal not in dist:
+        return None
+
+    # the edges of the route in travel order
+    chain = []
+    node = goal
+    while node != start:
+        u, k = prev[node]
+        chain.append((u, k))
+        node = u
+    chain.reverse()
+    line = []
+    for u, k in chain:
+        pts = nav["edges"][k]["pts"]
+        seg = pts if nav["edges"][k]["a"] == u else pts[::-1]
+        line.extend(seg if not line else seg[1:])
+
+    out = [line[0]]
+    carry = 0.0
+    for p, q in zip(line, line[1:]):
+        length = math.dist(p, q)
+        s = SPACING_MM - carry
+        while s <= length:
+            f = s / length
+            out.append((p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])))
+            s += SPACING_MM
+        carry = (carry + length) % SPACING_MM
+    if math.dist(out[-1], line[-1]) > 1.0:
+        out.append(line[-1])
+    else:
+        out[-1] = line[-1]
+
+    return out
+
+
+class SimRobot:
+
+    def __init__(self, name, token, nav_dir=None, speed=1.0):
+
+        self.name = name
+        self.token = token
+        self.speed = speed                       # time factor: 5 = five times faster than the real robot
+        self.ws = None
+        self.unexpected = []                     # message types a robot should not get (for tests)
+
+        self.x = self.y = self.th = 0.0          # mm, mm, rad (homebase frame)
+        self.v = self.w = 0.0
+        self.state = "IDLE"
+        self.node = 0                            # location the robot stands at (-1 = somewhere else)
+        self.route = []
+        self.route_i = 0
+        self.target = None
+        self.tele = (0.0, 0.0)
+        self.key_deadline = 0.0
+
+        self.nav = None
+        self.nav_crc = 0
+        self.grid = None
+
+        self.settings = {
+            "vCruise": {"v": 150, "mn": 40, "mx": 400}, "vTeleop": {"v": 120, "mn": 30, "mx": 300},
+            "wTeleop": {"v": 1.0, "mn": 0.3, "mx": 2.0}, "lookahead": {"v": 150, "mn": 80, "mx": 350},
+            "resumeMs": {"v": 3000, "mn": 0, "mx": 30000}, "obstStop": {"v": 250, "mn": 100, "mx": 800},
+            "halfWidth": {"v": 100, "mn": 40, "mx": 300}, "cliffOn": {"v": 1},
+            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "scanMarks": {"v": 1}, "scanArrival": {"v": 1},
+            "snap": {"v": 1}, "tofOffsetX": {"v": 70, "mn": -100, "mx": 300}, "col0Left": {"v": 1},
+            "motorInvL": {"v": 0}, "motorInvR": {"v": 0},
+        }
+
+        self.events = []
+        self.ev_sent = 0
+        self.path_ver = 1
+        self.path_sent = 0
+        self.send_settings = True
+        self.upload = None                       # {"name", "size", "crc", "data"}
+        self.started = time.monotonic()
+
+        if nav_dir:
+            with open(os.path.join(nav_dir, "nav.txt"), "rb") as f:
+                self.set_nav(f.read())
+            grid = os.path.join(nav_dir, "grid.bin")
+            if os.path.exists(grid):
+                with open(grid, "rb") as f:
+                    self.grid = f.read()
+
+    # ---- robot behaviour ----
+
+    def emit(self, **data):
+        line = json.dumps(data, separators=(",", ":"))
+        print("[SIM]", line)
+        self.events.append(line)
+
+    def set_nav(self, data):
+        self.nav = parse_nav(data.decode("utf-8"))
+        self.nav_crc = zlib.crc32(data)
+        self.emit(event="nav_loaded", nodes=len(self.nav["nodes"]), edges=len(self.nav["edges"]),
+                  grid=1 if self.grid else 0, crc=self.nav_crc)
+
+    def find_node(self, text):
+        if not self.nav:
+            return -1
+        text = (text or "").strip()
+        if text.isdigit():
+            return int(text) if int(text) < len(self.nav["nodes"]) else -1
+        for i, n in enumerate(self.nav["nodes"]):
+            if n["name"].lower() == text.lower():
+                return i
+        return -1
+
+    def abort(self, why):
+        if self.state != "IDLE":
+            self.emit(event="aborted", reason=why)
+        self.state = "IDLE"
+        self.tele = (0.0, 0.0)
+        self.v = self.w = 0.0
+
+    def command(self, text):
+
+        parts = text.strip().split(None, 1)
+        if not parts:
+            return
+        cmd = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+
+        if cmd == "goto":
+            if self.state != "IDLE":
+                self.emit(error="busy")
+            elif not self.nav:
+                self.emit(error="no_map")
+            else:
+                goal = self.find_node(arg)
+                if goal < 0:
+                    self.emit(error="unknown_mark")
+                    return
+                start = self.node if self.node >= 0 else min(
+                    range(len(self.nav["nodes"])),
+                    key=lambda i: math.hypot(self.nav["nodes"][i]["x"] - self.x, self.nav["nodes"][i]["y"] - self.y))
+                pts = [(self.x, self.y)] if start == goal else route_points(self.nav, start, goal)
+                if pts is None:
+                    self.emit(error="no_route")
+                    return
+                self.route, self.route_i, self.target = pts, 0, goal
+                self.path_ver += 1
+                self.state = "FOLLOW"
+                self.emit(event="goto", mark=self.nav["nodes"][goal]["name"], points=len(pts))
+        elif cmd == "at":
+            i = self.find_node(arg)
+            if self.state != "IDLE":
+                self.emit(error="busy")
+            elif i < 0:
+                self.emit(error="unknown_mark")
+            else:
+                n = self.nav["nodes"][i]
+                self.x, self.y = n["x"], n["y"]
+                if n["th"] is not None:
+                    self.th = math.radians(n["th"])
+                self.node = i
+                self.emit(event="relocalized_manually", mark=n["name"])
+        elif cmd == "list":
+            for i, n in enumerate(self.nav["nodes"] if self.nav else []):
+                self.emit(mark=i, name=n["name"], x=round(n["x"]), y=round(n["y"]))
+        elif cmd == "status":
+            self.emit(state=self.state, x=round(self.x), y=round(self.y), th_deg=round(math.degrees(self.th), 1))
+        elif cmd in ("!", "stop"):
+            self.abort("hub")
+        else:
+            self.emit(error="not_available_in_the_simulator", command=cmd)
+
+    def key(self, k):
+        vt, wt = self.settings["vTeleop"]["v"], self.settings["wTeleop"]["v"]
+        moves = {"8": (vt, 0.0), "2": (-vt, 0.0), "4": (0.0, wt), "6": (0.0, -wt),
+                 "7": (0.8 * vt, 0.5), "9": (0.8 * vt, -0.5)}
+        if k == "0":
+            if self.state == "OVERRIDE":
+                self.state = "FOLLOW"
+                self.emit(event="rejoin")
+            return
+        if self.state in ("FOLLOW", "ALIGN"):
+            self.state = "OVERRIDE"
+            self.emit(event="override", reason="manual" if k in moves else "paused")
+        elif self.state == "IDLE" and k in moves:
+            self.state = "MANUAL"
+        if self.state in ("MANUAL", "OVERRIDE"):
+            self.tele = moves.get(k, (0.0, 0.0))
+            self.key_deadline = time.monotonic() + 0.7 if k in moves else 0.0
+            if k in moves:
+                self.node = -1
+
+    def step(self, dt):
+
+        if self.state in ("MANUAL", "OVERRIDE"):
+            if self.key_deadline and time.monotonic() > self.key_deadline:    # dead-man
+                self.key_deadline = 0.0
+                self.tele = (0.0, 0.0)
+            self.v, self.w = self.tele
+            if self.state == "MANUAL" and self.tele == (0.0, 0.0):
+                self.state = "IDLE"
+
+        elif self.state == "FOLLOW":
+            goal = self.route[-1]
+            while self.route_i < len(self.route) - 1 and \
+                    math.dist((self.x, self.y), self.route[self.route_i]) < 150.0:
+                self.route_i += 1
+            tx, ty = self.route[self.route_i]
+            alpha = math.atan2(ty - self.y, tx - self.x) - self.th
+            alpha = math.atan2(math.sin(alpha), math.cos(alpha))
+            if math.dist((self.x, self.y), goal) < 40.0:
+                self.v = self.w = 0.0
+                self.state = "ALIGN"
+            elif abs(alpha) > math.radians(60):
+                self.v, self.w = 0.0, math.copysign(1.5, alpha)
+            else:
+                rem = math.dist((self.x, self.y), goal)
+                self.v = min(self.settings["vCruise"]["v"] * max(0.35, 1 - 0.7 * abs(alpha) / (math.pi / 2)),
+                             60 + 0.8 * rem)
+                self.w = max(-1.8, min(1.8, 2.0 * alpha))
+
+        elif self.state == "ALIGN":
+            node = self.nav["nodes"][self.target]
+            err = 0.0
+            if node["th"] is not None:
+                err = math.radians(node["th"]) - self.th
+                err = math.atan2(math.sin(err), math.cos(err))
+            if abs(err) < math.radians(4):
+                self.v = self.w = 0.0
+                self.x, self.y = node["x"], node["y"]
+                self.node = self.target
+                self.state = "IDLE"
+                self.emit(event="arrived", mark=node["name"], scan_corrected=0)
+            else:
+                self.v, self.w = 0.0, math.copysign(max(0.5, min(1.5, 2.0 * abs(err))), err)
+
+        else:
+            self.v = self.w = 0.0
+
+        self.th += self.w * dt
+        self.x += self.v * math.cos(self.th) * dt
+        self.y += self.v * math.sin(self.th) * dt
+
+    # ---- link ----
+
+    async def send(self, obj):
+        await self.ws.send(json.dumps(obj, separators=(",", ":")))
+
+    async def send_status(self):
+        target = self.nav["nodes"][self.target]["name"] if self.nav and self.target is not None \
+            and self.state in ("FOLLOW", "ALIGN", "OVERRIDE") else ""
+        th = math.degrees(math.atan2(math.sin(self.th), math.cos(self.th)))
+        await self.send({
+            "type": "status", "s": self.state, "x": round(self.x), "y": round(self.y), "th": round(th, 1),
+            "v": round(self.v), "w": round(self.w, 2), "idx": self.route_i, "tgt": target,
+            "obst": 9999, "cliff": 9999, "blk": 0, "clf": 0, "fl": 1, "tof": 1, "imu": 1, "cal": 1,
+            "nm": 0, "pv": self.path_ver, "sv": 0, "ev": len(self.events), "src": "path", "rssi": -55,
+            "nav": {"ok": 1 if self.nav else 0, "crc": self.nav_crc,
+                    "nodes": len(self.nav["nodes"]) if self.nav else 0,
+                    "edges": len(self.nav["edges"]) if self.nav else 0, "grid": 1 if self.grid else 0},
+            "up": int(time.monotonic() - self.started)})
+
+    async def send_path(self):
+        pts = self.route
+        self.path_sent = self.path_ver
+        await self.send({"type": "path", "v": self.path_ver, "src": "path", "n": len(pts), "nb": 0, "marks": []})
+        for first in range(0, len(pts), CHUNK_PTS):
+            part = pts[first:first + CHUNK_PTS]
+            flat = [max(-32767, min(32767, round(c / 10.0))) for p in part for c in p]
+            await self.ws.send(b"PATH" + struct.pack(f"<H{len(flat)}h", first, *flat))
+
+    async def file_result(self, name, err=None):
+        if err is None:
+            await self.send({"type": "file_ok", "name": name})
+        else:
+            await self.send({"type": "file_error", "name": name, "err": err})
+
+    async def on_text(self, msg):
+
+        kind = msg.get("type")
+
+        if kind == "error":
+            print("[SIM] The assistant refused the connection:", msg.get("message"))
+        elif kind == "stop":
+            self.abort("hub")
+        elif kind == "key":
+            self.key(str(msg.get("k", ""))[:1])
+        elif kind == "cmd":
+            text = str(msg.get("c", ""))
+            if msg.get("id") is not None:
+                await self.send({"type": "ack", "id": msg["id"], "ok": True})
+            self.command(text)
+        elif kind == "get":
+            if msg.get("what") == "path":
+                self.path_sent = 0
+            elif msg.get("what") == "settings":
+                self.send_settings = True
+        elif kind == "set":
+            for key, value in (msg.get("values") or {}).items():
+                entry = self.settings.get(key)
+                if entry is None:
+                    continue
+                value = float(value)
+                if "mn" in entry:
+                    entry["v"] = max(entry["mn"], min(entry["mx"], value))
+                else:
+                    entry["v"] = 1 if value >= 0.5 else 0
+            self.send_settings = True
+        elif kind == "file":
+            name, size = str(msg.get("name")), int(msg.get("size", 0))
+            self.upload = None
+            if name not in ("nav.txt", "grid.bin"):
+                await self.file_result("?", "unknown_file")
+            elif not 0 < size <= LIMITS["file"]:
+                await self.file_result(name, "bad_size")
+            elif self.state != "IDLE":
+                await self.file_result(name, "robot_not_idle")
+            else:
+                self.upload = {"name": name, "size": size, "crc": int(msg.get("crc", 0)), "data": bytearray()}
+        elif kind == "reboot":
+            self.abort("reboot")
+            self.emit(status="booting", v=VERSION)
+        elif kind != "welcome":
+            self.unexpected.append(kind)
+
+    async def on_binary(self, data):
+
+        up = self.upload
+        if up is None or data[:4] != b"FILE":
+            return
+
+        up["data"].extend(data[4:])
+
+        if len(up["data"]) > up["size"]:
+            self.upload = None
+            await self.file_result(up["name"], "too_much_data")
+        elif len(up["data"]) == up["size"]:
+            self.upload = None
+            data = bytes(up["data"])
+            err = None
+            if zlib.crc32(data) != up["crc"]:
+                err = "crc_mismatch"
+            elif up["name"] == "nav.txt":
+                try:
+                    self.set_nav(data)
+                    self.node = 0 if (self.x, self.y) == (0.0, 0.0) else -1
+                except (ValueError, UnicodeDecodeError) as error:
+                    print("[SIM] nav.txt refused:", error)
+                    err = "bad_nav_file"
+            elif not valid_grid(data):
+                err = "bad_grid_file"
+            else:
+                self.grid = data
+            await self.file_result(up["name"], err)
+
+    async def run(self, url):
+
+        async with connect(url, max_size=2 ** 20) as ws:
+
+            self.ws = ws
+            await self.send({"type": "hello", "role": "robot", "name": self.name, "token": self.token,
+                             "fw": VERSION, "limits": LIMITS})
+
+            welcome = json.loads(await ws.recv())
+            if welcome.get("type") != "welcome":
+                print("[SIM] The assistant refused the connection:", welcome.get("message", welcome))
+                return
+
+            print("[SIM] Connected to", url)
+            self.emit(link="up")
+            self.ev_sent = max(0, len(self.events) - 24)
+            self.path_sent = 0
+            self.send_settings = True
+
+            async def receive():
+                async for message in ws:
+                    if isinstance(message, bytes):
+                        await self.on_binary(message)
+                    else:
+                        try:
+                            await self.on_text(json.loads(message))
+                        except ValueError:
+                            pass
+
+            receiver = asyncio.create_task(receive())
+            last = time.monotonic()
+            last_status = 0.0
+
+            try:
+                while not receiver.done():
+                    await asyncio.sleep(TICK)
+                    now = time.monotonic()
+                    self.step((now - last) * self.speed)
+                    last = now
+
+                    while self.ev_sent < len(self.events):
+                        self.ev_sent += 1
+                        await self.send({"type": "event", "seq": self.ev_sent, "line": self.events[self.ev_sent - 1]})
+
+                    if now - last_status >= (0.5 if self.state == "IDLE" else 0.1):
+                        last_status = now
+                        await self.send_status()
+
+                    if self.path_sent != self.path_ver:
+                        await self.send_path()
+
+                    if self.send_settings:
+                        self.send_settings = False
+                        await self.send({"type": "settings", "values": self.settings})
+            finally:
+                receiver.cancel()
+
+
+async def main_loop(robot, url):
+
+    while True:
+        try:
+            await robot.run(url)
+        except OSError as error:
+            print(f"[SIM] Cannot reach {url}: {error}")
+        except Exception as error:  # noqa: BLE001
+            if type(error).__name__ not in ("ConnectionClosedOK", "ConnectionClosedError"):
+                raise
+            print("[SIM] Connection closed.")
+        await asyncio.sleep(3)
+
+
+def main():
+
+    p = argparse.ArgumentParser(description="Simulated PathFollower robot")
+    p.add_argument("--server", default="127.0.0.1", help="computer that runs voice_assistant.py")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--token", default="", help="REMOTE_TOKEN of the assistant")
+    p.add_argument("--name", default="pathfollower-sim")
+    p.add_argument("--nav", default=None, help="folder with an exported nav.txt (and grid.bin) to start with")
+    p.add_argument("--speed", type=float, default=1.0, help="time factor, e.g. 5 = five times faster")
+    args = p.parse_args()
+
+    robot = SimRobot(args.name, args.token, args.nav, args.speed)
+
+    try:
+        asyncio.run(main_loop(robot, f"ws://{args.server}:{args.port}"))
+    except KeyboardInterrupt:
+        print("\n[SIM] Stopped.")
+
+
+if __name__ == "__main__":
+    main()

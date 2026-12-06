@@ -67,13 +67,16 @@ src\VoiceAssistant\AIHub\
 │   ├── stt.py / tts.py       speech recognition / speech output
 │   ├── audio_effects.py      robot voice effect
 │   ├── camera.py             webcam
-│   ├── remote_audio.py       WebSocket server for remote devices
+│   ├── remote_audio.py       WebSocket server for remote devices and the robot
+│   ├── robot_link.py         link to the PathFollower robot (status, commands, map upload)
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
 │   └── skills.yaml           devices and their REST calls
 ├── smart_home_sim\           smart home simulator (REST server + web page)
 ├── remote_listener.py        example listener node, e.g. for a Raspberry Pi
+├── robot_sim.py              simulated PathFollower robot (no hardware needed)
+├── robot_link_test.py        test of the robot link against the simulated robot
 ├── requirements.txt
 ├── venv\                     Python virtual environment (created below, not in git)
 ├── voices\                   Piper voice files (downloaded, not in git)
@@ -239,7 +242,7 @@ python voice_assistant.py --mic 1
 
 Omit `--mic` to use the Windows default input device.
 
-A window opens (section 4.6). Wait for `Microphone ready.` in its Log tab or the console, then **hold the "Hold to talk" button, or SPACE while the window has the focus, while speaking**, and release it when you are done. Close the window (or press **Ctrl+C** in the console) to quit; the open conversation is then saved to memory.
+A window opens (section 4.7). Wait for `Microphone ready.` in its Log tab or the console, then **hold the "Hold to talk" button, or SPACE while the window has the focus, while speaking**, and release it when you are done. Close the window (or press **Ctrl+C** in the console) to quit; the open conversation is then saved to memory.
 
 With `--no-gui` the assistant runs in the console only, as before: hold SPACE anywhere while speaking.
 
@@ -261,6 +264,7 @@ Command line options:
 | `--remote` | Also accept remote devices over WiFi (section 4.4) |
 | `--remote-only` | Remote devices only, no local microphone |
 | `--remote-port N` | WebSocket port (default `REMOTE_PORT`, 8765) |
+| `--no-robot` | Do not accept the PathFollower robot (section 4.5) |
 
 Example session:
 
@@ -318,7 +322,29 @@ New-NetFirewallRule -DisplayName "Robofriend remote audio" -Direction Inbound -P
 
 The protocol is described in `robofriend/remote_audio.py` and in the S3BoxPTT Readme.
 
-### 4.5 Desktop shortcut
+### 4.5 The PathFollower robot
+
+The driving robot (`../PathFollower`) connects to the same WebSocket server as the remote audio devices and reports its position, events, route and scans. The assistant sends it commands, movement keys, settings and the map drawn in the floor-plan editor.
+
+- The robot is accepted **by default**, also without `--remote`. The server then listens on port 8765 for the robot only; audio devices still need `--remote`. `--no-robot` or `ROBOT_ENABLED = False` switches it off.
+- The robot gets the address of this computer, the port and the token from `../common/robofriend_secrets.h`, the same file the push-to-talk firmware uses. Set `REMOTE_TOKEN` if other people use your network: without it, any device there can connect as the robot.
+- A connected robot appears in the "Remote devices" list of the window as `pathfollower (robot)` and in the log as `[REMOTE] pathfollower connected as robot`.
+- The Robot tab with the live map, driving, map upload and settings is the next step. The link itself is in `robofriend/robot_link.py`; its docstring lists all messages.
+
+**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map, can be steered with the keys, and checks uploads like the firmware does.
+
+```powershell
+python robot_sim.py                       # assistant on this computer
+python robot_sim.py --server <PC-IP> --nav ..\PathFollower\floorplan\nav --speed 5
+```
+
+`robot_link_test.py` tests the link against the simulated robot (connection and token, status, events, settings, manual driving with the dead-man stop, map upload, driving to a location, STOP, reconnecting). It needs neither the speech models nor a window:
+
+```powershell
+python robot_link_test.py
+```
+
+### 4.6 Desktop shortcut
 
 Create a shortcut (right-click Desktop → New → Shortcut) with this target, replacing the path:
 
@@ -328,7 +354,7 @@ powershell.exe -NoExit -ExecutionPolicy Bypass -Command "Set-Location 'D:\work\G
 
 Set **Start in** to the same folder.
 
-### 4.6 The window
+### 4.7 The window
 
 The status bar on top shows what the assistant is doing (ready, listening, thinking, speaking), its mood and who it is talking to.
 
@@ -511,7 +537,7 @@ Disable the demo skill (`enabled: false`) when you switch. Note that Home Assist
 
 Technical settings are in `robofriend/settings.py`, the character in `config/personality.yaml` (section 6), the skills in `config/skills.yaml` (section 7).
 
-Most of the values below can also be changed in the window while the assistant runs (section 4.6). `GUI_ENABLED` (default `True`) decides whether the window opens; `--no-gui` overrides it.
+Most of the values below can also be changed in the window while the assistant runs (section 4.7). `GUI_ENABLED` (default `True`) decides whether the window opens; `--no-gui` overrides it.
 
 **Language model and speech recognition**
 
@@ -573,7 +599,9 @@ Most of the values below can also be changed in the window while the assistant r
 | `REMOTE_ENABLED` | `True` = always start the server (same as `--remote`) |
 | `REMOTE_HOST`, `REMOTE_PORT` | Network interface and port, default all interfaces, 8765 |
 | `REMOTE_SAMPLE_RATE` | Audio format on the network: 16-bit mono PCM at 16000 Hz. Must match the ESP32 firmware |
-| `REMOTE_TOKEN` | Optional shared secret that devices must send (`SERVER_TOKEN` in the ESP32 `secrets.h`) |
+| `REMOTE_TOKEN` | Optional shared secret that devices and the robot must send (`SERVER_TOKEN` in `../common/robofriend_secrets.h`) |
+| `ROBOT_ENABLED` | `True` (default) = accept the PathFollower robot on the remote port, also without `--remote`. `--no-robot` switches it off |
+| `ROBOT_FLOORPLAN_DIR` | Folder with the robot's floor plan and navigation project (`../PathFollower/floorplan`) |
 | `REMOTE_LOCAL_PLAYBACK` | Where replies are played on the PC: `"local_input"` (only replies to the local microphone, default), `"always"` or `"never"` |
 | `REMOTE_AUDIO_LEAD_SECONDS` | Reply audio is streamed at real-time pace, at most this far ahead |
 
