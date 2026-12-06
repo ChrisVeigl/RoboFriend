@@ -21,6 +21,94 @@ The script needs only `numpy` and `Pillow`. It reads `floorplan.svg` but never c
 | `map/rooms.png` | Room id per cell (pixel value 1…9, 0 = none). |
 | `map/map.json` | Frame definition, scale, rooms (areas, clear width and depth, where they were measured, bounding box, centroid), keep-out polygons, landmarks. |
 
+## Navigation editor: homebase, locations and paths
+
+```bash
+python3 nav_editor.py                 # opens nav_project.json if it exists
+python3 nav_editor.py other.json
+```
+
+The editor needs Python 3 with Tkinter (`sudo apt install python3-tk` if it is missing), numpy and Pillow, plus the files in `map/`. On Linux, Tkinter and Pillow come from the system packages; `ImageTk` is not needed.
+
+### What you define
+
+- **Homebase:** where the robot starts and charges, and the direction it faces there. Its pose defines the robot's odometry frame, so set it to match the real homebase as closely as you can.
+- **Locations:** named places such as *Kitchen* or *Living room*. Each has an optional heading: the direction the robot should face on arrival. A caption may be 1 to 15 bytes long (umlauts count as 2).
+- **Paths:** drivable connections between two locations, or between a location and the homebase. A path can be driven in both directions. Together the paths form a graph, and the robot drives the shortest chain of paths to its goal. You don't need a path between every pair of locations; connect neighbours (home – office – kitchen – living room) and the robot combines them.
+
+### Tools (toolbar or keyboard)
+
+| Tool | Key | How |
+|---|---|---|
+| Select / edit | S | Drag locations or the bend points of the selected path. Double-click a path to add a bend point. Right-click for rename, heading, re-plan, straighten and delete. Drag empty space to pan; the mouse wheel zooms. |
+| Set homebase | H | Press at the homebase and drag in the direction the robot faces. |
+| Add location | W | Press at the spot, optionally drag to give an arrival heading, then type the caption. |
+| Draw path | D | Click a start location, then points along the way, then the end location. Backspace removes the last point; Esc cancels. |
+| Auto path | A | Click a start location, then an end location. The editor plans a path on the drivable area that stays near the middle of passages, then straightens it. |
+
+Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, 0 fits the map to the window, + and − zoom. Ctrl+S saves, Ctrl+E exports.
+
+- **Colours:** path segments that leave the drivable area are red and dashed. The **Check** panel lists all problems, and **Test a route** shows the route the robot would take between two locations, with its length.
+- **Status bar:** shows the cursor position in map metres and in the homebase frame (mm), plus the room under the cursor.
+
+### Files
+
+| File | Content |
+|---|---|
+| `nav_project.json` | The editor project: homebase, locations and paths in **map** coordinates (metres, degrees). Commit this file. |
+| `nav/nav.txt` | **Export for the robot** (File → Export for robot): the graph in the **homebase frame**, millimetres. |
+| `nav/grid.bin` | Export for the robot: a 10 cm drivable grid, 6.6 KB. |
+
+### Strategy on the robot
+
+The firmware's pose comes from odometry and the gyro, in a frame anchored at the homebase. The export already uses that frame, so the robot never has to convert coordinates to follow a route:
+
+1. Load `nav.txt` into a `NavGraph` (`src/nav_map.h`) once at boot, about 5 KB of RAM.
+2. For "go to Kitchen", find the shortest chain of paths from the nearest node with Dijkstra, at most 16 nodes and 32 edges.
+3. Join the path polylines and resample them into breadcrumbs 50 mm apart, the same as a taught route (`navRoute()`).
+4. Drive the breadcrumbs with the existing pure-pursuit follower, with obstacle and stairs stops and scan-based pose correction at locations.
+
+`grid.bin` is not needed for driving. It lets the robot check whether a pose is plausible, for example after manual driving, or plan a detour later. `MAPPOSE` in `nav.txt` places the homebase frame on the grid.
+
+`src/nav_map.h` and its host test are ready. Wiring them into `main.cpp` (upload of `nav.txt`, a `goto` that uses the graph, scans at locations) is the next step.
+
+### `nav.txt` format (version 1)
+
+A plain text file with one record per line. The robot parses it line by line with `sscanf`, so no JSON library is needed and the file can be read in small pieces.
+
+```
+NAV 1
+MAPPOSE <x_mm> <y_mm> <heading_deg>        homebase pose in the map frame (for grid.bin and display)
+NODE <id> <x_mm> <y_mm> <heading_deg|-> <name>
+EDGE <id> <from_id> <to_id> <n>            followed by n lines:
+V <x_mm> <y_mm>                            polyline, from and to locations included
+GRID grid.bin                              optional
+END
+```
+
+- **Frame:** all `NODE` and `V` coordinates are in the homebase frame: x = the direction the robot faces on the homebase, y = to its left, headings counter-clockwise.
+- **Nodes:** `NODE 0` is always `home` at `0 0 0`. Node ids run from 0 without gaps.
+- **Names:** the name is the rest of the line, so it may contain spaces. Lines starting with `#` are comments.
+- **Limits** (`nav_map.h`, the editor checks them): 16 nodes (home included), 32 edges, 512 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs).
+
+### `grid.bin` format
+
+- **Header**, 16 bytes, little endian: `"NAVG"`, u16 version (1), u16 width, u16 height, u16 cell size in mm (100), u32 reserved.
+- **Rows:** then `height` rows of ceil(width / 8) bytes.
+  - Row 0 is the bottom row (map y = 0). Bit 0 of each byte is the leftmost cell.
+  - A bit is 1 if at least half of that cell is drivable for the robot centre.
+  - The grid is in the map frame. Use `navHomeToMap()` with `MAPPOSE` to look up an odometry pose; `navGridFree()` does this for you.
+
+### Test
+
+From the `PathFollower` folder:
+
+```bash
+g++ -std=gnu++17 -O1 -Wall -I src navtest.cpp -o navtest && ./navtest floorplan/nav
+```
+
+`navtest` runs fixed tests of the parser and the router: names with spaces, headings, both directions, the shortest route, buffer limits, disconnected nodes, and eight broken files that must be rejected. With an export folder, it also loads `nav.txt` and `grid.bin`, plans a route between every pair of locations, and checks the start and goal, the 50 mm spacing, and that every breadcrumb is on a free grid cell.
+
 ## Editing the floor plan
 
 Edit **`floorplan.svg`** in Inkscape, save it, and run `python3 generate_map.py`. Do not edit `floorplan_map.svg`: the next run overwrites it.

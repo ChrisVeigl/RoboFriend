@@ -257,3 +257,9 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ webtest.cpp  -o webtest  && ./w
 g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src -x c++ uarttest.cpp -o uarttest && ./uarttest
 g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
 ```
+
+- **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"). Give it an export folder to test real files as well:
+
+```
+g++ -std=gnu++17 -O1 -Wall -I src navtest.cpp -o navtest && ./navtest floorplan/nav
+```

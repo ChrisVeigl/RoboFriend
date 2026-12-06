@@ -20,6 +20,16 @@
       "rooms": "map/rooms.png (pixel value = room id)"
     }
   },
+  "preview_png": {
+    "file": "floorplan_map.png",
+    "description": "floorplan_map.png shows this map rectangle (metres): left, bottom, right, top",
+    "extent_m": [
+      -0.3969,
+      -0.3896,
+      29.3687,
+      22.4969
+    ]
+  },
   "robot_radius_m": 0.15,
   "furniture_is_obstacle": true,
   "landmarks": [
