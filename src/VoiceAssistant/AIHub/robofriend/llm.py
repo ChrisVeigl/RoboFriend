@@ -39,7 +39,8 @@ Always answer with a JSON object {"user_tone": ..., "actions": [...], "reply": .
      when the user tells you their name, or you recognize them on the camera picture.
      This already stores the person: no remember action is needed for the name alone.
   {"type": "skill", "target": "...", "command": "...", "value": 50}
-     to operate a device (see DEVICES); value only for commands that need one.
+     to operate a device (see DEVICES) or to drive yourself (see YOUR BODY);
+     value only for commands that need one.
 - reply: what you say. It is spoken aloud, so plain conversational text only."""
 
 
@@ -70,6 +71,7 @@ class Brain:
         self.personality = personality
         self.memory = memory
         self.skills = skills
+        self.robot_skill = None      # robot_skill.RobotSkill: driving by voice (set by the start script)
         self.model = model
         self.keep_alive = keep_alive
         self.history_max = history_max_messages
@@ -100,10 +102,23 @@ class Brain:
             "required": ["type"],
         }
 
+        targets, commands = [], []
+
         if self.skills and self.skills.devices:
-            action["properties"]["target"] = {"type": "string", "enum": self.skills.targets()}
-            action["properties"]["command"] = {"type": "string", "enum": self.skills.command_names()}
+            targets += self.skills.targets()
+            commands += self.skills.command_names()
             action["properties"]["value"] = {"type": "number"}
+
+        robot = self._robot_skill()
+        if robot:
+            from .robot_skill import COMMANDS, TARGET
+            targets.append(TARGET)
+            commands += [c for c in COMMANDS if c not in commands]
+            action["properties"]["location"] = {"type": "string", "enum": robot.locations()}
+
+        if targets:
+            action["properties"]["target"] = {"type": "string", "enum": targets}
+            action["properties"]["command"] = {"type": "string", "enum": commands}
         else:
             action["properties"]["type"]["enum"] = [t for t in ACTION_TYPES if t != "skill"]
 
@@ -118,6 +133,13 @@ class Brain:
             },
             "required": ["user_tone", "actions", "reply"],
         }
+
+    def _robot_skill(self):
+        """The robot skill if it can be used now (switched on, map with locations)."""
+
+        robot = self.robot_skill
+
+        return robot if robot is not None and robot.enabled and robot.locations() else None
 
     def _system_prompt(self, user_text, speaker):
 
@@ -134,6 +156,10 @@ class Brain:
 
         if self.skills:
             parts.append(self.skills.prompt(mood))
+
+        robot = self._robot_skill()
+        if robot:
+            parts.append(robot.prompt(mood))
 
         return "\n\n".join(p for p in parts if p)
 

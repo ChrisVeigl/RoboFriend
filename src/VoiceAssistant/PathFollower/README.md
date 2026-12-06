@@ -13,7 +13,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 - **Start anywhere near a path.** The route starts at the point of the paths nearest to the robot, so a robot that was stopped on the way can be sent somewhere else at once.
 - **Wall scans for map locations.** The first time the robot arrives at a location it stores the walls it sees there; on later arrivals it corrects its position with them. The scans are kept in `/navscan.bin`.
 - **`at <location> @<degrees>`** tells the robot where it stands and which way it faces. `navscan` stores the walls again, `navscan clear` forgets them.
-- The **Robot tab** of the voice assistant shows the robot on the floor plan and does all of this with the mouse (`../AIHub/Readme.md`, section 4.5).
+- The **Robot tab** of the voice assistant shows the robot on the floor plan and does all of this with the mouse, and the assistant drives the robot **by voice** ("go to the kitchen", "come back home", "stop", "where are you?"). See `../AIHub/Readme.md`, section 4.5.
 - A taught route still works. It is used for names the map does not know, and when no map is loaded.
 
 ## What is new in v0.5

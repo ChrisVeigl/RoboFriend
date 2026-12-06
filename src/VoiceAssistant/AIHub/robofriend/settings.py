@@ -280,3 +280,28 @@ ROBOT_ENABLED = True
 # Floor plan and navigation project of the robot (made with
 # PathFollower/floorplan/generate_map.py and nav_editor.py).
 ROBOT_FLOORPLAN_DIR = os.path.normpath(_path("..", "PathFollower", "floorplan"))
+
+# Driving by voice ("go to the kitchen", "come back home", "stop",
+# "where are you?"). The places are the locations of the exported map.
+ROBOT_SKILL_ENABLED = True
+
+# Moods in which the robot is willing to drive somewhere (None = always).
+# Stopping and saying where it is work in every mood.
+ROBOT_SKILL_MOODS = ["neutral", "happy"]
+
+# What the robot says by itself during a drive that was started by voice.
+# {name} = the location. Remove an entry to keep the robot quiet about it.
+ROBOT_MESSAGES = {
+    "arrived": {"en": "I have arrived at {name}.",
+                "de": "Ich bin bei {name} angekommen."},
+    "blocked": {"en": "Something is in my way. I will wait until it is gone.",
+                "de": "Da ist etwas im Weg. Ich warte, bis es frei ist."},
+    "edge":    {"en": "I stopped at an edge. Somebody has to steer me around it.",
+                "de": "Ich bin an einer Kante stehen geblieben. Jemand muss mich darum herum lenken."},
+    "stuck":   {"en": "I am stuck, my wheels do not turn. I did not get to {name}.",
+                "de": "Ich stecke fest, meine Räder drehen sich nicht. Ich bin nicht bei {name} angekommen."},
+    "lost":    {"en": "I lost my way to {name} and stopped.",
+                "de": "Ich habe den Weg zu {name} verloren und bin stehen geblieben."},
+    "failed":  {"en": "I had to stop. I did not get to {name}.",
+                "de": "Ich musste anhalten. Ich bin nicht bei {name} angekommen."},
+}

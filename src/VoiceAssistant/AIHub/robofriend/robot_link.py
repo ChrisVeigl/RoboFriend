@@ -160,6 +160,12 @@ class RobotLink:
         with self._lock:
             return [e for e in self.events if e[0] > seq]
 
+    def last_event_seq(self):
+        """Sequence number of the newest event (-1 if there is none): pass it to events_after()."""
+
+        with self._lock:
+            return self.events[-1][0] if self.events else -1
+
     def map_matches(self, nav_txt):
         """True if the robot holds exactly this nav.txt (bytes)."""
 

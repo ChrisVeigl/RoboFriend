@@ -20,6 +20,7 @@ import threading
 import time
 
 from . import settings as S
+from .robot_skill import TARGET as ROBOT_TARGET
 from .text_utils import contains_phrase, matches_pattern
 from .remote_audio import resample
 
@@ -39,7 +40,8 @@ def _real_name(name):
 class Assistant:
 
     def __init__(self, brain, personality, memory, skills, tts, stt=None, camera=None,
-                 remote=None, mute=False, local_playback=S.REMOTE_LOCAL_PLAYBACK, robot=None):
+                 remote=None, mute=False, local_playback=S.REMOTE_LOCAL_PLAYBACK, robot=None,
+                 robot_skill=None):
 
         self.brain = brain
         self.personality = personality
@@ -50,6 +52,8 @@ class Assistant:
         self.camera = camera
         self.remote = remote
         self.robot = robot                  # robot_link.RobotLink or None
+        self.robot_skill = robot_skill      # robot_skill.RobotSkill or None: driving by voice
+        brain.robot_skill = robot_skill
         self.mute = mute
         self.local_playback = local_playback
 
@@ -122,6 +126,10 @@ class Assistant:
     def set_skills_enabled(self, enabled):
         self.skills_enabled = bool(enabled) and self.skills is not None
         self.brain.skills = self.skills if self.skills_enabled else None
+
+    def set_robot_skill_enabled(self, enabled):
+        if self.robot_skill is not None:
+            self.robot_skill.enabled = bool(enabled)
 
     def new_conversation(self):
         with self.lock:
@@ -304,7 +312,22 @@ class Assistant:
         return True
 
     def tick(self):
-        """Call regularly while idle: ends the conversation after a long pause."""
+        """
+        Call regularly while idle: says what the robot reports during a
+        drive started by voice, and ends the conversation after a long pause.
+        """
+
+        if self.robot_skill is not None:
+            for text, lang, reply_to in self.robot_skill.announcements():
+                with self.lock:
+                    self._begin()
+                    try:
+                        self.emit("action", text="Robot: " + text)
+                        self.speak(text, lang, reply_to)
+                    except Exception as error:  # noqa: BLE001
+                        print("\n[ERROR] Robot announcement failed:", repr(error))
+                    finally:
+                        self._end()
 
         if (self.brain.history or self.speaker or self.personality.mood != self.personality.initial_mood) \
                 and time.time() - self.last_activity > S.CONVERSATION_TIMEOUT_SECONDS:
@@ -460,7 +483,7 @@ class Assistant:
         self._set_mood(tone)
 
         # ---- actions ------------------------------------------------
-        results = self._run_actions(answer.actions, image, memorize)
+        results = self._run_actions(answer.actions, image, memorize, lang, reply_to)
 
         reply = answer.reply
 
@@ -479,7 +502,7 @@ class Assistant:
         # Slow memory work after speaking, so the reply is not delayed.
         self._write_summaries()
 
-    def _run_actions(self, actions, image, memorize):
+    def _run_actions(self, actions, image, memorize, lang="en", reply_to=None):
         """Carry out the model's actions. Returns results the model must see."""
 
         results = []
@@ -527,6 +550,19 @@ class Assistant:
                 elif kind == "set_speaker":
 
                     self._set_speaker(action.get("name"))
+
+                elif kind == "skill" and action.get("target") == ROBOT_TARGET:
+
+                    if self.robot_skill is None or not self.robot_skill.enabled:
+                        continue
+
+                    result = self.robot_skill.execute(action.get("command"), action.get("location"),
+                                                      mood=self.personality.mood, lang=lang, reply_to=reply_to)
+                    place = action.get("location") if result.command == "go_to" else None
+                    self.emit("action", text=f"robot {result.command}" + (f" {place}" if place else "")
+                                             + (": OK" if result.ok and not result.report else f": {result.detail}"))
+                    if result.report:
+                        results.append(f"robot {result.command}: {result.detail}")
 
                 elif kind == "skill":
 

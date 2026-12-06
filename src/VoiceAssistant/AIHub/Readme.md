@@ -71,6 +71,7 @@ src\VoiceAssistant\AIHub\
 │   ├── robot_link.py         link to the PathFollower robot (status, commands, map upload)
 │   ├── robot_map.py          floor plan and exported navigation files of the robot
 │   ├── robot_tab.py          Robot tab of the window: live map, driving, upload, settings
+│   ├── robot_skill.py        driving by voice ("go to the kitchen")
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
@@ -79,6 +80,7 @@ src\VoiceAssistant\AIHub\
 ├── remote_listener.py        example listener node, e.g. for a Raspberry Pi
 ├── robot_sim.py              simulated PathFollower robot (no hardware needed)
 ├── robot_link_test.py        test of the robot link against the simulated robot
+├── robot_skill_test.py       test of driving by voice against the simulated robot
 ├── requirements.txt
 ├── venv\                     Python virtual environment (created below, not in git)
 ├── voices\                   Piper voice files (downloaded, not in git)
@@ -360,6 +362,28 @@ The tab can also run alone, without the speech models and Ollama:
 python -m robofriend.robot_tab
 ```
 
+**Driving by voice.** With a robot and an exported map, the assistant can drive itself:
+
+| You say | What happens |
+|---|---|
+| "Go to the kitchen", "Fahr ins Wohnzimmer" | The robot drives to that location. The assistant answers that it is on its way and says by itself when it has **arrived**. |
+| "Come back", "Go home" | It drives to the homebase. |
+| "Stop!" | It stops at once. |
+| "Where are you?" | It answers with the location it stands on, or how far it is from the nearest one, and what it is doing. |
+
+- The places are the locations of the exported map; the language model picks the one that fits what you said, also across languages (a location named `kitchen` is found for "Küche"). Give the locations names a person would say. Junctions named `wp1`, `wp2`, ... are not offered.
+- A new goal while the robot is driving stops it and sends it to the new one.
+- On the way the robot also speaks up once when **something blocks the way**, when it stopped at an **edge**, and when the drive **failed**. These are fixed sentences (`ROBOT_MESSAGES` in `settings.py`, English and German), spoken in the language of the request and on the device that asked. Drives started in the Robot tab are not announced.
+- If the robot cannot drive (not connected, not calibrated, no path, unknown place), the model is told why and says so.
+- **Mood.** By default the robot only drives when it is neutral or happy (`ROBOT_SKILL_MOODS`), like the smart home skill; a grumpy robot refuses. Stopping and "where are you?" work in every mood. Set `ROBOT_SKILL_MOODS = None` to let it always drive.
+- *Driving by voice (robot)* in the settings panel of the window switches it off and on; `ROBOT_SKILL_ENABLED = False` removes it.
+
+The module is `robofriend/robot_skill.py`. `robot_skill_test.py` tests it against the simulated robot (what the model is told, each command, the mood rule, the announcements); the language model itself is not part of that test:
+
+```powershell
+python robot_skill_test.py
+```
+
 **Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map (starting wherever it stands near a path), can be steered with the keys, and checks uploads like the firmware does. It has no sensors, so there are no obstacles and no wall scans.
 
 ```powershell
@@ -395,7 +419,7 @@ The status bar on top shows what the assistant is doing (ready, listening, think
 | Speaker | Who the robot is talking to: set a name or switch to "unknown" |
 | Language model | Model, temperature, maximum answer length, history length, pause until a new conversation starts |
 | Speech | Input mode and microphone, recognition language (auto / en / de), language of typed messages, robot voice preset, mute, VAD voice level |
-| Camera and skills | Switch the camera and the skills on and off, device list, *Reload skills.yaml* |
+| Camera and skills | Switch the camera, the skills and driving by voice on and off, device list, *Reload skills.yaml* |
 | Remote devices | Port, where replies are played on the PC, connected devices |
 
 **Conversation tab.** Your messages are green, the robot's replies are shown in the colour of its mood (cyan = grumpy, blue = neutral, pink = happy). Mood changes, actions (memory, skills) and camera pictures appear in between. The view scrolls with the conversation unless you have scrolled up to read older messages. At the bottom: the *Hold to talk* button and a text field for typed messages (also with a microphone).
@@ -488,7 +512,7 @@ The mood also decides which skills the robot is willing to use (`allowed_moods` 
 
 ## 7. Skills and smart home
 
-Skills are REST calls the robot can make. They are configured in `config/skills.yaml`; the robot sees the device ids, their descriptions and commands, and answers with an action such as `{"type": "skill", "target": "kitchen_light", "command": "turn_on"}`, which `robofriend/skills.py` turns into the configured HTTP request.
+Skills are REST calls the robot can make. (Driving by voice is a built-in skill of its own, see section 4.5.) They are configured in `config/skills.yaml`; the robot sees the device ids, their descriptions and commands, and answers with an action such as `{"type": "skill", "target": "kitchen_light", "command": "turn_on"}`, which `robofriend/skills.py` turns into the configured HTTP request.
 
 ### 7.1 Smart home simulator
 
@@ -633,6 +657,9 @@ Most of the values below can also be changed in the window while the assistant r
 | `REMOTE_TOKEN` | Optional shared secret that devices and the robot must send (`SERVER_TOKEN` in `../common/robofriend_secrets.h`) |
 | `ROBOT_ENABLED` | `True` (default) = accept the PathFollower robot on the remote port, also without `--remote`. `--no-robot` switches it off |
 | `ROBOT_FLOORPLAN_DIR` | Folder with the robot's floor plan and navigation project (`../PathFollower/floorplan`) |
+| `ROBOT_SKILL_ENABLED` | `True` (default) = driving by voice, see section 4.5 |
+| `ROBOT_SKILL_MOODS` | Moods in which the robot is willing to drive (`["neutral", "happy"]`); `None` = always |
+| `ROBOT_MESSAGES` | What the robot says by itself during a drive started by voice (arrived, blocked, edge, stuck, lost, failed), per language |
 | `REMOTE_LOCAL_PLAYBACK` | Where replies are played on the PC: `"local_input"` (only replies to the local microphone, default), `"always"` or `"never"` |
 | `REMOTE_AUDIO_LEAD_SECONDS` | Reply audio is streamed at real-time pace, at most this far ahead |
 

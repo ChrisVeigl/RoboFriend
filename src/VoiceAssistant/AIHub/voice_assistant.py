@@ -191,8 +191,13 @@ def main():
                   S.OLLAMA_TEMPERATURE, S.OLLAMA_MAX_TOKENS, S.OLLAMA_KEEP_ALIVE,
                   S.HISTORY_MAX_MESSAGES, S.MEMORY_CONTEXT_MAX_CHARS, S.LANGUAGE_NAMES)
 
+    robot_skill = None
+    if robot is not None and S.ROBOT_SKILL_ENABLED:
+        from robofriend.robot_skill import RobotSkill
+        robot_skill = RobotSkill(robot, S.ROBOT_FLOORPLAN_DIR, S.ROBOT_SKILL_MOODS)
+
     assistant = Assistant(brain, personality, memory, skills, tts, stt, camera, remote,
-                          mute=args.mute, robot=robot)
+                          mute=args.mute, robot=robot, robot_skill=robot_skill)
 
     use_gui = S.GUI_ENABLED and not args.no_gui
     vad = args.vad or not S.PUSH_TO_TALK
@@ -218,7 +223,9 @@ def main():
     print("Camera:  ", f"webcam {camera.index} (on request)" if camera else "disabled")
     print("Remote:  ", f"port {args.remote_port}, local playback: {S.REMOTE_LOCAL_PLAYBACK}"
           if remote_enabled else "disabled")
-    print("Robot:   ", f"waiting for the PathFollower on port {args.remote_port}"
+    print("Robot:   ", (f"waiting for the PathFollower on port {args.remote_port}"
+                        + (", driving by voice: " + (", ".join(robot_skill.locations()) or "no map exported yet")
+                           if robot_skill else ", driving by voice off"))
           if robot else "disabled")
     print("Press CTRL+C to exit.\n")
 

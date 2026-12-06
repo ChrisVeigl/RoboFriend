@@ -384,6 +384,13 @@ class AssistantGui:
         ttk.Button(f, text="Reload skills.yaml", command=self._reload_skills).grid(
             row=3, column=0, columnspan=2, sticky="w")
 
+        self.drive_var = tk.BooleanVar(value=a.robot_skill is not None and a.robot_skill.enabled)
+        dr = ttk.Checkbutton(f, text="Driving by voice (robot)", variable=self.drive_var,
+                             command=lambda: a.set_robot_skill_enabled(self.drive_var.get()))
+        dr.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        if a.robot_skill is None:
+            dr.state(["disabled"])
+
         # ---- remote devices ----
         f = self._section(parent, "Remote devices")
         if a.remote is None:
