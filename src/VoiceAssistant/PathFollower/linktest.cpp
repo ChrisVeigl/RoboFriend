@@ -1,6 +1,6 @@
 // Host test of the hub link (src/main.cpp, section HUB LINK): messages to and from the voice assistant,
-// the hand-over between the link task and the main loop, file upload, and the conversion of files
-// written by firmware 0.4.
+// the hand-over between the link task and the main loop, file upload, driving over the map graph
+// (with a simple model of the robot's motion), and the conversion of files written by firmware 0.4.
 // Build and run from the project folder (ArduinoJson comes from the PlatformIO library folder: run
 // "pio pkg install" or build the firmware once):
 //   g++ -std=gnu++17 -O1 -I test_stubs -I src -I .pio/libdeps/lolin32/ArduinoJson/src -x c++ linktest.cpp -o linktest && ./linktest
@@ -43,6 +43,23 @@ static void upload(const char* name, const std::string& data, uint32_t crc, size
   char b[160]; snprintf(b, sizeof b, "{\"type\":\"file\",\"name\":\"%s\",\"size\":%zu,\"crc\":%lu}", name, data.size(), (unsigned long)crc);
   ws.text(b);
   for (size_t a = 0; a < data.size() && fileBuf; a += chunk) ws.binary("FILE" + data.substr(a, chunk));
+}
+
+static void cmd(const char* c) {                             // a command from the hub, executed by the main loop
+  char b[200]; snprintf(b, sizeof b, "{\"type\":\"cmd\",\"c\":\"%s\"}", c);
+  ws.text(b); processLinkRequests();
+}
+static std::string lastEvent() { return evBuf[(evSeq - 1) % EV_N]; }
+// The robot does what the follower commands (no slip, free view) until it is idle again. Returns the ticks used.
+static int drive(int maxTicks) {
+  int i = 0;
+  for (; i < maxTicks && state != ST_IDLE; i++) {
+    fakeNow += 20; g_tofLastMs = fakeNow; g_tofSeq++;
+    runState();
+    pose.th += cmdW * 0.02f;
+    pose.x += cmdV * cosf(pose.th) * 0.02f; pose.y += cmdV * sinf(pose.th) * 0.02f;
+  }
+  return i;
 }
 
 static const char* NAV_OK =
@@ -103,7 +120,7 @@ int main(int argc, char** argv) {
   ws.connect();
   std::string hello = lastOf("hello");
   check(has(hello, "\"role\":\"robot\"") && has(hello, "\"token\":\"tok\\\"en\"") && has(hello, "\"nodes\":32") &&
-        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.5.0\""),
+        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.6.0\""),
         "hello carries role, escaped token, firmware version and limits");
   tick(20);
   check(countOf("status") == 0 && countOf("event") == 0, "nothing else is sent before the hub answers");
@@ -149,7 +166,7 @@ int main(int argc, char** argv) {
   // status rate
   tick(100, 20);                                             // 2 s idle
   int idleN = countOf("status"); flush();
-  state = ST_FOLLOW; navMark = 1; tick(100, 20); int movN = countOf("status");
+  state = ST_FOLLOW; navMark = 1; strcpy(goal.name, "kitchen"); tick(100, 20); int movN = countOf("status");
   check(idleN >= 3 && idleN <= 5 && movN >= 18 && movN <= 21, "status: 2 per second when idle, 10 per second while driving");
   check(has(lastOf("status"), "\"tgt\":\"kitchen\"") && has(lastOf("status"), "\"s\":\"FOLLOW\""), "status names the target while driving");
   int pathFrames = countOf("path"); state = ST_IDLE; flush();
@@ -220,7 +237,7 @@ int main(int argc, char** argv) {
   check(navLoaded && nav.nNodes == 3 && nav.nEdges == 2 && navCrc == crcOf(navTxt), "the main loop loads the map graph");
   check(has(evBuf[(evSeq - 1) % EV_N], "nav_loaded"), "loading the map is reported as an event");
   tick(30);
-  { char want[64]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0}", (unsigned long)crcOf(navTxt));
+  { char want[96]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0,\"scans\":0}", (unsigned long)crcOf(navTxt));
     check(has(lastOf("status"), want), "status reports the stored map (CRC, size)"); }
   flush();
 
@@ -270,6 +287,106 @@ int main(int argc, char** argv) {
     }
   }
   flush();
+
+  // ---------- driving over the map graph ----------
+  // map: home (0,0) - Living room (1000,0, no heading) - Kitchen (1000,1000, heading 45 deg)
+  {
+    P.calibrated = 1; tofAvailable = true; cfg.scanMarks = 0; cfg.scanArrival = 1; cfg.snap = 1; cfg.vCruise = 150;
+    g_tofMinMm = 9999; g_cliffMm = 9999;
+    state = ST_IDLE; setPose(0, 0, 0); navAtFromPose();
+    tick(30);
+    check(navAt == 0 && has(lastOf("status"), "\"at\":\"home\""), "status says on which map location the robot stands");
+    flush();
+
+    cmd("goto kitchen");
+    check(state == ST_FOLLOW && navOnMap && routeN == 41 && goal.node == 2 && has(lastEvent(), "\"map\":1") &&
+          has(lastEvent(), "\"from\":\"home\"") && has(lastEvent(), "\"len_mm\":2000"),
+          "goto finds the way over the map graph (the map comes before the taught route)");
+    tick(10);
+    { size_t pts = 0; for (auto& b : ws.bin) if (!b.compare(0, 4, "PATH")) pts += (b.size() - 6) / 4;
+      check(has(lastOf("path"), "\"src\":\"nav\"") && has(lastOf("path"), "\"n\":41") && pts == 41 &&
+            has(lastOf("status"), "\"src\":\"nav\"") && has(lastOf("status"), "\"tgt\":\"Kitchen\""),
+            "the hub gets the map route and the name of the goal"); }
+    flush();
+    int used = drive(4000);
+    check(state == ST_IDLE && hyp(pose.x - 1000, pose.y - 1000) < 1.0f && fabsf(wrapPi(pose.th) * RAD_TO_DEG - 45) < 5 && navAt == 2,
+          "the robot follows the route, arrives and turns to the heading of the location");
+    check(used < 1500 && has(lastEvent(), "\"event\":\"arrived\"") && has(lastEvent(), "\"mark\":\"Kitchen\"") && has(lastEvent(), "\"map\":1"),
+          "arrival is reported (2 m in less than 30 s)");
+    tick(30);
+    check(has(lastOf("path"), "\"src\":\"path\"") && has(lastOf("status"), "\"at\":\"Kitchen\"") && has(lastOf("status"), "\"tgt\":\"\""),
+          "after the arrival the hub gets the taught route again");
+    flush();
+
+    // stopped on the way: the next goto starts from where the robot stands
+    cmd("goto home"); drive(250);
+    ws.text("{\"type\":\"stop\"}"); processLinkRequests();
+    float sx = pose.x, sy = pose.y;
+    check(state == ST_IDLE && navAt < 0 && hyp(sx - 1000, sy - 1000) > 300 && hyp(sx, sy) > 300, "STOP halts the robot between two locations");
+    tick(5); check(has(lastOf("path"), "\"src\":\"path\""), "a stopped map route is taken off the hub's map"); flush();
+    cmd("goto living room");
+    check(state == ST_FOLLOW && has(lastEvent(), "\"from\":\"\"") && routeN > 1 && routeN < 20 &&
+          hyp(mapRoute[0].x - sx, mapRoute[0].y - sy) < 150, "a new goto starts at the nearest point of the paths");
+    float thBefore = 0; drive(4000); thBefore = pose.th;
+    check(state == ST_IDLE && hyp(pose.x - 1000, pose.y) < 1.0f && navAt == 1 && fabsf(pose.th - thBefore) < 1e-6f,
+          "a location without a heading is reached without a final turn");
+    cmd("goto living room"); drive(50);
+    check(state == ST_IDLE && has(lastEvent(), "arrived"), "goto to the location the robot stands on arrives at once");
+
+    // far from every path
+    setPose(5000, 5000, 0); navAtFromPose(); cmd("goto home");
+    check(state == ST_IDLE && navAt < 0 && has(lastEvent(), "not_near_a_path"), "far from all paths the robot refuses to drive");
+    cmd("at Living room @90");
+    check(hyp(pose.x - 1000, pose.y) < 0.01f && fabsf(pose.th * RAD_TO_DEG - 90) < 0.01f && navAt == 1 && has(lastEvent(), "\"heading\":\"given\""),
+          "at <location> @<deg> sets position and heading");
+    setPose(1, 2, 0.3f); cmd("at kitchen");
+    check(hyp(pose.x - 1000, pose.y - 1000) < 0.01f && fabsf(pose.th * RAD_TO_DEG - 45) < 0.01f, "at <location> uses the heading of the location");
+    setPose(1, 2, 0.3f); cmd("at 1");
+    check(hyp(pose.x - 1000, pose.y) < 0.01f && fabsf(pose.th - 0.3f) < 1e-6f && has(lastEvent(), "\"heading\":\"kept\""),
+          "at a location without a heading keeps the heading");
+    cmd("goto nowhere"); check(state == ST_IDLE && has(lastEvent(), "unknown_location"), "an unknown location is refused");
+    P.calibrated = 0; cmd("goto home"); check(state == ST_IDLE && has(lastEvent(), "run_cal_first"), "no driving before the calibration");
+    P.calibrated = 1;
+
+    // names only the taught route knows still work
+    strcpy(path.marks[2].name, "garage");
+    cmd("goto garage");
+    check(state == ST_FOLLOW && !navOnMap && route == path.pts && routeN == 900 && has(lastEvent(), "\"map\":0") && curIdx == 20 && !mapRouteShown,
+          "a name the map does not know is looked up in the taught route (starting at its nearest point)");
+    ws.text("{\"type\":\"stop\"}"); processLinkRequests();
+
+    // wall scans of the map locations
+    cfg.scanMarks = 1; g_delayAdvances = true;
+    cmd("at home"); cmd("goto living room"); drive(4000);
+    check(state == ST_IDLE && navAt == 1 && navScans[1].name[0] && navScanCount() == 1 && LittleFS.exists("/navscan.bin") &&
+          has(lastEvent(), "arrived"), "the first arrival at a map location stores a wall scan for it");
+    tick(60); check(has(lastOf("status"), "\"scans\":1"), "status counts the stored scans");
+    navScans[1].nLines = 2; navScans[1].lines[0] = {0, 500, 900, 40}; navScans[1].lines[1] = {1.57f, 700, 900, 40}; saveNavScans();
+    loadNavFiles(false);
+    check(navScanCount() == 1 && navScans[1].nLines == 2 && fabsf(navScans[1].lines[1].rho - 700) < 0.01f, "the scans survive a restart");
+    cmd("at home"); cmd("goto living room"); drive(4000);
+    bool sawFail = false; for (int i = 0; i < EV_N; i++) if (has(evBuf[i], "relocalize_failed")) sawFail = true;
+    check(state == ST_IDLE && sawFail && hyp(pose.x - 1000, pose.y) < 1.0f && navScans[1].nLines == 2,
+          "with a stored scan the robot sweeps on arrival; without matching walls it keeps its pose and the scan");
+    cmd("navscan"); check(navScans[1].nLines == 0 && navScans[1].name[0], "navscan stores a new scan for the location the robot stands on");
+    setPose(500, 300, 0); navAtFromPose(); cmd("navscan"); check(has(lastEvent(), "not_at_a_location"), "navscan needs the robot on a location");
+    std::string moved = navTxt; moved.replace(moved.find("NODE 1 1000 0"), 13, "NODE 1 1000 9");
+    LittleFS.files["/nav.txt"] = moved; loadNavFiles(false);
+    check(navLoaded && navScanCount() == 0, "the scan of a location that was moved in the editor is dropped");
+    navScans[2] = navScans[0]; strcpy(navScans[2].name, "Kitchen"); cmd("navscan clear");
+    check(navScanCount() == 0 && !LittleFS.exists("/navscan.bin"), "navscan clear forgets all scans");
+    g_delayAdvances = false; cfg.scanMarks = 0;
+
+    // names from the editor may contain characters that need escaping in JSON
+    std::string odd = "NAV 1\nNODE 0 0 0 0 home\nNODE 1 400 0 - Bad\"na\\me\nEDGE 0 0 1 2\nV 0 0\nV 400 0\nEND\n";
+    LittleFS.files["/nav.txt"] = odd; loadNavFiles(false); cmd("at home"); cmd("goto 1"); tick(10);
+    check(state == ST_FOLLOW && has(lastOf("status"), "\"tgt\":\"Bad\\\"na\\\\me\""), "location names are escaped in JSON");
+    drive(2000); cmd("list"); tick(30);
+    check(state == ST_IDLE && has(lastOf("status"), "\"at\":\"Bad\\\"na\\\\me\""), "... also after the arrival");
+    flush();
+    LittleFS.files["/nav.txt"] = navTxt; loadNavFiles(false);
+    tofAvailable = false; state = ST_IDLE; setPose(0, 0, 0); ws.clear();
+  }
 
   LittleFS.failWrites = true;
   upload("nav.txt", navTxt, crcOf(navTxt));

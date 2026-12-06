@@ -74,13 +74,15 @@ Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, 0 fits the
 The firmware's pose comes from odometry and the gyro, in a frame anchored at the homebase. The export already uses that frame, so the robot never has to convert coordinates to follow a route:
 
 1. Load `nav.txt` into a `NavGraph` (`src/nav_map.h`) once at boot, about 10 KB of RAM.
-2. For "go to Kitchen", find the shortest chain of paths from the nearest node with Dijkstra, at most 16 nodes and 32 edges.
-3. Join the path polylines and resample them into breadcrumbs 50 mm apart, the same as a taught route (`navRoute()`).
+2. For "go to Kitchen", start at the point of the paths nearest to the robot and find the shortest chain of paths with Dijkstra (`navRouteFromPose()`).
+3. Join the path polylines and resample them into breadcrumbs 50 mm apart, the same as a taught route.
 4. Drive the breadcrumbs with the existing pure-pursuit follower, with obstacle and stairs stops and scan-based pose correction at locations.
 
 `grid.bin` is not needed for driving. It lets the robot check whether a pose is plausible, for example after manual driving, or plan a detour later. `MAPPOSE` in `nav.txt` places the homebase frame on the grid.
 
-`src/nav_map.h` and its host test are ready. The firmware already receives `nav.txt` and `grid.bin` through the hub link, checks them and loads the graph at boot (see `../README.md`, "Hub link"). A `goto` that uses the graph and scans at locations are the next step.
+The map gets to the robot from the **Robot tab** of the voice assistant (`../../AIHub/Readme.md`, section 4.5): *Upload map to robot* sends `nav.txt` and `grid.bin`, and the tab shows the robot on this floor plan. It reads the exported files, so export again after every change; the tab notices a new export by itself. See `../README.md`, "Driving by the map", for what the robot does with it.
+
+**Junctions.** A location named `wp` plus a number (`wp1`, `wp12`) counts as a plain junction of the paths. The robot can still drive there, but the Robot tab draws it small, without its name, and leaves it out of the *Go to* list.
 
 ### `nav.txt` format (version 1)
 

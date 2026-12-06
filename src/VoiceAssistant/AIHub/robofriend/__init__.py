@@ -12,6 +12,9 @@ Modules
   stt / tts      speech recognition (faster-whisper) / speech output (Piper)
   audio_effects  robot voice effect
   camera         webcam pictures on request
-  remote_audio   WebSocket server for ESP32 push-to-talk devices and listeners
+  remote_audio   WebSocket server for ESP32 push-to-talk devices, listeners and the robot
+  robot_link     link to the PathFollower robot (status, commands, map upload)
+  robot_map      floor plan and exported navigation files of the robot
+  robot_tab      Robot tab of the window (live map, driving, settings)
   cuda           CUDA DLL registration on Windows
 """

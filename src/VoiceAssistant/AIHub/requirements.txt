@@ -16,6 +16,10 @@ pyyaml
 # Without it the assistant runs, but the camera feature is disabled.
 opencv-python
 
+# --- Floor plan picture in the Robot tab (optional) --------------
+# Without it the robot's map is drawn on a plain background.
+pillow
+
 # --- Speech-to-text (Whisper on GPU) -----------------------------
 # faster-whisper also installs huggingface_hub, which provides the
 # "hf" command used to download the Whisper model.

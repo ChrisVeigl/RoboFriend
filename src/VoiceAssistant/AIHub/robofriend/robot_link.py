@@ -11,11 +11,13 @@ Protocol (JSON text frames with a "type", see ../PathFollower/README.md)
 robot -> hub
   hello      role, name, token, fw, limits {nodes, edges, verts, name,
              route_pts, marks, file, chunk}
-  status     s (state), x, y (mm), th (deg), v, w, idx, tgt, obst, cliff,
-             blk, clf, fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
-             nav {ok, crc, nodes, edges, grid}, up        (2 - 10 per second)
+  status     s (state), x, y (mm), th (deg), v, w, idx, tgt (goal), at
+             (map location the robot stands on), obst, cliff, blk, clf,
+             fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
+             nav {ok, crc, nodes, edges, grid, scans}, up  (2 - 10 per second)
   event      seq, line (one JSON line of the robot's console)
-  path       v, src, n, nb, marks [{n, x, y, th, idx, l}]
+  path       v, src (path = taught route, rec = recording, nav = the map
+             route the robot is driving), n, nb, marks [{n, x, y, th, idx, l}]
              followed by binary frames "PATH" + uint16 first point +
              int16 x, y per point (cm): n route points, then nb points of
              the stored route while a new one is recorded
@@ -26,7 +28,7 @@ robot -> hub
 
 hub -> robot
   welcome
-  cmd        c (console command, e.g. "goto kitchen"), id
+  cmd        c (console command, e.g. "goto kitchen", "at kitchen @90"), id
   key        k (one of 8 2 4 6 7 9 5 0 or space): manual driving. The
              robot stops 0.7 s after the last key (dead-man)
   stop       emergency stop, always accepted
@@ -128,6 +130,30 @@ class RobotLink:
                 return None
             return (s.get("x", 0.0), s.get("y", 0.0), s.get("th", 0.0))
 
+    @property
+    def state(self):
+        """IDLE, FOLLOW, ALIGN, OVERRIDE, MANUAL, TEACH, SCAN, CAL - or None without a robot."""
+
+        return self.status.get("s") if self.responding else None
+
+    @property
+    def location(self):
+        """Name of the map location the robot stands on, or None."""
+
+        return (self.status.get("at") or None) if self.status else None
+
+    @property
+    def target(self):
+        """Name of the location the robot is driving to, or None."""
+
+        return (self.status.get("tgt") or None) if self.status else None
+
+    def route(self):
+        """Points (mm, homebase frame) of the map route in progress, [] if there is none."""
+
+        with self._lock:
+            return list(self.path["pts"]) if self.path.get("src") == "nav" else []
+
     def events_after(self, seq):
         """Events with a sequence number above seq: [(seq, dict or None, line)]."""
 
@@ -200,6 +226,13 @@ class RobotLink:
 
     def goto(self, target, wait=2.0):
         return self.command(f"goto {target}", wait=wait)
+
+    def at(self, name, heading_deg=None, wait=2.0):
+        """Tell the robot it stands on this location (heading in degrees, homebase frame)."""
+
+        text = f"at {name}" if heading_deg is None else f"at {name} @{heading_deg:.1f}"
+
+        return self.command(text, wait=wait)
 
     def request(self, what):
         """Ask the robot to send its path, scan or settings again."""

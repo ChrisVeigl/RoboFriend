@@ -12,6 +12,7 @@ built-in map.
 
 import asyncio
 import json
+import math
 import os
 import socket
 import sys
@@ -135,7 +136,7 @@ def main():
     sim = SimThread(port, "secret", speed=8.0)
     check(wait_for(lambda: link.responding), "the simulated robot connects and reports its status")
     snap = link.snapshot()
-    check(snap["name"] == "sim" and snap["firmware"] == "0.5.0-sim" and snap["limits"]["nodes"] == 32
+    check(snap["name"] == "sim" and snap["firmware"] == "0.6.0-sim" and snap["limits"]["nodes"] == 32
           and snap["limits"]["edges"] == 50, "name, firmware version and limits are known")
     check(wait_for(lambda: link.settings.get("vCruise", {}).get("v") == 150), "settings arrive after the connection")
     check(wait_for(lambda: any(d and d.get("link") == "up" for _, d, _ in link.events_after(0))),
@@ -200,8 +201,9 @@ def main():
     check(ok, f"goto {goal_name} is acknowledged")
     check(wait_for(lambda: link.status["s"] == "FOLLOW" and link.status["tgt"] == goal_name),
           "the robot drives and names its target")
-    check(wait_for(lambda: len(link.path["pts"]) == len(expected)),
-          f"the route arrives with all {len(expected)} points")
+    check(wait_for(lambda: len(link.path["pts"]) == len(expected) and link.path["src"] == "nav"),
+          f"the route arrives with all {len(expected)} points, marked as a map route")
+    check(link.route() == link.path["pts"] and link.target == goal_name, "the link knows the route in progress and its goal")
     worst = max(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(link.path["pts"], expected))
     check(worst <= 5.0, f"route points match within the centimetre grid ({worst:.1f} mm)")
 
@@ -211,6 +213,28 @@ def main():
     link.stop()
     check(wait_for(lambda: link.status["s"] == "IDLE") and
           wait_for(lambda: any(e.get("event") == "aborted" for e in events)), "STOP aborts the drive")
+    check(wait_for(lambda: link.route() == [] and link.path["src"] == "path"), "the aborted route is taken off the map")
+
+    # stopped on the way: the next goto starts where the robot stands, not at a location
+    link.command("at home", wait=2)
+    wait_for(lambda: link.pose()[:2] == (0, 0))
+    check(wait_for(lambda: link.location == "home"), "the robot reports the location it stands on")
+    link.goto(goal_name)
+    wait_for(lambda: link.status["s"] == "FOLLOW" and math.hypot(*link.pose()[:2]) > 400, 30)
+    link.stop()
+    wait_for(lambda: link.status["s"] == "IDLE")
+    check(wait_for(lambda: link.location is None), "between two locations it reports none")
+    x0, y0, _ = link.pose()
+    events.clear()
+    link.goto("home")
+    check(wait_for(lambda: len(link.route()) > 1) and math.dist(link.route()[0], (x0, y0)) < 300 and
+          len(link.route()) < len(expected),
+          "a goto from the middle of a path starts at the robot, not at a location")
+    check(wait_for(lambda: any(e.get("event") == "arrived" and e.get("mark") == "home" for e in events), 60),
+          "... and the robot arrives")
+    ok, err = link.at(goal_name, heading_deg=90)
+    check(ok and wait_for(lambda: link.location == goal_name and abs(link.pose()[2] - 90) < 0.2),
+          "\"at <location>\" with a heading sets the pose")
 
     link.command("at home", wait=2)
     wait_for(lambda: link.pose()[:2] == (0, 0))
@@ -224,7 +248,7 @@ def main():
     check(abs(x - node["x"]) < 2 and abs(y - node["y"]) < 2, "its reported position is the location")
 
     ok, err = link.goto("no such place")
-    check(ok and wait_for(lambda: any(e.get("error") == "unknown_mark" for e in events)),
+    check(ok and wait_for(lambda: any(e.get("error") == "unknown_location" for e in events)),
           "an unknown location is reported by the robot as an event")
 
     check(not sim.robot.unexpected, f"the robot gets no audio/state/mood messages ({sim.robot.unexpected})")

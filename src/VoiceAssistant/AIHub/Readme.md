@@ -62,13 +62,15 @@ src\VoiceAssistant\AIHub\
 │   ├── skills.py             REST actions
 │   ├── llm.py                the "brain": prompt, JSON schema, Ollama requests
 │   ├── assistant.py          one message in -> mood, actions, spoken reply out
-│   ├── gui.py                window: settings, conversation, memory, log
+│   ├── gui.py                window: settings, conversation, memory, robot, log
 │   ├── inputs.py             push-to-talk, voice detection, remote-only and text loops
 │   ├── stt.py / tts.py       speech recognition / speech output
 │   ├── audio_effects.py      robot voice effect
 │   ├── camera.py             webcam
 │   ├── remote_audio.py       WebSocket server for remote devices and the robot
 │   ├── robot_link.py         link to the PathFollower robot (status, commands, map upload)
+│   ├── robot_map.py          floor plan and exported navigation files of the robot
+│   ├── robot_tab.py          Robot tab of the window: live map, driving, upload, settings
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
@@ -136,9 +138,9 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-This installs `faster-whisper`, `piper-tts`, `sounddevice`, `ollama`, `pyyaml`, `opencv-python`, `websockets`, and the NVIDIA cuBLAS / cuDNN runtime libraries (several hundred MB).
+This installs `faster-whisper`, `piper-tts`, `sounddevice`, `ollama`, `pyyaml`, `opencv-python`, `pillow`, `websockets`, and the NVIDIA cuBLAS / cuDNN runtime libraries (several hundred MB).
 
-`opencv-python` is only needed for the webcam. Without it the assistant still runs, with image analysis disabled.
+`opencv-python` is only needed for the webcam. Without it the assistant still runs, with image analysis disabled. `pillow` is only needed for the floor plan picture in the Robot tab; without it the map is drawn on a plain background.
 
 ### 3.4 Install Ollama
 
@@ -329,16 +331,43 @@ The driving robot (`../PathFollower`) connects to the same WebSocket server as t
 - The robot is accepted **by default**, also without `--remote`. The server then listens on port 8765 for the robot only; audio devices still need `--remote`. `--no-robot` or `ROBOT_ENABLED = False` switches it off.
 - The robot gets the address of this computer, the port and the token from `../common/robofriend_secrets.h`, the same file the push-to-talk firmware uses. Set `REMOTE_TOKEN` if other people use your network: without it, any device there can connect as the robot.
 - A connected robot appears in the "Remote devices" list of the window as `pathfollower (robot)` and in the log as `[REMOTE] pathfollower connected as robot`.
-- The Robot tab with the live map, driving, map upload and settings is the next step. The link itself is in `robofriend/robot_link.py`; its docstring lists all messages.
+- The floor plan and the map come from `ROBOT_FLOORPLAN_DIR` (default `../PathFollower/floorplan`): the picture `floorplan_map.png`, and `nav/nav.txt` and `nav/grid.bin` as exported by the navigation editor there.
+- The link itself is in `robofriend/robot_link.py`; its docstring lists all messages.
 
-**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map, can be steered with the keys, and checks uploads like the firmware does.
+**The Robot tab** shows the robot on the floor plan and is where you drive it:
+
+| Part | What it does |
+|---|---|
+| Top | Robot name (green = connected), what it is doing, where it is or where it is going and how far that is, warnings (not calibrated, sensor missing). The red **STOP** button stops the robot at once, whatever it is doing. |
+| Map | Floor plan with the locations and paths, the robot with its heading, its route (orange) and the way it came (green). Wheel = zoom, drag = move, *Fit* = whole map. **Click a location**: *Go to* it, or tell the robot it stands there. Double-click drives there directly. *Scan* shows the points of the last wall scan, *Taught route* a route taught without the map. |
+| Drive | *Go to* a location from the list, *Go home*. Buttons to drive by hand: hold to drive, let go to stop; the arrow keys do the same after a click on the map. *Continue the route* after you steered the robot off its way. *The robot stands on...* sets its position, with arrows for the direction it faces. **Map on the robot**: whether the robot has the map shown here, *Upload map to robot*, *Open editor*. |
+| Settings | The robot's own settings (speeds, safety distances, position correction, sensor and motor orientation). The form is built from what the robot reports, with its limits. *Apply* sends them; the robot stores them. |
+| Service | Device information, calibration, wall scans, teaching a route without a map, restart. Functions that move the robot ask first. |
+| Below | What the robot reports, in plain words (unknown messages appear as they came). The command line sends any console command of the robot, for example `status` or `scale 985`. |
+
+A first drive:
+
+1. Draw the homebase, locations and paths in the navigation editor (*Open editor*) and export them with Ctrl+E. The tab picks up the export by itself.
+2. Switch the robot on. When its name turns green, press *Upload map to robot*.
+3. Put the robot on the homebase, facing the direction drawn in the editor (or use *The robot stands on...*).
+4. Click a location and choose *Go to*.
+
+A *Go to* while the robot is driving stops it first and then sends it to the new goal; the robot starts from wherever it stands near a path. If the tab says that the robot has a different map, positions on the screen may be wrong until you upload the map.
+
+The tab can also run alone, without the speech models and Ollama:
+
+```powershell
+python -m robofriend.robot_tab
+```
+
+**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map (starting wherever it stands near a path), can be steered with the keys, and checks uploads like the firmware does. It has no sensors, so there are no obstacles and no wall scans.
 
 ```powershell
 python robot_sim.py                       # assistant on this computer
 python robot_sim.py --server <PC-IP> --nav ..\PathFollower\floorplan\nav --speed 5
 ```
 
-`robot_link_test.py` tests the link against the simulated robot (connection and token, status, events, settings, manual driving with the dead-man stop, map upload, driving to a location, STOP, reconnecting). It needs neither the speech models nor a window:
+`robot_link_test.py` tests the link against the simulated robot (connection and token, status, events, settings, manual driving with the dead-man stop, map upload, driving to a location, STOP and a new goal from where the robot stopped, setting its position, reconnecting). It needs neither the speech models nor a window:
 
 ```powershell
 python robot_link_test.py
@@ -378,6 +407,8 @@ The status bar on top shows what the assistant is doing (ready, listening, think
 - **Conversations**: summaries of past conversations, newest first; right-click or double-click one to edit or delete it.
 
 *Open folder* opens `memory/`. *Purge all...* (red): after a confirmation it deletes all memory entries, all stored photos, the last camera snapshot and the current conversation history, and resets the mood. The open conversation is discarded, not summarized. Optionally the conversation view is cleared too.
+
+**Robot tab.** The PathFollower robot on the floor plan; see section 4.5. It is missing when the assistant was started with `--no-robot`.
 
 **Log tab.** Everything the assistant prints to the console (requests, timings, mood ratings, REST calls). The shell opens in the project folder with the venv active and stays open. To start the assistant right away, append `; python voice_assistant.py` to the command.
 

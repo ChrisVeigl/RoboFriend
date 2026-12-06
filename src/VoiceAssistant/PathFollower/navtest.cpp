@@ -96,6 +96,29 @@ static void syntheticTests() {
   float mx, my; navHomeToMap(g, 1000, 0, &mx, &my);                  // homebase faces +y of the map
   CHECK(fabsf(mx - 2000) < 0.01f && fabsf(my - 4000) < 0.01f, "home->map %.1f %.1f", mx, my);
 
+  // routes from a position somewhere near the paths (robot stopped on the way)
+  float sd = 0;
+  n = navRouteFromPose(g, 400, 100, 2, pts, 200, 50.0f, 800.0f, &len, &sd);     // on home - Living room
+  CHECK(n == 33 && fabsf(len - 1600) < 0.5f && fabsf(sd - 100) < 0.5f, "from pose to Kitchen: %d, %.1f, %.1f", n, len, sd);
+  CHECK(fabsf(pts[0].x - 400) < 0.01f && fabsf(pts[0].y) < 0.01f && fabsf(pts[n - 1].x - 1000) < 0.01f &&
+        fabsf(pts[n - 1].y - 1000) < 0.01f, "from pose: starts on the path, ends on the goal");
+  n = navRouteFromPose(g, 400, 100, 0, pts, 200, 50.0f, 800.0f, &len, &sd);     // back along the same path
+  CHECK(n == 9 && fabsf(len - 400) < 0.5f && fabsf(pts[n - 1].x) < 0.01f, "from pose back home: %d, %.1f", n, len);
+  n = navRouteFromPose(g, -50, 2000, 2, pts, 200, 50.0f, 800.0f, &len, &sd);    // on the detour: forward is shorter
+  CHECK(n > 0 && fabsf(len - (1000 + 2236.07f)) < 1.0f && fabsf(pts[0].x) < 0.01f && fabsf(pts[0].y - 2000) < 0.01f,
+        "from pose on the detour: %d, %.1f", n, len);
+  n = navRouteFromPose(g, 10, 600, 2, pts, 200, 50.0f, 800.0f, &len, &sd);      // on the detour near home: back is shorter
+  CHECK(n > 0 && fabsf(len - 2600) < 1.0f, "from pose, back to home and around: %d, %.1f", n, len);
+  n = navRouteFromPose(g, 1000, 1000, 2, pts, 200, 50.0f, 800.0f, &len, &sd);   // already there
+  CHECK(n == 1 && len < 0.5f && fabsf(pts[0].x - 1000) < 0.01f, "from pose on the goal: %d, %.1f", n, len);
+  CHECK(navRouteFromPose(g, 5000, 5000, 2, pts, 200, 50.0f, 800.0f, &len, &sd) == -4, "too far from the paths");
+  CHECK(navRouteFromPose(g, 400, 100, 9, pts, 200, 50.0f, 800.0f, &len, &sd) == -1, "from pose: unknown node");
+  CHECK(navRouteFromPose(g, 400, 100, 2, pts, 5, 50.0f, 800.0f, &len, &sd) == -3, "from pose: too small buffer");
+  for (int i = 1; i < 200; i++) pts[i] = {0, 0};
+  n = navRouteFromPose(g, 400, 100, 2, pts, 200, 50.0f, 800.0f, &len, &sd);
+  for (int i = 1; i < n; i++)
+    CHECK(hypotf(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) <= 51.01f, "from pose: spacing at %d", i);
+
   const char* bad[] = {
       "NAV 2\nEND\n",                                                         // version
       "NODE 0 0 0 0 home\n",                                                  // no header
@@ -110,6 +133,8 @@ static void syntheticTests() {
   // disconnected node
   CHECK(parseText(g, "NAV 1\nNODE 0 0 0 0 home\nNODE 1 500 0 - Island\nEND\n"), "island file");
   CHECK(navRoute(g, 0, 1, pts, 200, 50.0f, &len) == -2, "no route expected");
+  CHECK(navRouteFromPose(g, 0, 0, 1, pts, 200, 50.0f, 800.0f, &len, &sd) == 1, "no paths: a location within reach");
+  CHECK(navRouteFromPose(g, 0, 0, 1, pts, 200, 50.0f, 300.0f, &len, &sd) == -2, "no paths: a location out of reach");
   capacityTests();
 }
 

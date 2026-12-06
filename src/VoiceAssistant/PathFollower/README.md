@@ -1,18 +1,27 @@
-# Teach-and-Repeat Indoor Navigation Robot (ESP32) v0.5
+# Indoor Navigation Robot (ESP32) v0.6
 
-A 2-wheel differential-drive robot that learns a route, remembers named locations on it, and later drives to them. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its pose at each location using wall features seen by the ToF sensor.
+A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its pose at each location using wall features seen by the ToF sensor.
 
 **Sensors:** wheel encoders, MPU6050 (gyro heading), VL53L5CX (8x8 ToF).
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
 
-> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`, and the link was run against the voice assistant with a simulated robot. It has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
+> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
+
+## What is new in v0.6
+
+- **Driving by the map.** `goto kitchen` finds the shortest way over the paths drawn in the floor-plan editor. No teaching is needed. See "Driving by the map".
+- **Start anywhere near a path.** The route starts at the point of the paths nearest to the robot, so a robot that was stopped on the way can be sent somewhere else at once.
+- **Wall scans for map locations.** The first time the robot arrives at a location it stores the walls it sees there; on later arrivals it corrects its position with them. The scans are kept in `/navscan.bin`.
+- **`at <location> @<degrees>`** tells the robot where it stands and which way it faces. `navscan` stores the walls again, `navscan clear` forgets them.
+- The **Robot tab** of the voice assistant shows the robot on the floor plan and does all of this with the mouse (`../AIHub/Readme.md`, section 4.5).
+- A taught route still works. It is used for names the map does not know, and when no map is loaded.
 
 ## What is new in v0.5
 
 - **Hub link instead of the web interface.** The robot joins your WiFi and connects to the Robofriend voice assistant (`../AIHub`), like the push-to-talk devices do. It reports its position, events, route and scans there and takes commands, keys, settings and the navigation files. The built-in web page, the access point and the captive portal are gone. See "Hub link" below.
 - **One secrets file** for WiFi, hub address and token, shared with the push-to-talk firmware: `../common/robofriend_secrets.h`.
 - **32 marks** instead of 16. The limits of the map (locations, paths, vertices) and of a taught route are defined once in `src/nav_limits.h`; the floor-plan editor reads the same file.
-- **Map upload.** `nav.txt` and `grid.bin` from the floor-plan editor (`floorplan/README.md`) are sent through the hub link, checked completely and then stored. Driving by the map is the next step; `goto` still uses the taught route.
+- **Map upload.** `nav.txt` and `grid.bin` from the floor-plan editor (`floorplan/README.md`) are sent through the hub link, checked completely and then stored.
 - A route and settings stored by v0.4 are converted at the first start. Nothing has to be taught again.
 
 ## What is new in v0.4
@@ -113,9 +122,9 @@ To change the WiFi or the hub address, edit the secrets file and upload the firm
 
 | Function | How |
 |---|---|
-| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, target, obstacle and edge distances, sensor flags, signal strength, and which map it holds. |
+| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, goal, the map location it stands on, obstacle and edge distances, sensor flags, signal strength, and which map it holds. |
 | Events | Every line the robot prints on the console (`goto`, `waiting`, `cliff`, `arrived`, errors, ...) is sent as an event. |
-| Route and scans | Sent when they change: the taught route with its marks, the route being recorded, and the points of the last scan sweep. |
+| Route and scans | Sent when they change: the map route the robot is driving, otherwise the taught route with its marks or the route being recorded, and the points of the last scan sweep. |
 | Commands | Any console command (`goto kitchen`, `teach`, `mark`, `cal`, ...). |
 | Manual driving | The movement keys. **Dead-man control:** the hub repeats a held key; if the repeats stop (WiFi drop, closed window), the robot stops after 0.7 s. |
 | STOP | Always accepted, also while the robot calibrates or scans. Other commands are refused then. |
@@ -123,7 +132,7 @@ To change the WiFi or the hub address, edit the secrets file and upload the firm
 | Map upload | `nav.txt` and `grid.bin` from the floor-plan editor. Each file is checked (size, CRC-32, complete parse) before it replaces the stored one, and only while the robot is idle. |
 | Reboot | |
 
-The window for all this (live map, driving, upload, settings) is being added to the voice assistant as a **Robot tab**. Until then the link can be used from Python (`robofriend/robot_link.py`) and tried without hardware with `../AIHub/robot_sim.py`; see `../AIHub/Readme.md`.
+The window for all this is the **Robot tab** of the voice assistant: the robot on the floor plan, driving, map upload, settings and service functions. It can be tried without hardware with `../AIHub/robot_sim.py`; see `../AIHub/Readme.md`, section 4.5. From Python, the link is `robofriend/robot_link.py`.
 
 ### Settings (stored in flash)
 
@@ -157,7 +166,29 @@ Turning edge detection off removes the stairs protection.
 5. **`tof`**: shows the 8x8 frame and the active floor model (`fitted` or `fallback`).
 6. **`scan`**: the robot sweeps ±90° and prints the wall lines it finds. Stand in front of a straight wall: you should get a sharp line with many points. If walls look smeared or no line is found, flip `TOF_COL0_IS_LEFT`.
 
+## Driving by the map
+
+1. Draw the homebase, the locations and the paths in the navigation editor and export them (`floorplan/README.md`).
+2. Upload the map in the Robot tab of the voice assistant (*Upload map to robot*). The robot checks the files and stores them in flash; they survive a restart.
+3. Put the robot on the homebase, facing the direction drawn in the editor, and switch it on. After power-up it assumes that it stands there.
+4. `goto kitchen`, or click the location in the Robot tab.
+
+How a route is made:
+
+- The robot looks for the point of the paths **nearest to where it stands** (at most 0.8 m away, `NAV_SNAP_MM`). From there it follows that path to whichever end gives the shorter way, and then the shortest chain of paths to the goal (Dijkstra). So it does not matter whether it stands on a location or was stopped halfway.
+- The route is turned into breadcrumbs 50 mm apart and driven by the same follower as a taught route: it waits for obstacles, stops at edges, and can be steered away from and back to the path.
+- Farther than 0.8 m from every path the robot refuses (`not_near_a_path`). Drive it onto a path by hand, or tell it where it stands.
+- On arrival the robot turns to the heading of the location, if one was drawn. A location without a heading is left as the robot arrives.
+
+**Where am I?** `at kitchen` sets the position to that location. The heading comes from the location; if it has none, the robot keeps the heading it believes in. `at kitchen @90` also sets the heading (degrees, counter-clockwise, 0 = the direction the robot faces on the homebase). Use this after you carried the robot. The Robot tab has a dialog for it with arrows as on the map.
+
+**Map and taught route together.** A name is first looked up in the map, then in the taught route. Both use the same frame (the homebase), so they can be mixed; after a map route the robot rejoins the taught route at its nearest point.
+
+**The frame is only as good as the homebase.** The map coordinates assume that the robot really starts where the homebase was drawn, facing that way. An error of 2 degrees there is 35 cm after 10 m. The wall scans (below) reduce the error at the locations; between them the usual odometry drift remains.
+
 ## Teaching a route
+
+A taught route needs no floor plan: you drive the way once and mark the locations.
 
 1. Put the robot on the homebase and type `teach`. The pose is reset to (0, 0, 0), the `home` mark is created and a **scan** is made (about 12 s; the robot rotates, keep the area clear).
 2. Move the robot by hand or with single keypresses (no Enter needed):
@@ -179,7 +210,7 @@ A mark with `scan_lines: 0` (see `list`) has no wall features. That happens in o
 
 ## Driving to locations
 
-- `goto kitchen` or `goto 2`. The robot assumes it starts at the homebase after power-up. After an interrupted trip, use `at <mark>`.
+- `goto kitchen` or `goto 2`. The robot assumes it starts at the homebase after power-up. A map route starts wherever the robot stands near a path; on a **taught** route, use `at <mark>` after an interrupted trip.
 - Events appear as JSON lines: `goto`, `waiting`, `resumed`, `override`, `rejoin`, `back_on_path`, `cliff`, `relocalized`, `refine_approach`, `arrived`, `aborted`.
 - `!` stops everything immediately.
 
@@ -208,6 +239,15 @@ Dead reckoning drifts. The ToF sensor can see walls, which do not drift.
 5. **Checks:** the correction is rejected (and the pose is simply snapped to the mark) if it is larger than 15° or 300 mm, or if the fit residual exceeds 40 mm.
 6. **Refinement:** if the correction shows the robot is more than 60 mm from the mark, it drives to the mark again (`refine_approach`) and re-aligns before reporting `arrived`.
 
+### Map locations
+
+Locations of the map are not taught, so their walls are learned on the way:
+
+- **First arrival:** if *scan at marks* is on, the robot sweeps and stores the walls for this location (`scan_stored`). Its position at that moment becomes the reference, so let the first visits happen soon after a start from the homebase, when the odometry is still good.
+- **Later arrivals:** if *scan on arrival* is on, the robot sweeps, matches the walls and corrects its pose, as at a taught mark.
+- `navscan` stores the walls again for the location the robot stands on (for example after furniture was moved); `navscan clear` forgets all of them. `list` shows the number of walls per location (`-1` = none stored yet).
+- The scans are stored in `/navscan.bin` with the name and position of their location. After a new map is uploaded, scans of locations that were moved or renamed are dropped; the others stay.
+
 ## Commands
 
 | Command | Description |
@@ -216,7 +256,10 @@ Dead reckoning drifts. The ToF sensor can see walls, which do not drift.
 | `test`, `cal`, `dist`, `scale <mm>` | motor test and calibration |
 | `floorcal`, `scan` | ToF floor plane fit, test sweep |
 | `teach`, `retrain`, `mark [name]`, `save`, `cancel` | training |
-| `goto <name or id>`, `resume`, `at <name or id>`, `clear` | replay and maintenance |
+| `goto <name or id>`, `resume` | drive to a location of the map or of the taught route; rejoin after manual driving |
+| `at <name or id> [@deg]` | the robot stands on this location (optional heading) |
+| `navscan`, `navscan clear` | store the walls of the map location the robot stands on; forget all |
+| `clear` | delete the taught route |
 | `!` | emergency stop |
 
 ## Tuning
@@ -255,7 +298,7 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ linktest.cpp -o linktest && 
 ```
 
 - **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), RANSAC wall extraction, and the pose correction (a known 5° / (-60, 40) mm error is recovered).
-- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`.
+- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. It also **drives over the map** with a simple model of the robot (it moves as commanded, nothing in the way): route and arrival, the final turn, STOP halfway and a new goal from there, refusing far from the paths, `at` with and without a heading, the fallback to the taught route, storing, keeping and dropping wall scans, and location names that need escaping. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`.
 - **`uarttest`** checks the lines written to UART1: field order (right, then left), value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a step duration:
 
 ```
@@ -263,7 +306,7 @@ g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src $J -x c++ ua
 g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
 ```
 
-- **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"). Give it an export folder to test real files as well:
+- **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"), including routes that start somewhere on a path. Give it an export folder to test real files as well:
 
 ```
 g++ -std=gnu++17 -O1 -Wall -I src navtest.cpp -o navtest && ./navtest floorplan/nav

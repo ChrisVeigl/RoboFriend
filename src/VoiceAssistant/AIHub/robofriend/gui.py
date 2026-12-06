@@ -4,7 +4,8 @@ Graphical user interface (Tkinter, part of Python).
     left:   settings - mood, speaker, language model, speech, camera,
             skills, remote devices (changes apply immediately)
     right:  tabs - Conversation (chat, typed input, push-to-talk button),
-            Memory (entries with facts, conversations and photos), Log
+            Memory (entries with facts, conversations and photos),
+            Robot (robot_tab.py: live map, driving, map upload), Log
 
 The assistant runs its input loop in a background thread and reports what
 happens through Assistant.events; the GUI picks the events up from a queue.
@@ -164,6 +165,10 @@ class AssistantGui:
         self._build_settings(self.settings_panel.inner)
         self._build_conversation_tab()
         self._build_memory_tab()
+        self.robot_tab = None
+        if assistant.robot is not None:
+            from .robot_tab import RobotTab
+            self.robot_tab = RobotTab(self.tabs, self.root, assistant.robot, S.ROBOT_FLOORPLAN_DIR)
         self._build_log_tab()
 
         assistant.events = lambda kind, data: self.events.put((kind, data))

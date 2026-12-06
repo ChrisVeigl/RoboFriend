@@ -10,8 +10,9 @@ can be tried without hardware:
     python robot_sim.py --nav ../PathFollower/floorplan/nav     start with an exported map
 
 What it does: drives to locations of the uploaded map ("goto kitchen")
-along the map's paths, manual driving with the keys (stops 0.7 s after
-the last key), STOP, settings, map upload with the same checks as the
+along the map's paths, starting wherever it stands near a path; manual
+driving with the keys (stops 0.7 s after the last key), STOP, "at
+<location> [@degrees]", settings, map upload with the same checks as the
 firmware (size, CRC, content). It has no sensors: no obstacles, no
 scans, no teaching.
 
@@ -30,10 +31,12 @@ import zlib
 
 from websockets.asyncio.client import connect
 
-VERSION = "0.5.0-sim"
+VERSION = "0.6.0-sim"
 LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15, "route_pts": 1500,
           "marks": 32, "file": 32768, "chunk": 4096}
 SPACING_MM = 50.0
+SNAP_MM = 800.0              # a goto works while the robot is this close to a path
+AT_MM = 200.0                # the robot counts as standing on a location within this distance
 CHUNK_PTS = 400
 TICK = 0.02
 
@@ -116,8 +119,8 @@ def valid_grid(data):
     return version == 1 and cell > 0 and len(data) >= 16 + (w + 7) // 8 * h
 
 
-def route_points(nav, start, goal):
-    """Shortest route along the edges as points every 50 mm, or None."""
+def _node_route(nav, start, goal):
+    """Dijkstra over the edges: (length, [points of the edges in travel order]) or None."""
 
     dist = {start: 0.0}
     prev = {}
@@ -139,7 +142,6 @@ def route_points(nav, start, goal):
     if goal not in dist:
         return None
 
-    # the edges of the route in travel order
     chain = []
     node = goal
     while node != start:
@@ -147,28 +149,96 @@ def route_points(nav, start, goal):
         chain.append((u, k))
         node = u
     chain.reverse()
-    line = []
+
+    line = [(nav["nodes"][start]["x"], nav["nodes"][start]["y"])]
     for u, k in chain:
         pts = nav["edges"][k]["pts"]
-        seg = pts if nav["edges"][k]["a"] == u else pts[::-1]
-        line.extend(seg if not line else seg[1:])
+        line.extend((pts if nav["edges"][k]["a"] == u else pts[::-1])[1:])
+
+    return dist[goal], line
+
+
+def _breadcrumbs(line):
+    """Points every 50 mm along a polyline, ending exactly on its last point."""
 
     out = [line[0]]
     carry = 0.0
     for p, q in zip(line, line[1:]):
         length = math.dist(p, q)
+        if length < 1e-3:
+            continue
         s = SPACING_MM - carry
-        while s <= length:
+        while s < length - 1e-3:
             f = s / length
             out.append((p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])))
             s += SPACING_MM
-        carry = (carry + length) % SPACING_MM
+        carry = length - (s - SPACING_MM)
     if math.dist(out[-1], line[-1]) > 1.0:
         out.append(line[-1])
     else:
         out[-1] = line[-1]
 
     return out
+
+
+def route_points(nav, start, goal):
+    """Shortest route between two locations as points every 50 mm, or None."""
+
+    found = _node_route(nav, start, goal)
+
+    return None if found is None else _breadcrumbs(found[1])
+
+
+def route_from_pose(nav, x, y, goal):
+    """
+    Route for a robot standing at (x, y) near the paths, like the firmware
+    (navRouteFromPose): from the nearest point of the paths along that path
+    to whichever end gives the shorter way, then over the graph.
+    Returns (points, length mm, distance to the first point) or an error name.
+    """
+
+    best = None                                   # (distance, edge, segment, point)
+    for k, e in enumerate(nav["edges"]):
+        pts = e["pts"]
+        for i in range(len(pts) - 1):
+            (px, py), (qx, qy) = pts[i], pts[i + 1]
+            dx, dy = qx - px, qy - py
+            l2 = dx * dx + dy * dy
+            t = max(0.0, min(1.0, ((x - px) * dx + (y - py) * dy) / l2)) if l2 > 1e-6 else 0.0
+            c = (px + t * dx, py + t * dy)
+            d = math.dist((x, y), c)
+            if best is None or d < best[0]:
+                best = (d, k, i, c)
+
+    node = nav["nodes"][goal]
+
+    if best is None:
+        if math.dist((x, y), (node["x"], node["y"])) > SNAP_MM:
+            return "no_route"
+        return [(node["x"], node["y"])], 0.0, math.dist((x, y), (node["x"], node["y"]))
+
+    d, k, i, c = best
+    if d > SNAP_MM:
+        return "not_near_a_path"
+
+    e = nav["edges"][k]
+    pts = e["pts"]
+    back = [c] + pts[i::-1]                       # to the first vertex of the edge (node a)
+    ahead = [c] + pts[i + 1:]                     # to its last vertex (node b)
+    to_a = sum(math.dist(p, q) for p, q in zip(back, back[1:]))
+    to_b = sum(math.dist(p, q) for p, q in zip(ahead, ahead[1:]))
+    via_a = _node_route(nav, e["a"], goal)
+    via_b = _node_route(nav, e["b"], goal)
+
+    if via_a is None and via_b is None:
+        return "no_route"
+
+    if via_b is None or (via_a is not None and to_a + via_a[0] <= to_b + via_b[0]):
+        line, length = back + via_a[1][1:], to_a + via_a[0]
+    else:
+        line, length = ahead + via_b[1][1:], to_b + via_b[0]
+
+    return _breadcrumbs(line), length, d
 
 
 class SimRobot:
@@ -186,6 +256,7 @@ class SimRobot:
         self.state = "IDLE"
         self.node = 0                            # location the robot stands at (-1 = somewhere else)
         self.route = []
+        self.route_active = False                # a goto is in progress: the hub shows the route
         self.route_i = 0
         self.target = None
         self.tele = (0.0, 0.0)
@@ -232,7 +303,8 @@ class SimRobot:
         self.nav = parse_nav(data.decode("utf-8"))
         self.nav_crc = zlib.crc32(data)
         self.emit(event="nav_loaded", nodes=len(self.nav["nodes"]), edges=len(self.nav["edges"]),
-                  grid=1 if self.grid else 0, crc=self.nav_crc)
+                  grid=1 if self.grid else 0, crc=self.nav_crc, scans=0)
+        self.node_from_pose()
 
     def find_node(self, text):
         if not self.nav:
@@ -248,9 +320,24 @@ class SimRobot:
     def abort(self, why):
         if self.state != "IDLE":
             self.emit(event="aborted", reason=why)
+        if self.state in ("FOLLOW", "ALIGN", "OVERRIDE"):
+            self.end_route()
         self.state = "IDLE"
         self.tele = (0.0, 0.0)
         self.v = self.w = 0.0
+
+    def end_route(self):
+        """The hub stops showing the route."""
+        self.route = []
+        self.route_active = False
+        self.path_ver += 1
+
+    def node_from_pose(self):
+        self.node = -1
+        for i, n in enumerate(self.nav["nodes"] if self.nav else []):
+            if math.dist((self.x, self.y), (n["x"], n["y"])) <= AT_MM:
+                self.node = i
+                break
 
     def command(self, text):
 
@@ -264,39 +351,53 @@ class SimRobot:
             if self.state != "IDLE":
                 self.emit(error="busy")
             elif not self.nav:
-                self.emit(error="no_map")
+                self.emit(error="no_map_and_no_trained_path")
             else:
                 goal = self.find_node(arg)
                 if goal < 0:
-                    self.emit(error="unknown_mark")
+                    self.emit(error="unknown_location")
                     return
-                start = self.node if self.node >= 0 else min(
-                    range(len(self.nav["nodes"])),
-                    key=lambda i: math.hypot(self.nav["nodes"][i]["x"] - self.x, self.nav["nodes"][i]["y"] - self.y))
-                pts = [(self.x, self.y)] if start == goal else route_points(self.nav, start, goal)
-                if pts is None:
-                    self.emit(error="no_route")
+                found = route_from_pose(self.nav, self.x, self.y, goal)
+                if isinstance(found, str):
+                    self.emit(error=found)
                     return
+                pts, length, start_dist = found
+                name = self.nav["nodes"][goal]["name"]
+                origin = self.nav["nodes"][self.node]["name"] if self.node >= 0 else ""
                 self.route, self.route_i, self.target = pts, 0, goal
+                self.route_active = True
                 self.path_ver += 1
                 self.state = "FOLLOW"
-                self.emit(event="goto", mark=self.nav["nodes"][goal]["name"], points=len(pts))
+                self.emit(event="goto", mark=name, map=1, points=len(pts), len_mm=round(length),
+                          to_path_mm=round(start_dist), **{"from": origin})
         elif cmd == "at":
+            heading = None
+            if " @" in arg:
+                arg, _, deg = arg.rpartition(" @")
+                try:
+                    heading = math.radians(float(deg))
+                except ValueError:
+                    heading = None
             i = self.find_node(arg)
             if self.state != "IDLE":
                 self.emit(error="busy")
             elif i < 0:
-                self.emit(error="unknown_mark")
+                self.emit(error="unknown_location")
             else:
                 n = self.nav["nodes"][i]
                 self.x, self.y = n["x"], n["y"]
-                if n["th"] is not None:
+                if heading is not None:
+                    self.th = heading
+                elif n["th"] is not None:
                     self.th = math.radians(n["th"])
                 self.node = i
-                self.emit(event="relocalized_manually", mark=n["name"])
+                self.emit(event="relocalized_manually", mark=n["name"], map=1,
+                          th_deg=round(math.degrees(self.th), 1),
+                          heading="given" if heading is not None else "location" if n["th"] is not None else "kept")
         elif cmd == "list":
             for i, n in enumerate(self.nav["nodes"] if self.nav else []):
-                self.emit(mark=i, name=n["name"], x=round(n["x"]), y=round(n["y"]))
+                self.emit(location=i, name=n["name"], x=round(n["x"]), y=round(n["y"]), th_deg=n["th"],
+                          scan_lines=-1, here=1 if i == self.node else 0)
         elif cmd == "status":
             self.emit(state=self.state, x=round(self.x), y=round(self.y), th_deg=round(math.degrees(self.th), 1))
         elif cmd in ("!", "stop"):
@@ -364,7 +465,8 @@ class SimRobot:
                 self.x, self.y = node["x"], node["y"]
                 self.node = self.target
                 self.state = "IDLE"
-                self.emit(event="arrived", mark=node["name"], scan_corrected=0)
+                self.end_route()
+                self.emit(event="arrived", mark=node["name"], scan_corrected=0, map=1)
             else:
                 self.v, self.w = 0.0, math.copysign(max(0.5, min(1.5, 2.0 * abs(err))), err)
 
@@ -374,6 +476,10 @@ class SimRobot:
         self.th += self.w * dt
         self.x += self.v * math.cos(self.th) * dt
         self.y += self.v * math.sin(self.th) * dt
+
+        if self.node >= 0 and self.nav and math.dist(
+                (self.x, self.y), (self.nav["nodes"][self.node]["x"], self.nav["nodes"][self.node]["y"])) > AT_MM:
+            self.node = -1
 
     # ---- link ----
 
@@ -387,17 +493,21 @@ class SimRobot:
         await self.send({
             "type": "status", "s": self.state, "x": round(self.x), "y": round(self.y), "th": round(th, 1),
             "v": round(self.v), "w": round(self.w, 2), "idx": self.route_i, "tgt": target,
+            "at": self.nav["nodes"][self.node]["name"] if self.nav and 0 <= self.node < len(self.nav["nodes"]) else "",
             "obst": 9999, "cliff": 9999, "blk": 0, "clf": 0, "fl": 1, "tof": 1, "imu": 1, "cal": 1,
-            "nm": 0, "pv": self.path_ver, "sv": 0, "ev": len(self.events), "src": "path", "rssi": -55,
+            "nm": 0, "pv": self.path_ver, "sv": 0, "ev": len(self.events),
+            "src": "nav" if self.route_active else "path", "rssi": -55,
             "nav": {"ok": 1 if self.nav else 0, "crc": self.nav_crc,
                     "nodes": len(self.nav["nodes"]) if self.nav else 0,
-                    "edges": len(self.nav["edges"]) if self.nav else 0, "grid": 1 if self.grid else 0},
+                    "edges": len(self.nav["edges"]) if self.nav else 0, "grid": 1 if self.grid else 0,
+                    "scans": 0},
             "up": int(time.monotonic() - self.started)})
 
     async def send_path(self):
         pts = self.route
         self.path_sent = self.path_ver
-        await self.send({"type": "path", "v": self.path_ver, "src": "path", "n": len(pts), "nb": 0, "marks": []})
+        await self.send({"type": "path", "v": self.path_ver, "src": "nav" if self.route_active else "path",
+                         "n": len(pts), "nb": 0, "marks": []})
         for first in range(0, len(pts), CHUNK_PTS):
             part = pts[first:first + CHUNK_PTS]
             flat = [max(-32767, min(32767, round(c / 10.0))) for p in part for c in p]
@@ -477,7 +587,6 @@ class SimRobot:
             elif up["name"] == "nav.txt":
                 try:
                     self.set_nav(data)
-                    self.node = 0 if (self.x, self.y) == (0.0, 0.0) else -1
                 except (ValueError, UnicodeDecodeError) as error:
                     print("[SIM] nav.txt refused:", error)
                     err = "bad_nav_file"

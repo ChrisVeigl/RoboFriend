@@ -1,10 +1,13 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.5.0
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.6.0
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
  * Pose    : dead reckoning (odometry distance + gyro heading) in a frame anchored at the homebase.
- * Route   : breadcrumbs (50 mm) + named marks. Replay = pure pursuit.
+ * Route   : breadcrumbs (50 mm) + named locations. Replay = pure pursuit. Two sources:
+ *           (a) the map graph drawn in the floor-plan editor (/nav.txt): "goto" finds the shortest way
+ *               over the paths, starting wherever the robot stands near a path
+ *           (b) a route taught by driving it once ("teach"), used for names the map does not know
  * ToF     : (1) floor plane is fitted with RANSAC at start-up -> sensor height/tilt known
  *           (2) obstacles   = points above the floor inside the robot corridor -> stop and wait
  *           (3) drop-offs   = floor rays that miss the floor (stairs, platform edge) -> stop
@@ -53,7 +56,7 @@
 #endif
 #include "soc/gpio_struct.h"
 
-#define VERSION "0.5.0"
+#define VERSION "0.6.0"
 
 // ============================================================================
 // CONFIGURATION
@@ -191,6 +194,8 @@
 #define REJOIN_WINDOW_PTS       80     // path points ahead that may be rejoined (4 m)
 #define REJOIN_MAX_DIST_MM      2000.0f
 #define FOLLOW_MAX_DEVIATION_MM 600.0f // abort if the robot is this far off the path (not rejoining)
+#define NAV_SNAP_MM             800.0f // map routes: the robot may be this far from the nearest path
+#define NAV_AT_MM               200.0f // the robot counts as standing on a map location within this distance
 
 // ---- Scan-based pose correction at marks ----
 #define DEF_SCAN_AT_MARKS       true       // sweep + store wall lines whenever a mark is placed
@@ -224,7 +229,7 @@
 // ============================================================================
 
 struct Pose { float x, y, th; };                       // mm, mm, rad (th unwrapped)
-struct Pt   { float x, y; };
+typedef NavPt Pt;                                      // mm (same type as the map graph uses)
 struct Line { float th, rho, len; uint16_t n; };       // n.x = rho (relative to the scan centre), rho >= 0
 struct Mark {
   char     name[NAV_MAX_NAME_BYTES + 1];
@@ -244,6 +249,20 @@ struct PathData {
   Mark     marks[MAX_MARKS];
 };
 #define PATH_MAGIC 0x50415449
+
+// Where the robot is going: a location of the map graph or a mark of the taught route
+struct Goal { char name[NAV_MAX_NAME_BYTES + 1]; float x, y, th; bool hasTh; int node; };
+
+// Wall scan of a map location (/navscan.bin). It belongs to the location with this name at this place:
+// after the location was moved or renamed in the editor, the scan is dropped.
+struct NavScan {
+  char     name[NAV_MAX_NAME_BYTES + 1];               // "" = no scan stored
+  float    nx, ny;                                     // the location when the scan was taken
+  float    cx, cy;                                     // scan centre
+  uint8_t  nLines;
+  Line     lines[MAX_LINES];
+};
+#define NAVSCAN_MAGIC 0x4E534331
 
 struct Params {
   uint32_t magic;
@@ -386,6 +405,17 @@ static bool     navLoaded = false;
 static uint32_t navCrc = 0;                  // CRC32 of /nav.txt: the hub compares it with its export
 static uint32_t navGridBytes = 0;            // size of /grid.bin, 0 = none
 static volatile bool g_navReloadReq = false;
+static NavScan  navScans[NAV_MAX_NODES];     // wall scans of the map locations (index = node)
+
+// The route the follower drives: the taught route (path.pts) or a route over the map graph (mapRoute)
+static Pt*      mapRoute = (Pt*)calloc(MAX_POINTS, sizeof(Pt));   // on the heap, see scanPts
+static Pt*      route = nullptr;
+static int      routeN = 0;
+static Goal     goal = {"", 0, 0, 0, false, -1};
+static bool     navOnMap = false;            // the current / last goto used the map graph
+static bool     mapRouteShown = false;       // a map route is in progress: the hub gets it instead of the taught route
+static bool     curIdxStale = false;         // curIdx no longer says where the robot is on the taught route
+static int      navAt = -1;                  // map location the robot stands on, -1 = somewhere else
 
 // Hand-over between the link task and the control loop (the link task never runs control logic)
 static volatile int  g_busyDepth = 0;
@@ -1424,24 +1454,26 @@ static bool computeCorrection(const Line* live, int nLive, const Line* st, int n
   return true;
 }
 
-// Sweep at the current position and store the extracted lines in the mark
-static bool scanIntoMark(Mark& mk) {
-  mk.cx = pose.x;
-  mk.cy = pose.y;
-  mk.nLines = 0;
+// Sweep at the current position and store the extracted lines (name: for the event, JSON-safe)
+static bool scanStore(const char* name, float& cx, float& cy, uint8_t& nLines, Line* lines) {
+  cx = pose.x;
+  cy = pose.y;
+  nLines = 0;
   State prev = state;
   state = ST_SCAN;
   bool ok = tickWait(400) && scanSweep();
   state = prev;
   if (!ok) return false;
-  mk.nLines = extractLines(scanPts, scanN, mk.cx, mk.cy, mk.lines, MAX_LINES);
-  emit("{\"event\":\"scan_stored\",\"mark\":\"%s\",\"points\":%d,\"lines\":%u}", mk.name, scanN, mk.nLines);
+  nLines = extractLines(scanPts, scanN, cx, cy, lines, MAX_LINES);
+  emit("{\"event\":\"scan_stored\",\"mark\":\"%s\",\"points\":%d,\"lines\":%u}", name, scanN, nLines);
   return true;
 }
 
-// Replay: sweep, extract, match, correct. Returns 1 = corrected, 0 = failed, -1 = aborted
-static int relocalizeAtMark(int mi) {
-  Mark& mk = path.marks[mi];
+static bool scanIntoMark(Mark& mk) { return scanStore(mk.name, mk.cx, mk.cy, mk.nLines, mk.lines); }
+
+// Replay: sweep, extract, match with the stored lines, correct the pose.
+// Returns 1 = corrected, 0 = failed, -1 = aborted
+static int relocalize(const char* name, float cx, float cy, const Line* stored, int nStored) {
   State prev = state;
   state = ST_SCAN;
   bool ok = tickWait(400) && scanSweep();
@@ -1449,12 +1481,12 @@ static int relocalizeAtMark(int mi) {
   if (!ok) return -1;
 
   Line live[MAX_LINES];
-  int nl = extractLines(scanPts, scanN, mk.cx, mk.cy, live, MAX_LINES);
+  int nl = extractLines(scanPts, scanN, cx, cy, live, MAX_LINES);
   float dth = 0, tx = 0, ty = 0, rms = 0;
   int nm = 0;
-  if (nl == 0 || !computeCorrection(live, nl, mk.lines, mk.nLines, dth, tx, ty, nm, rms)) {
-    emit("{\"event\":\"relocalize_failed\",\"reason\":\"no_matching_lines\",\"live_lines\":%d,\"stored_lines\":%u}",
-         nl, mk.nLines);
+  if (nl == 0 || !computeCorrection(live, nl, stored, nStored, dth, tx, ty, nm, rms)) {
+    emit("{\"event\":\"relocalize_failed\",\"reason\":\"no_matching_lines\",\"live_lines\":%d,\"stored_lines\":%d}",
+         nl, nStored);
     return 0;
   }
   if (fabsf(dth) > CORR_MAX_ROT_RAD || hyp(tx, ty) > CORR_MAX_TRANS_MM || rms > CORR_MAX_RMS_MM) {
@@ -1464,10 +1496,10 @@ static int relocalizeAtMark(int mi) {
   }
 
   float cs = cosf(dth), sn = sinf(dth);
-  float dx = pose.x - mk.cx, dy = pose.y - mk.cy;
-  setPose(mk.cx + cs * dx - sn * dy + tx, mk.cy + sn * dx + cs * dy + ty, pose.th + dth);
+  float dx = pose.x - cx, dy = pose.y - cy;
+  setPose(cx + cs * dx - sn * dy + tx, cy + sn * dx + cs * dy + ty, pose.th + dth);
   emit("{\"event\":\"relocalized\",\"mark\":\"%s\",\"dth_deg\":%.1f,\"tx\":%.0f,\"ty\":%.0f,\"rms_mm\":%.0f,\"matches\":%d}",
-       mk.name, dth * RAD_TO_DEG, tx, ty, rms, nm);
+       name, dth * RAD_TO_DEG, tx, ty, rms, nm);
   return 1;
 }
 
@@ -1569,13 +1601,17 @@ static int loadPath() {
   return rc;
 }
 
+static void loadNavScans();
+static void navAtFromPose();
+static int  navScanCount();
+
 // Loads /nav.txt (the map graph from the floor-plan editor) and notes whether /grid.bin exists
 static void loadNavFiles(bool announce) {
   navLoaded = false;
   navCrc = 0;
   navGridBytes = (uint32_t)blobSize("/grid.bin");
   size_t n = blobSize("/nav.txt");
-  if (n == 0 || n > 32 * 1024) { navInit(nav); return; }
+  if (n == 0 || n > 32 * 1024) { navInit(nav); loadNavScans(); navAtFromPose(); return; }
   uint8_t* buf = (uint8_t*)malloc(n);
   if (!buf) { emit("{\"error\":\"nav_out_of_memory\"}"); return; }
   if (loadBlob("/nav.txt", buf, n)) {
@@ -1599,9 +1635,92 @@ static void loadNavFiles(bool announce) {
                          nav.error ? nav.error : "?", nav.errorLine);
   }
   free(buf);
+  loadNavScans();
+  navAtFromPose();
   if (navLoaded && announce)
-    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"crc\":%lu}",
-         nav.nNodes, nav.nEdges, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc);
+    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"crc\":%lu,\"scans\":%d}",
+         nav.nNodes, nav.nEdges, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc, navScanCount());
+}
+
+// A location name inside a JSON string (names from the editor may contain quotes or backslashes)
+static const char* jsonName(char* out, size_t size, const char* in) {
+  size_t n = 0;
+  for (; *in && n + 3 < size; ++in) {
+    unsigned char c = (unsigned char)*in;
+    if (c == '"' || c == '\\') out[n++] = '\\';
+    out[n++] = c < 0x20 ? ' ' : (char)c;
+  }
+  out[n] = 0;
+  return out;
+}
+#define NAME_JSON_LEN (2 * NAV_MAX_NAME_BYTES + 4)
+
+// Map location the robot stands on (-1 = none), from the pose
+static void navAtFromPose() {
+  navAt = -1;
+  if (!navLoaded) return;
+  float d = 0;
+  int n = navNearestNode(nav, pose.x, pose.y, &d);
+  if (n >= 0 && d <= NAV_AT_MM) navAt = n;
+}
+
+static int navScanCount() {
+  int c = 0;
+  for (int i = 0; i < NAV_MAX_NODES; i++) if (navScans[i].name[0]) c++;
+  return c;
+}
+
+static void saveNavScans() {
+  int cnt = navScanCount();
+  if (!cnt) { LittleFS.remove("/navscan.bin"); return; }
+  size_t n = 8 + (size_t)cnt * sizeof(NavScan);
+  uint8_t* buf = (uint8_t*)malloc(n);
+  if (!buf) { emit("{\"error\":\"navscan_out_of_memory\"}"); return; }
+  uint32_t head[2] = {NAVSCAN_MAGIC, (uint32_t)cnt};
+  memcpy(buf, head, 8);
+  size_t o = 8;
+  for (int i = 0; i < NAV_MAX_NODES; i++)
+    if (navScans[i].name[0]) { memcpy(buf + o, &navScans[i], sizeof(NavScan)); o += sizeof(NavScan); }
+  if (!saveBlob("/navscan.bin", buf, n)) emit("{\"error\":\"navscan_save_failed\"}");
+  free(buf);
+}
+
+// Stored scans are kept for the locations that still have the same name at the same place
+static void loadNavScans() {
+  memset(navScans, 0, sizeof(navScans));
+  if (!navLoaded) return;
+  size_t n = blobSize("/navscan.bin");
+  if (n < 8 + sizeof(NavScan) || (n - 8) % sizeof(NavScan) || n > 8 + NAV_MAX_NODES * sizeof(NavScan)) return;
+  uint8_t* buf = (uint8_t*)malloc(n);
+  if (!buf) return;
+  uint32_t head[2] = {0, 0};
+  if (loadBlob("/navscan.bin", buf, n)) memcpy(head, buf, 8);
+  if (head[0] == NAVSCAN_MAGIC && head[1] == (n - 8) / sizeof(NavScan)) {
+    for (uint32_t k = 0; k < head[1]; k++) {
+      NavScan sc;
+      memcpy(&sc, buf + 8 + k * sizeof(NavScan), sizeof(NavScan));
+      sc.name[NAV_MAX_NAME_BYTES] = 0;
+      if (sc.nLines > MAX_LINES) continue;
+      for (int i = 0; i < nav.nNodes; i++)
+        if (!strcmp(nav.nodes[i].name, sc.name) && fabsf(nav.nodes[i].x - sc.nx) < 2.0f &&
+            fabsf(nav.nodes[i].y - sc.ny) < 2.0f) { navScans[i] = sc; break; }
+    }
+  }
+  free(buf);
+}
+
+// Sweep where the robot stands and store the walls for map location `node`
+static bool navScanHere(int node) {
+  NavScan sc;
+  memset(&sc, 0, sizeof(sc));
+  char nm[NAME_JSON_LEN];
+  if (!scanStore(jsonName(nm, sizeof(nm), nav.nodes[node].name), sc.cx, sc.cy, sc.nLines, sc.lines)) return false;
+  strncpy(sc.name, nav.nodes[node].name, NAV_MAX_NAME_BYTES);
+  sc.nx = nav.nodes[node].x;
+  sc.ny = nav.nodes[node].y;
+  navScans[node] = sc;
+  saveNavScans();
+  return true;
 }
 
 static int findMark(const char* s) {
@@ -1628,6 +1747,7 @@ static void abortAll(const char* why) {
   autoResumeAt = 0;
   if (state != ST_IDLE) emit("{\"event\":\"aborted\",\"reason\":\"%s\"}", why);
   if (state == ST_TEACH) pathVer++;
+  if (mapRouteShown) { mapRouteShown = false; pathVer++; }   // the hub shows the taught route again
   state = ST_IDLE;
 }
 
@@ -1646,10 +1766,10 @@ static void resumeNavigation() {
   float bestD2 = 1e18f;
   for (int k = -REJOIN_BACK_PTS; k <= REJOIN_WINDOW_PTS; k++) {
     int idx = curIdx + navDir * k;
-    if (idx < 0 || idx >= (int)path.nPts) continue;
+    if (idx < 0 || idx >= routeN) continue;
     if (navDir > 0 && idx > navTarget) continue;
     if (navDir < 0 && idx < navTarget) continue;
-    float d2 = dist2(pose.x, pose.y, path.pts[idx].x, path.pts[idx].y);
+    float d2 = dist2(pose.x, pose.y, route[idx].x, route[idx].y);
     if (d2 < bestD2) { bestD2 = d2; best = idx; }
   }
   float dist = sqrtf(bestD2);
@@ -1719,36 +1839,65 @@ static void teachTick() {
   }
 }
 
+static bool navScanHere(int node);
+
 static void finishArrival() {
   setBody(0, 0);
   curIdx = navTarget;
-  const Mark& m = path.marks[navMark];
+  char nm[NAME_JSON_LEN];
+  jsonName(nm, sizeof(nm), goal.name);
+
+  // Stored wall scan of the goal: of the map location or of the taught mark
+  const Line* st = nullptr;
+  int nSt = 0;
+  float cx = 0, cy = 0;
+  bool known = true;                                     // a scan was stored before (even one without walls)
+  if (navOnMap) {
+    const NavScan& sc = navScans[goal.node];
+    known = sc.name[0] != 0;
+    if (known) { st = sc.lines; nSt = sc.nLines; cx = sc.cx; cy = sc.cy; }
+  } else {
+    const Mark& m = path.marks[navMark];
+    st = m.lines; nSt = m.nLines; cx = m.cx; cy = m.cy;
+  }
 
   // Scan-based pose correction (once per goto)
-  if (!arrivalScanned && SCAN_AT_ARRIVAL && tofAvailable && m.nLines > 0) {
+  if (!arrivalScanned && SCAN_AT_ARRIVAL && tofAvailable && nSt > 0) {
     arrivalScanned = true;
-    int rc = relocalizeAtMark(navMark);
+    int rc = relocalize(nm, cx, cy, st, nSt);
     if (rc < 0) { abortAll("scan_aborted"); return; }
     if (rc == 1) {
       arrivalCorrected = true;
-      float d = hyp(pose.x - m.x, pose.y - m.y);
-      if (d > ARRIVE_REFINE_MM && d < 400.0f) {          // the correction showed we are off the mark
+      float d = hyp(pose.x - goal.x, pose.y - goal.y);
+      if (d > ARRIVE_REFINE_MM && d < 400.0f) {          // the correction showed we are off the goal
         rotating = false;
         state = ST_FOLLOW;
         emit("{\"event\":\"refine_approach\",\"dist_mm\":%.0f}", d);
         return;
       }
-      if (fabsf(wrapPi(m.th - pose.th)) > ALIGN_TOL_RAD) { state = ST_ALIGN; return; }
+      if (goal.hasTh && fabsf(wrapPi(goal.th - pose.th)) > ALIGN_TOL_RAD) { state = ST_ALIGN; return; }
     }
   }
 
-  if (!arrivalCorrected && SNAP_POSE_TO_MARK) setPose(m.x, m.y, pose.th + wrapPi(m.th - pose.th));
+  if (!arrivalCorrected && SNAP_POSE_TO_MARK)
+    setPose(goal.x, goal.y, goal.hasTh ? pose.th + wrapPi(goal.th - pose.th) : pose.th);
+
+  // First visit of a map location: remember what the walls look like from here
+  if (navOnMap && !known && !arrivalScanned && SCAN_AT_MARKS && tofAvailable) {
+    arrivalScanned = true;
+    if (!navScanHere(goal.node)) { abortAll("scan_aborted"); return; }
+  }
+
   state = ST_IDLE;
-  emit("{\"event\":\"arrived\",\"mark\":\"%s\",\"scan_corrected\":%d}", m.name, arrivalCorrected ? 1 : 0);
+  if (navOnMap) navAt = goal.node;
+  if (mapRouteShown) { mapRouteShown = false; pathVer++; }
+  emit("{\"event\":\"arrived\",\"mark\":\"%s\",\"scan_corrected\":%d,\"map\":%d}", nm, arrivalCorrected ? 1 : 0,
+       navOnMap ? 1 : 0);
 }
 
 static void alignTick() {
-  float err = wrapPi(path.marks[navMark].th - pose.th);
+  if (!goal.hasTh) { finishArrival(); return; }          // a location without a heading: stay as we are
+  float err = wrapPi(goal.th - pose.th);
   if (fabsf(err) < ALIGN_TOL_RAD) { finishArrival(); return; }
   float w = constrain(ROT_KP * err, -ROT_MAX_W, ROT_MAX_W);
   if (fabsf(w) < ROT_MIN_W) w = (err > 0 ? 1.0f : -1.0f) * ROT_MIN_W;
@@ -1762,26 +1911,26 @@ static void followTick() {
   for (;;) {
     int n = curIdx + navDir;
     if ((navDir > 0 && n > t) || (navDir < 0 && n < t)) break;
-    if (dist2(pose.x, pose.y, path.pts[n].x, path.pts[n].y) <
-        dist2(pose.x, pose.y, path.pts[curIdx].x, path.pts[curIdx].y)) curIdx = n;
+    if (dist2(pose.x, pose.y, route[n].x, route[n].y) <
+        dist2(pose.x, pose.y, route[curIdx].x, route[curIdx].y)) curIdx = n;
     else break;
   }
 
   obstacleUpdate(fmaxf(rampV, 0.0f));
 
   // Path deviation supervision
-  float dDev = hyp(pose.x - path.pts[curIdx].x, pose.y - path.pts[curIdx].y);
+  float dDev = hyp(pose.x - route[curIdx].x, pose.y - route[curIdx].y);
   if (rejoining && dDev < 150.0f) { rejoining = false; emit("{\"event\":\"back_on_path\"}"); }
   if (!rejoining && dDev > FOLLOW_MAX_DEVIATION_MM) { abortAll("off_path"); return; }
 
-  float dGoal = hyp(pose.x - path.pts[t].x, pose.y - path.pts[t].y);
+  float dGoal = hyp(pose.x - route[t].x, pose.y - route[t].y);
 
   // Look-ahead target
   float L = constrain(LOOKAHEAD_MIN_MM + LOOKAHEAD_GAIN * fabsf(rampV), LOOKAHEAD_MIN_MM, LOOKAHEAD_MAX_MM);
   int j = curIdx;
-  while (j != t && hyp(pose.x - path.pts[j].x, pose.y - path.pts[j].y) < L) j += navDir;
+  while (j != t && hyp(pose.x - route[j].x, pose.y - route[j].y) < L) j += navDir;
 
-  float dx = path.pts[j].x - pose.x, dy = path.pts[j].y - pose.y;
+  float dx = route[j].x - pose.x, dy = route[j].y - pose.y;
   float c = cosf(pose.th), s = sinf(pose.th);
   float lx = c * dx + s * dy;
   float ly = -s * dx + c * dy;
@@ -1840,6 +1989,7 @@ static void runState() {
     case ST_MANUAL:   manualTick();   break;
     default: break;
   }
+  if (navAt >= 0 && (!navLoaded || hyp(pose.x - nav.nodes[navAt].x, pose.y - nav.nodes[navAt].y) > NAV_AT_MM)) navAt = -1;
   if (stalled) {
     stalled = false;
     if (state == ST_TEACH || state == ST_OVERRIDE || state == ST_MANUAL) { teleV = teleW = 0; emit("{\"event\":\"stalled\"}"); }
@@ -2026,9 +2176,11 @@ static void printHelp() {
   Serial.println(F("  retrain              additional run, averaged into the existing path"));
   Serial.println(F("  mark [name]          store the current pose as a named location (teach mode)"));
   Serial.println(F("  save / cancel        finish or discard the training run"));
-  Serial.println(F("  goto <name|id>       drive to a stored location"));
+  Serial.println(F("  goto <name|id>       drive to a location of the map (or, if the map does not know it, of the taught route)"));
   Serial.println(F("  resume               (override) rejoin the path and continue"));
-  Serial.println(F("  at <name|id>         tell the robot it is standing at that location"));
+  Serial.println(F("  at <name|id> [@deg]  tell the robot it is standing at that location (optional heading in degrees)"));
+  Serial.println(F("  list                 locations of the map and marks of the taught route"));
+  Serial.println(F("  navscan [clear]      store the walls around the map location the robot stands on / forget all scans"));
   Serial.println(F("  clear                delete the stored path"));
   Serial.println(F("  !                    emergency stop / abort (any time)"));
   Serial.println(F("Keys (single keypress) in teach mode AND while driving a route:"));
@@ -2045,7 +2197,15 @@ static void printStatus() {
 }
 
 static void printMarks() {
-  if (!path.nMarks) { emit("{\"marks\":[]}"); return; }
+  for (int i = 0; navLoaded && i < nav.nNodes; i++) {
+    const NavNode& nd = nav.nodes[i];
+    char nm[NAME_JSON_LEN], th[16] = "null";
+    if (nd.hasTh) snprintf(th, sizeof(th), "%.1f", nd.th * RAD_TO_DEG);
+    emit("{\"location\":%d,\"name\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th_deg\":%s,\"scan_lines\":%d,\"here\":%d}",
+         i, jsonName(nm, sizeof(nm), nd.name), nd.x, nd.y, th, navScans[i].name[0] ? navScans[i].nLines : -1,
+         navAt == i ? 1 : 0);
+  }
+  if (!path.nMarks) { if (!navLoaded) emit("{\"marks\":[]}"); return; }
   for (int i = 0; i < path.nMarks; i++) {
     const Mark& m = path.marks[i];
     emit("{\"mark\":%d,\"name\":\"%s\",\"idx\":%u,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,\"scan_lines\":%u}",
@@ -2093,6 +2253,7 @@ static void startTeach(bool merge) {
   memset(&rec, 0, sizeof(rec));
   recMerge = merge;
   setPose(0, 0, 0);                     // frame anchored at the homebase
+  navAtFromPose();
   recAppend(0, 0);
   recMark("home");
   teleV = teleW = 0;
@@ -2169,33 +2330,147 @@ static void teachSave() {
   int last = path.nMarks - 1;
   curIdx = path.marks[last].idx;
   setPose(path.marks[last].x, path.marks[last].y, pose.th + wrapPi(path.marks[last].th - pose.th));
+  curIdxStale = false;
+  navAtFromPose();
   state = ST_IDLE;
   emit("{\"event\":\"saved\",\"points\":%u,\"marks\":%u,\"runs\":%u}", path.nPts, path.nMarks, path.runs);
 }
 
-static void startGoto(const char* arg) {
-  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
-  if (path.nMarks < 2) { emit("{\"error\":\"no_trained_path\"}"); return; }
-  if (!P.calibrated) { emit("{\"error\":\"run_cal_first\"}"); return; }
-  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
-  int m = findMark(arg);
-  if (m < 0) { emit("{\"error\":\"unknown_mark\"}"); return; }
-
-  curIdx = constrain(curIdx, 0, (int)path.nPts - 1);
-  navMark = m;
-  navTarget = path.marks[m].idx;
-  navDir = (navTarget > curIdx) - (navTarget < curIdx);
+static void beginRoute() {
   rotating = false;
   waitingPrinted = false;
-  rejoining = false;
   arrivalScanned = false;
   arrivalCorrected = false;
   stalled = false;
   debounceReset(dbObst);
   debounceReset(dbCliff);
+}
+
+// goto over the map graph, from wherever the robot stands near a path
+static void startGotoMap(int node) {
+  char nm[NAME_JSON_LEN], from[NAME_JSON_LEN] = "";
+  jsonName(nm, sizeof(nm), nav.nodes[node].name);
+  float len = 0, startDist = 0;
+  int n = navRouteFromPose(nav, pose.x, pose.y, node, mapRoute, MAX_POINTS, PATH_SPACING_MM, NAV_SNAP_MM,
+                           &len, &startDist);
+  if (n < 1) {
+    if (n == -4)      emit("{\"error\":\"not_near_a_path\",\"hint\":\"drive the robot onto a path, or tell it where it is: at <name>\"}");
+    else if (n == -3) emit("{\"error\":\"route_too_long\",\"mark\":\"%s\"}", nm);
+    else              emit("{\"error\":\"no_route\",\"mark\":\"%s\"}", nm);
+    return;
+  }
+  if (navAt >= 0) jsonName(from, sizeof(from), nav.nodes[navAt].name);
+  const NavNode& nd = nav.nodes[node];
+  memset(&goal, 0, sizeof(goal));
+  strncpy(goal.name, nd.name, NAV_MAX_NAME_BYTES);
+  goal.x = nd.x; goal.y = nd.y; goal.th = nd.th; goal.hasTh = nd.hasTh; goal.node = node;
+  route = mapRoute;
+  routeN = n;
+  navOnMap = true;
+  curIdxStale = true;
+  curIdx = 0;
+  navTarget = n - 1;
+  navDir = n > 1 ? 1 : 0;
+  navMark = -1;
+  beginRoute();
+  rejoining = startDist > 150.0f;                         // not on the path yet: drive to it first
+  mapRouteShown = true;
+  pathVer++;
+  state = ST_FOLLOW;
+  emit("{\"event\":\"goto\",\"mark\":\"%s\",\"map\":1,\"from\":\"%s\",\"points\":%d,\"len_mm\":%.0f,\"to_path_mm\":%.0f}",
+       nm, from, n, len, startDist);
+}
+
+static void startGoto(const char* arg) {
+  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
+  if (!P.calibrated) { emit("{\"error\":\"run_cal_first\"}"); return; }
+  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
+
+  // Locations of the map come first; a taught route serves the names the map does not know
+  int node = (navLoaded && arg) ? navFindNode(nav, arg) : -1;
+  if (node >= 0) { startGotoMap(node); return; }
+
+  int m = findMark(arg);
+  if (m < 0 || path.nMarks < 2) {
+    emit(navLoaded ? "{\"error\":\"unknown_location\"}" : path.nMarks < 2 ? "{\"error\":\"no_map_and_no_trained_path\"}"
+                                                                          : "{\"error\":\"unknown_mark\"}");
+    return;
+  }
+
+  route = path.pts;
+  routeN = path.nPts;
+  navOnMap = false;
+  if (curIdxStale) {                                      // the robot drove a map route in between
+    float best = 1e18f;
+    for (int i = 0; i < (int)path.nPts; i++) {
+      float d2 = dist2(pose.x, pose.y, path.pts[i].x, path.pts[i].y);
+      if (d2 < best) { best = d2; curIdx = i; }
+    }
+    curIdxStale = false;
+  }
+  curIdx = constrain(curIdx, 0, (int)path.nPts - 1);
+  navMark = m;
+  const Mark& mk = path.marks[m];
+  memset(&goal, 0, sizeof(goal));
+  strncpy(goal.name, mk.name, NAV_MAX_NAME_BYTES);
+  goal.x = mk.x; goal.y = mk.y; goal.th = mk.th; goal.hasTh = true; goal.node = -1;
+  navTarget = mk.idx;
+  navDir = (navTarget > curIdx) - (navTarget < curIdx);
+  beginRoute();
+  rejoining = false;
   state = (navDir == 0) ? ST_ALIGN : ST_FOLLOW;
-  emit("{\"event\":\"goto\",\"mark\":\"%s\",\"from_idx\":%d,\"to_idx\":%d,\"dir\":%d}",
-       path.marks[m].name, curIdx, navTarget, navDir);
+  emit("{\"event\":\"goto\",\"mark\":\"%s\",\"map\":0,\"from_idx\":%d,\"to_idx\":%d,\"dir\":%d}",
+       mk.name, curIdx, navTarget, navDir);
+}
+
+// at <name> [@<heading deg>]: the robot stands on that location
+static void cmdAt(char* arg) {
+  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
+  bool hasTh = false;
+  float th = 0;
+  if (arg) {
+    char* at = strrchr(arg, '@');
+    if (at && at > arg && at[-1] == ' ') {
+      hasTh = true;
+      th = (float)atof(at + 1) * DEG_TO_RAD;
+      at--;
+      while (at > arg && at[-1] == ' ') at--;
+      *at = 0;
+    }
+  }
+  int node = (navLoaded && arg) ? navFindNode(nav, arg) : -1;
+  if (node >= 0) {
+    const NavNode& nd = nav.nodes[node];
+    char nm[NAME_JSON_LEN];
+    setPose(nd.x, nd.y, hasTh ? th : nd.hasTh ? nd.th : pose.th);
+    navAt = node;
+    curIdxStale = true;
+    emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":1,\"th_deg\":%.1f,\"heading\":\"%s\"}",
+         jsonName(nm, sizeof(nm), nd.name), wrapPi(pose.th) * RAD_TO_DEG,
+         hasTh ? "given" : nd.hasTh ? "location" : "kept");
+    return;
+  }
+  int m = findMark(arg);
+  if (m < 0) { emit(navLoaded ? "{\"error\":\"unknown_location\"}" : "{\"error\":\"unknown_mark\"}"); return; }
+  setPose(path.marks[m].x, path.marks[m].y, hasTh ? th : path.marks[m].th);
+  curIdx = path.marks[m].idx;
+  curIdxStale = false;
+  navAtFromPose();
+  emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":0}", path.marks[m].name);
+}
+
+// navscan: sweep and store the walls for the map location the robot stands on; navscan clear: forget all
+static void cmdNavScan(const char* arg) {
+  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
+  if (arg && !strcasecmp(arg, "clear")) {
+    memset(navScans, 0, sizeof(navScans));
+    saveNavScans();
+    emit("{\"event\":\"navscans_cleared\"}");
+    return;
+  }
+  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
+  if (navAt < 0) { emit("{\"error\":\"not_at_a_location\",\"hint\":\"goto a location or use: at <name>\"}"); return; }
+  if (!navScanHere(navAt)) abortAll("scan_aborted");
 }
 
 static void teleKey(char ch) {
@@ -2269,22 +2544,15 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "cancel"))  { if (state == ST_TEACH) abortAll("cancelled"); else emit("{\"error\":\"not_in_teach_mode\"}"); }
   else if (!strcmp(line, "goto"))    startGoto(arg);
   else if (!strcmp(line, "resume"))  { if (state == ST_OVERRIDE) resumeNavigation(); else emit("{\"error\":\"not_in_override\"}"); }
-  else if (!strcmp(line, "at")) {
-    int m = findMark(arg);
-    if (!idle) emit("{\"error\":\"busy\"}");
-    else if (m < 0) emit("{\"error\":\"unknown_mark\"}");
-    else {
-      setPose(path.marks[m].x, path.marks[m].y, path.marks[m].th);
-      curIdx = path.marks[m].idx;
-      emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\"}", path.marks[m].name);
-    }
-  }
+  else if (!strcmp(line, "at"))      cmdAt(arg);
+  else if (!strcmp(line, "navscan")) cmdNavScan(arg);
   else if (!strcmp(line, "clear")) {
     if (!idle) emit("{\"error\":\"busy\"}");
     else {
       memset(&path, 0, sizeof(path));
       LittleFS.remove("/path.bin");
       curIdx = 0;
+      curIdxStale = false;
       pathVer++;
       emit("{\"event\":\"path_cleared\"}");
     }
@@ -2446,23 +2714,23 @@ static void sendHello() {
 }
 
 static void sendStatus() {
-  bool navTgt = (state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE) &&
-                navMark >= 0 && navMark < path.nMarks;
-  char tg[NAV_MAX_NAME_BYTES + 1] = "";
-  if (navTgt) safeName(tg, path.marks[navMark].name);
-  char b[640];
+  bool navTgt = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || (state == ST_SCAN && mapRouteShown);
+  char tg[NAME_JSON_LEN] = "", at[NAME_JSON_LEN] = "";
+  if (navTgt) jsonName(tg, sizeof(tg), goal.name);
+  if (navLoaded && navAt >= 0 && navAt < nav.nNodes) jsonName(at, sizeof(at), nav.nodes[navAt].name);
+  char b[760];
   snprintf(b, sizeof(b),
     "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
-    "\"tgt\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
+    "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
     "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
-    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d},\"up\":%lu}",
-    STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg,
+    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"scans\":%d},\"up\":%lu}",
+    STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
     fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, path.nMarks,
     (unsigned long)pathVer, (unsigned long)scanVer, (unsigned long)evSeq,
-    state == ST_TEACH ? "rec" : "path", WiFi.RSSI(),
+    state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
-    navGridBytes > 0 ? 1 : 0, (unsigned long)(millis() / 1000));
+    navGridBytes > 0 ? 1 : 0, navScanCount(), (unsigned long)(millis() / 1000));
   linkSendC(b);
 }
 
@@ -2484,9 +2752,19 @@ static void sendPts(const char* tag, const Pt* p, int n, int first) {
   }
 }
 
-// Header with the marks, then the points: the route (or the recording), then the stored route as "base"
+// Header with the marks, then the points: the route (or the recording), then the stored route as "base".
+// While the robot drives over the map graph, the hub gets that route instead (src "nav", no marks).
 static void sendPath() {
   uint32_t ver = pathVer;
+  if (mapRouteShown) {
+    int n = routeN; if (n > MAX_POINTS) n = MAX_POINTS;
+    char b[96];
+    snprintf(b, sizeof(b), "{\"type\":\"path\",\"v\":%lu,\"src\":\"nav\",\"n\":%d,\"nb\":0,\"marks\":[]}", (unsigned long)ver, n);
+    linkSendC(b);
+    sendPts("PATH", mapRoute, n, 0);
+    pathSent = ver;
+    return;
+  }
   bool useRec = (state == ST_TEACH);
   const PathData& pd = useRec ? rec : path;
   int n = pd.nPts;    if (n > MAX_POINTS) n = MAX_POINTS;
@@ -2864,7 +3142,7 @@ void setup() {
   emit("{\"status\":\"booting\",\"v\":\"%s\"}", VERSION);
 
   if (!LittleFS.begin(true)) emit("{\"error\":\"littlefs_failed\"}");
-  if (!scanPts || !cumBuf) {
+  if (!scanPts || !cumBuf || !mapRoute) {
     emit("{\"error\":\"out_of_memory\",\"note\":\"halted\"}");
     for (;;) delay(1000);
   }
@@ -2935,6 +3213,7 @@ void setup() {
   linkBegin();                                        // WiFi + link to the voice assistant (does not wait)
 
   setPose(0, 0, 0);
+  navAtFromPose();                                    // the robot starts on the homebase
   lastTicks[0] = ticks(0);
   lastTicks[1] = ticks(1);
   curIdx = 0;

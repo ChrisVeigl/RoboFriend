@@ -14,6 +14,7 @@
 //   if (!navFinish(g)) -> g.error / g.errorLine
 //   int n = navRoute(g, navFindNode(g, "home"), navFindNode(g, "Kitchen"), pts, MAX_POINTS, 50.0f, &len);
 //   -> pts[0..n-1] is a breadcrumb chain (50 mm spacing) for the existing pure-pursuit follower.
+//   navRouteFromPose() does the same for a robot standing anywhere near a path (this is what the firmware uses).
 //
 // No dynamic memory, no Arduino dependency (also builds on the host: see navtest.cpp).
 // RAM: about 10 KB for the graph with the limits in nav_limits.h.
@@ -209,42 +210,139 @@ static int navRouteNodes(const NavGraph& g, int from, int to, uint8_t* nodesOut,
   return cnt + 1;                                                 // number of nodes on the route
 }
 
-static int navRoute(const NavGraph& g, int from, int to, NavPt* out, int maxOut, float spacing, float* lenOut) {
-  uint8_t nodes[NAV_MAX_NODES + 1]; int8_t edges[NAV_MAX_NODES]; int8_t dirs[NAV_MAX_NODES];
-  int nn = navRouteNodes(g, from, to, nodes, edges, dirs, NAV_MAX_NODES + 1);
-  if (nn < 0) return nn;
-  int n = 0; float total = 0, carry = 0;                          // carry: distance since the last breadcrumb
-  if (maxOut < 1) return -3;
-  out[n++] = {g.nodes[from].x, g.nodes[from].y};
-  NavPt last = out[0];
-  for (int k = 0; k < nn - 1; k++) {
+// Breadcrumb writer: joins straight pieces into one chain with `spacing` mm between the points.
+struct NavCrumbs { NavPt* out; int n, maxOut; float spacing, carry, total; NavPt last; bool full; };
+
+static inline void navCrumbStart(NavCrumbs& c, NavPt* out, int maxOut, float spacing, NavPt first) {
+  c.out = out; c.n = 0; c.maxOut = maxOut; c.spacing = spacing; c.carry = 0; c.total = 0; c.last = first;
+  c.full = maxOut < 1;
+  if (!c.full) c.out[c.n++] = first;
+}
+
+static inline void navCrumbLine(NavCrumbs& c, NavPt p, NavPt q) {
+  float L = hypotf(q.x - p.x, q.y - p.y);
+  if (L < 1e-3f || c.full) return;
+  float t = c.spacing - c.carry;                                   // distance along this piece to the next point
+  while (t < L - 1e-3f) {
+    if (c.n >= c.maxOut) { c.full = true; return; }
+    c.out[c.n++] = {p.x + (q.x - p.x) * t / L, p.y + (q.y - p.y) * t / L};
+    t += c.spacing;
+  }
+  c.carry = L - (t - c.spacing);
+  c.total += L;
+  c.last = q;
+}
+
+// End exactly on the last point (the last step may be shorter than `spacing`); a breadcrumb within 1 mm
+// of it is moved onto it instead of adding a near-duplicate. Returns the number of points or -3.
+static inline int navCrumbEnd(NavCrumbs& c) {
+  if (c.full) return -3;
+  if (hypotf(c.out[c.n - 1].x - c.last.x, c.out[c.n - 1].y - c.last.y) > 1.0f) {
+    if (c.n >= c.maxOut) return -3;
+    c.out[c.n++] = c.last;
+  } else if (c.n > 1) {
+    c.out[c.n - 1] = c.last;
+  }
+  return c.n;
+}
+
+// Edges of a node route, appended to the chain
+static inline void navCrumbEdges(NavCrumbs& c, const NavGraph& g, const int8_t* edges, const int8_t* dirs, int nEdges) {
+  for (int k = 0; k < nEdges; k++) {
     const NavEdge& e = g.edges[edges[k]];
     for (int i = 1; i < e.n; i++) {
       int ia = dirs[k] > 0 ? e.first + i - 1 : e.first + e.n - i;
       int ib = dirs[k] > 0 ? e.first + i     : e.first + e.n - i - 1;
-      NavPt p = g.verts[ia], q = g.verts[ib];
-      float L = hypotf(q.x - p.x, q.y - p.y);
-      if (L < 1e-3f) continue;
-      float t = spacing - carry;                                   // distance along this segment to the next point
-      while (t < L - 1e-3f) {
-        if (n >= maxOut) return -3;
-        out[n++] = {p.x + (q.x - p.x) * t / L, p.y + (q.y - p.y) * t / L};
-        t += spacing;
-      }
-      carry = L - (t - spacing);
-      total += L;
-      last = q;
+      navCrumbLine(c, g.verts[ia], g.verts[ib]);
     }
   }
-  // end exactly on the goal (the last step may be shorter than `spacing`); a breadcrumb within 1 mm of the
-  // goal is moved onto it instead of adding a near-duplicate
-  if (hypotf(out[n - 1].x - last.x, out[n - 1].y - last.y) > 1.0f) {
-    if (n >= maxOut) return -3;
-    out[n++] = last;
-  } else if (n > 1) {
-    out[n - 1] = last;
+}
+
+[[maybe_unused]] static int navRoute(const NavGraph& g, int from, int to, NavPt* out, int maxOut, float spacing, float* lenOut) {
+  uint8_t nodes[NAV_MAX_NODES + 1]; int8_t edges[NAV_MAX_NODES]; int8_t dirs[NAV_MAX_NODES];
+  int nn = navRouteNodes(g, from, to, nodes, edges, dirs, NAV_MAX_NODES + 1);
+  if (nn < 0) return nn;
+  NavCrumbs c;
+  navCrumbStart(c, out, maxOut, spacing, {g.nodes[from].x, g.nodes[from].y});
+  navCrumbEdges(c, g, edges, dirs, nn - 1);
+  int n = navCrumbEnd(c);
+  if (n > 0 && lenOut) *lenOut = c.total;
+  return n;
+}
+
+// Length of the shortest route between two nodes in mm, negative if there is none.
+static float navRouteLength(const NavGraph& g, int from, int to) {
+  uint8_t nodes[NAV_MAX_NODES + 1]; int8_t edges[NAV_MAX_NODES];
+  int nn = navRouteNodes(g, from, to, nodes, edges, nullptr, NAV_MAX_NODES + 1);
+  if (nn < 0) return -1.0f;
+  float L = 0;
+  for (int k = 0; k < nn - 1; k++) L += g.edges[edges[k]].len;
+  return L;
+}
+
+// Point of the paths nearest to (x, y): edge, segment (index of its first vertex within the edge) and the
+// point itself. Returns the distance in mm, or a negative value if the graph has no paths.
+static float navNearestOnPaths(const NavGraph& g, float x, float y, int* edgeOut, int* segOut, NavPt* ptOut) {
+  float best = -1.0f;
+  for (int k = 0; k < g.nEdges; k++) {
+    const NavEdge& e = g.edges[k];
+    for (int i = 0; i + 1 < e.n; i++) {
+      NavPt p = g.verts[e.first + i], q = g.verts[e.first + i + 1];
+      float dx = q.x - p.x, dy = q.y - p.y, l2 = dx * dx + dy * dy;
+      float t = l2 > 1e-6f ? ((x - p.x) * dx + (y - p.y) * dy) / l2 : 0.0f;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      NavPt c = {p.x + t * dx, p.y + t * dy};
+      float d = hypotf(x - c.x, y - c.y);
+      if (best < 0 || d < best) { best = d; if (edgeOut) *edgeOut = k; if (segOut) *segOut = i; if (ptOut) *ptOut = c; }
+    }
   }
-  if (lenOut) *lenOut = total;
+  return best;
+}
+
+// Route for a robot standing at (x, y) anywhere near the paths (for example after it was stopped on the
+// way): from the nearest point of the paths along that path to whichever end gives the shorter way, then
+// over the graph to node `to`. The chain starts at the nearest path point, not at (x, y).
+// maxSnap: largest allowed distance between the robot and the paths (mm).
+// Returns the number of points, or: -1 unknown node, -2 no route, -3 does not fit, -4 too far from the paths.
+// startDist (optional) = distance from (x, y) to the first point.
+static int navRouteFromPose(const NavGraph& g, float x, float y, int to, NavPt* out, int maxOut, float spacing,
+                            float maxSnap, float* lenOut, float* startDist) {
+  if (to < 0 || to >= g.nNodes) return -1;
+  int ek = -1, seg = 0; NavPt c = {0, 0};
+  float d = navNearestOnPaths(g, x, y, &ek, &seg, &c);
+  if (d < 0) {                                                     // no paths at all: only "already there" works
+    if (hypotf(g.nodes[to].x - x, g.nodes[to].y - y) > maxSnap) return -2;
+    if (maxOut < 1) return -3;
+    out[0] = {g.nodes[to].x, g.nodes[to].y};
+    if (lenOut) *lenOut = 0;
+    if (startDist) *startDist = hypotf(out[0].x - x, out[0].y - y);
+    return 1;
+  }
+  if (d > maxSnap) return -4;
+  const NavEdge& e = g.edges[ek];
+  // distance along the edge from the nearest point to its two ends
+  float toA = hypotf(c.x - g.verts[e.first + seg].x, c.y - g.verts[e.first + seg].y), toB = 0;
+  for (int i = 0; i < seg; i++)
+    toA += hypotf(g.verts[e.first + i + 1].x - g.verts[e.first + i].x, g.verts[e.first + i + 1].y - g.verts[e.first + i].y);
+  toB = e.len - toA; if (toB < 0) toB = 0;
+  float la = navRouteLength(g, e.a, to), lb = navRouteLength(g, e.b, to);
+  if (la < 0 && lb < 0) return -2;
+  bool viaA = lb < 0 || (la >= 0 && toA + la <= toB + lb);
+  NavCrumbs cr;
+  navCrumbStart(cr, out, maxOut, spacing, c);
+  if (viaA) {                                                      // back along the edge to its first vertex
+    navCrumbLine(cr, c, g.verts[e.first + seg]);
+    for (int i = seg; i > 0; i--) navCrumbLine(cr, g.verts[e.first + i], g.verts[e.first + i - 1]);
+  } else {
+    navCrumbLine(cr, c, g.verts[e.first + seg + 1]);
+    for (int i = seg + 1; i + 1 < e.n; i++) navCrumbLine(cr, g.verts[e.first + i], g.verts[e.first + i + 1]);
+  }
+  uint8_t nodes[NAV_MAX_NODES + 1]; int8_t edges[NAV_MAX_NODES]; int8_t dirs[NAV_MAX_NODES];
+  int nn = navRouteNodes(g, viaA ? e.a : e.b, to, nodes, edges, dirs, NAV_MAX_NODES + 1);
+  if (nn < 0) return nn;
+  navCrumbEdges(cr, g, edges, dirs, nn - 1);
+  int n = navCrumbEnd(cr);
+  if (n > 0) { if (lenOut) *lenOut = cr.total; if (startDist) *startDist = hypotf(c.x - x, c.y - y); }
   return n;
 }
 
@@ -253,7 +351,7 @@ static int navRoute(const NavGraph& g, int from, int to, NavPt* out, int maxOut,
 // then height rows of ceil(width/8) bytes, row 0 = bottom (map y = 0), bit 0 = leftmost cell.
 struct NavGrid { uint16_t w, h, cellMm, rowBytes; const uint8_t* bits; };
 
-static bool navGridInit(NavGrid& gr, const uint8_t* data, size_t n) {
+[[maybe_unused]] static bool navGridInit(NavGrid& gr, const uint8_t* data, size_t n) {
   if (n < 16 || memcmp(data, "NAVG", 4) != 0) return false;
   uint16_t ver = data[4] | (data[5] << 8);
   gr.w = data[6] | (data[7] << 8); gr.h = data[8] | (data[9] << 8); gr.cellMm = data[10] | (data[11] << 8);
@@ -271,7 +369,7 @@ static inline void navHomeToMap(const NavGraph& g, float x, float y, float* mx, 
 }
 
 // true if the robot centre may be at (x, y) in the homebase frame according to the grid
-static bool navGridFree(const NavGrid& gr, const NavGraph& g, float x, float y) {
+[[maybe_unused]] static bool navGridFree(const NavGrid& gr, const NavGraph& g, float x, float y) {
   float mx, my; navHomeToMap(g, x, y, &mx, &my);
   if (mx < 0 || my < 0) return false;
   int c = (int)(mx / gr.cellMm), r = (int)(my / gr.cellMm);

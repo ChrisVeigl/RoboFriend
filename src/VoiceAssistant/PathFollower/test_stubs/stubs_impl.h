@@ -2,7 +2,8 @@
 // Shared stub implementations for the host tests (the real hardware/WiFi libraries are not available on a PC).
 // ---- stubs ----
 static unsigned long fakeNow = 1000;
-unsigned long millis(){ return fakeNow; } unsigned long micros(){ return fakeNow*1000; } void delay(unsigned long){}
+static bool g_delayAdvances = false;          // true: delay() moves the fake clock (for code that waits in a loop)
+unsigned long millis(){ return fakeNow; } unsigned long micros(){ return fakeNow*1000; } void delay(unsigned long ms){ if (g_delayAdvances) fakeNow += ms; }
 long random(long n){ return rand() % n; }
 void pinMode(uint8_t,uint8_t){} void digitalWrite(uint8_t,uint8_t){} int digitalPinToInterrupt(int p){return p;}
 void attachInterruptArg(uint8_t, void(*)(void*), void*, int){}
