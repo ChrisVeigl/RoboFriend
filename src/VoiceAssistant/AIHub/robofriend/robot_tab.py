@@ -29,20 +29,22 @@ import time
 import tkinter as tk
 from collections import deque
 from tkinter import font as tkfont
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
+from . import robot_recording
 from .robot_map import RobotMap, is_junction
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
 except ImportError:                      # the map works without the picture
-    Image = None
+    Image = ImageDraw = None
 
 COLORS = {
     "bg": "#dddddd", "path": "#1565c0", "node": "#6a1b9a", "home": "#ef6c00", "route": "#ff6f00",
     "trail": "#2e7d32", "robot": "#d81b60", "robot_old": "#888888", "scan": "#00838f",
-    "taught": "#8d6e63", "target": "#ffd600",
+    "taught": "#8d6e63", "target": "#ffd600", "rec_track": "#37474f",
 }
+REC_COLORS = ((245, 124, 0), (198, 40, 40))      # sensor recording: low object, wall height
 
 STATE_TEXT = {
     "IDLE": ("Ready", "#2e7d32"), "FOLLOW": ("Driving", "#1565c0"), "ALIGN": ("Turning", "#1565c0"),
@@ -57,8 +59,8 @@ SETTING_LABELS = {
     "resumeMs": ("Continue after manual driving", "ms (0 = never)", 500),
     "obstStop": ("Stop in front of obstacles", "mm", 10), "halfWidth": ("Half robot width", "mm", 5),
     "cliffOn": ("Stop at stairs and edges", "", 0), "cliffStop": ("Stop before an edge", "mm", 10),
-    "scanMarks": ("Learn the walls at new locations", "", 0),
-    "scanArrival": ("Correct the position on arrival", "", 0),
+    "scanMarks": ("Learn the walls at new locations (sweep, 12 s)", "", 0),
+    "scanArrival": ("Correct the position on arrival (sweep, 12 s)", "", 0),
     "snap": ("Otherwise assume the exact location", "", 0),
     "tofOffsetX": ("Distance sensor in front of the axle", "mm", 5),
     "col0Left": ("Distance sensor: column 0 is left", "", 0),
@@ -146,6 +148,8 @@ def describe_event(data):
         return f"The robot now stands on {mark}", "event"
     if event == "scan_stored":
         return f"Walls stored for {mark} ({data.get('lines', 0)} walls)", "event"
+    if event == "tofrec":
+        return ("Sensor recording on" if data.get("on") else "Sensor recording off"), "event"
     if event == "navscans_cleared":
         return "All wall scans forgotten", "event"
     if event == "nav_loaded":
@@ -209,6 +213,9 @@ class RobotTab:
         self.notebook = notebook
         self.link = link
         self.map = RobotMap(folder)
+        self.record_dir = os.path.join(folder, "recordings")
+        self.shown_rec = None                # robot_recording.Recording laid over the map
+        self._rec_drawn = -1                 # number of cells when the map was drawn last
 
         self.rev = {}                        # last seen counters of the link
         self.event_seq = -1
@@ -284,7 +291,8 @@ class RobotTab:
 
         self.show = {}
         for key, text, on in (("paths", "Paths", True), ("names", "Names", True), ("trail", "Trail", True),
-                              ("scan", "Scan", False), ("taught", "Taught route", False)):
+                              ("scan", "Scan", False), ("taught", "Taught route", False),
+                              ("sensor", "Sensor recording", True)):
             var = tk.BooleanVar(value=on)
             self.show[key] = var
             ttk.Checkbutton(tools, text=text, variable=var, command=self.redraw).pack(side="left", padx=(0, 6))
@@ -432,6 +440,18 @@ class RobotTab:
             ("Forget all walls", "navscan clear", "All stored wall scans of the map locations are deleted."),
             ("List locations", "list", None),
         ])
+        f = ttk.LabelFrame(page, text="Sensor recording (for analysis)", padding=6)
+        f.pack(fill="x", pady=(8, 0))
+        self.record_button = ttk.Button(f, text="Start recording", command=self.record_toggle)
+        self.record_button.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+        ttk.Button(f, text="Show a recording...", command=self.record_open).grid(row=0, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Button(f, text="Hide", command=self.record_hide).grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        f.columnconfigure(0, weight=1)
+        f.columnconfigure(1, weight=1)
+        self.record_label = ttk.Label(f, text="Records what the distance sensor sees while the robot drives, "
+                                              "and draws it on the map.", justify="left", wraplength=self.wrap - 2 * self.em)
+        self.record_label.grid(row=2, column=0, columnspan=2, sticky="w", padx=2, pady=(4, 0))
+
         f = group("Taught route (without a map)", [
             ("Teach new", "teach", "The robot must stand on the homebase. A new route replaces the stored one."),
             ("Add a run", "retrain", "The robot must stand on the homebase. Drive the same route again."),
@@ -592,9 +612,30 @@ class RobotTab:
             view = im.transform((width, height), Image.Transform.EXTENT, box,
                                 Image.Resampling.NEAREST if coarse else Image.Resampling.BILINEAR,
                                 fillcolor=(221, 221, 221))
+        else:
+            view = None
+
+        rec = self.shown_rec if self.show["sensor"].get() else None
+        self._rec_drawn = len(rec.cells) if rec else -1
+        if rec and Image is not None and width > 1 and height > 1:
+            if view is None:
+                view = Image.new("RGB", (width, height), (221, 221, 221))
+            draw = ImageDraw.Draw(view)
+            size = max(2.0, robot_recording.CELL_MM / 1000.0 * self.scale)
+            half = robot_recording.CELL_MM / 2.0
+            for (ix, iy), kind in list(rec.cells.items()):
+                x, y = self.w2s(*self.map.to_map(ix * robot_recording.CELL_MM + half, iy * robot_recording.CELL_MM + half))
+                if -size <= x <= width + size and -size <= y <= height + size:
+                    draw.rectangle((x - size / 2, y - size / 2, x + size / 2, y + size / 2), fill=REC_COLORS[kind])
+
+        if view is not None:
             self._photo = tk.PhotoImage(width=width, height=height, format="PPM",
                                         data=b"P6 %d %d 255\n" % (width, height) + view.tobytes())
             c.create_image(0, 0, image=self._photo, anchor="nw")
+
+        if rec and len(rec.track) > 1:
+            flat = [v for p in rec.track for v in self.w2s(*self.map.to_map(*p))]
+            c.create_line(*flat, fill=COLORS["rec_track"], width=1)
 
         nav = self.map.nav
         if nav:
@@ -670,6 +711,77 @@ class RobotTab:
             c.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="white", width=2, tags="dyn")
             c.create_line(x, y, x + 1.9 * r * math.cos(t), y - 1.9 * r * math.sin(t), fill=color, width=4,
                           arrow="last", arrowshape=(11, 13, 5), tags="dyn")
+
+    # ============================================================
+    # Sensor recording
+    # ============================================================
+
+    def record_toggle(self):
+
+        link = self.link
+
+        if link.recording_on:
+            rec = link.record_stop()
+            self.log_add(f"Recording stopped: {rec.summary()}. File: {rec.file}", "own")
+            self.redraw()
+            return
+
+        if not self._need_robot():
+            return
+        if not self.link.status.get("tof"):
+            self.log_add("The distance sensor of the robot does not work: nothing to record.", "error")
+            return
+
+        ok, err = link.record_start(self.record_dir)
+        if ok:
+            self.shown_rec = link.recording
+            self.show["sensor"].set(True)
+            self.log_add(f"Recording the distance sensor into {link.recording.file}. Drive the robot now.", "own")
+        else:
+            self.log_add(f"Recording not started: {err}", "error")
+        self.redraw()
+
+    def record_open(self):
+
+        name = filedialog.askopenfilename(parent=self.root, title="Sensor recording", initialdir=self.record_dir
+                                          if os.path.isdir(self.record_dir) else None,
+                                          filetypes=[("Sensor recordings", "*.jsonl"), ("All files", "*")])
+        if not name:
+            return
+
+        try:
+            self.shown_rec = robot_recording.load(name)
+        except (OSError, ValueError) as error:
+            self.log_add(f"Cannot read {name}: {error}", "error")
+            return
+
+        self.show["sensor"].set(True)
+        self.log_add(f"{os.path.basename(name)}: {self.shown_rec.summary()}", "event")
+        self.redraw()
+
+    def record_hide(self):
+        self.shown_rec = None
+        self.redraw()
+
+    def _record_refresh(self):
+        """Label and button of the recording; the map gets the new points about once a second."""
+
+        link = self.link
+        on = link.recording_on
+        self.record_button.configure(text="Stop recording" if on else "Start recording")
+
+        rec = self.shown_rec
+        if on:
+            text = f"Recording: {link.recording.summary()}"
+        elif rec is not None:
+            text = f"Shown: {os.path.basename(rec.file or '')}, {rec.summary()}.\n" \
+                   "Red = wall height, orange = low objects, grey line = the robot's way."
+        else:
+            text = "Records what the distance sensor sees while the robot drives, and draws it on the map."
+        self.record_label.configure(text=text)
+
+        if rec is not None and self.visible and self.show["sensor"].get() and len(rec.cells) != self._rec_drawn:
+            self.redraw()
 
     def _clear_trail(self):
         self.trail.clear()
@@ -1096,6 +1208,8 @@ class RobotTab:
 
         if self.tick_count % 5 == 1 or rev["link"] != old.get("link"):
             self._update_labels(snap)
+        if self.tick_count % 10 == 2 or rev["link"] != old.get("link"):
+            self._record_refresh()
 
         if visible and (became_visible or rev["path"] != old.get("path") or rev["scan"] != old.get("scan")
                         or status_changed or rev["link"] != old.get("link")):

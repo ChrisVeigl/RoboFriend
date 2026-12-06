@@ -25,13 +25,17 @@ import heapq
 import json
 import math
 import os
+import random
+import re
 import struct
 import time
 import zlib
 
 from websockets.asyncio.client import connect
 
-VERSION = "0.6.0-sim"
+from robofriend.robot_recording import pack_frame
+
+VERSION = "0.6.1-sim"
 LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15, "route_pts": 1500,
           "marks": 32, "file": 32768, "chunk": 4096}
 SPACING_MM = 50.0
@@ -265,13 +269,18 @@ class SimRobot:
         self.nav = None
         self.nav_crc = 0
         self.grid = None
+        self.mappose = None                      # homebase in the map frame (mm, mm, rad), for the grid
+        self.tofrec = False                      # "tofrec on": sensor frames are sent
+        self.tof_time = 0.0                      # robot time (s)
+        self.tof_due = 0.0
+        self.tof_frames = []                     # frames waiting to be sent
 
         self.settings = {
             "vCruise": {"v": 150, "mn": 40, "mx": 400}, "vTeleop": {"v": 120, "mn": 30, "mx": 300},
             "wTeleop": {"v": 1.0, "mn": 0.3, "mx": 2.0}, "lookahead": {"v": 150, "mn": 80, "mx": 350},
             "resumeMs": {"v": 3000, "mn": 0, "mx": 30000}, "obstStop": {"v": 250, "mn": 100, "mx": 800},
             "halfWidth": {"v": 100, "mn": 40, "mx": 300}, "cliffOn": {"v": 1},
-            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "scanMarks": {"v": 1}, "scanArrival": {"v": 1},
+            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "scanMarks": {"v": 0}, "scanArrival": {"v": 0},
             "snap": {"v": 1}, "tofOffsetX": {"v": 70, "mn": -100, "mx": 300}, "col0Left": {"v": 1},
             "motorInvL": {"v": 0}, "motorInvR": {"v": 0},
         }
@@ -302,6 +311,8 @@ class SimRobot:
     def set_nav(self, data):
         self.nav = parse_nav(data.decode("utf-8"))
         self.nav_crc = zlib.crc32(data)
+        pose = re.search(r"^MAPPOSE\s+(\S+)\s+(\S+)\s+(\S+)", data.decode("utf-8"), re.M)
+        self.mappose = (float(pose.group(1)), float(pose.group(2)), math.radians(float(pose.group(3)))) if pose else None
         self.emit(event="nav_loaded", nodes=len(self.nav["nodes"]), edges=len(self.nav["edges"]),
                   grid=1 if self.grid else 0, crc=self.nav_crc, scans=0)
         self.node_from_pose()
@@ -402,8 +413,58 @@ class SimRobot:
             self.emit(state=self.state, x=round(self.x), y=round(self.y), th_deg=round(math.degrees(self.th), 1))
         elif cmd in ("!", "stop"):
             self.abort("hub")
+        elif cmd == "tofrec":
+            if arg:
+                self.tofrec = arg.strip().lower() == "on"
+            self.emit(event="tofrec", on=1 if self.tofrec else 0)
         else:
             self.emit(error="not_available_in_the_simulator", command=cmd)
+
+    # ---- a distance sensor made from the drivable grid (for the recording function) ----
+
+    def grid_free(self, x, y):
+        """True if the point of the homebase frame (mm) is drivable. Without a grid everything is."""
+
+        if not self.grid or self.mappose is None:
+            return True
+
+        mx, my, mth = self.mappose
+        c, s = math.cos(mth), math.sin(mth)
+        _, w, h, cell = struct.unpack_from("<4H", self.grid, 4)
+        col, row = int((mx + c * x - s * y) // cell), int((my + s * x + c * y) // cell)
+
+        if not (0 <= col < w and 0 <= row < h):
+            return False
+
+        return bool(self.grid[16 + row * ((w + 7) // 8) + col // 8] >> (col % 8) & 1)
+
+    def tof_frame(self):
+        """
+        What the sensor would see: per column the first cell that is not
+        drivable, in the two middle rows of zones. The grid keeps the robot's
+        radius away from the walls, so they appear about 15 cm too near, and
+        there is no furniture smaller than a grid cell. Good enough to try
+        the recording; real data looks different.
+        """
+
+        offset = self.settings["tofOffsetX"]["v"]
+        zones = {}
+
+        for col in range(8):
+            az = math.radians((3.5 - col) * 5.625)
+            for dist in range(100, 3500, 40):
+                fx, fy = offset + dist * math.cos(az), dist * math.sin(az)
+                if not self.grid_free(self.x + math.cos(self.th) * fx - math.sin(self.th) * fy,
+                                      self.y + math.sin(self.th) * fx + math.cos(self.th) * fy):
+                    dist += random.uniform(-15, 15)
+                    fx, fy = offset + dist * math.cos(az), dist * math.sin(az)
+                    zones[3 * 8 + col] = (5, fx, fy, 120 + dist * 0.05)
+                    zones[4 * 8 + col] = (5, fx, fy, max(45, 120 - dist * 0.05))
+                    break
+
+        th = math.degrees(math.atan2(math.sin(self.th), math.cos(self.th)))
+
+        return pack_frame(self.tof_time * 1000, self.x, self.y, th, self.state, True, zones)
 
     def key(self, k):
         vt, wt = self.settings["vTeleop"]["v"], self.settings["wTeleop"]["v"]
@@ -426,6 +487,12 @@ class SimRobot:
                 self.node = -1
 
     def step(self, dt):
+
+        self.tof_time += dt
+        if self.tofrec and self.tof_time >= self.tof_due:        # 15 frames per second of robot time
+            self.tof_due = self.tof_time + 1 / 15
+            if len(self.tof_frames) < 30:
+                self.tof_frames.append(self.tof_frame())
 
         if self.state in ("MANUAL", "OVERRIDE"):
             if self.key_deadline and time.monotonic() > self.key_deadline:    # dead-man
@@ -501,7 +568,7 @@ class SimRobot:
                     "nodes": len(self.nav["nodes"]) if self.nav else 0,
                     "edges": len(self.nav["edges"]) if self.nav else 0, "grid": 1 if self.grid else 0,
                     "scans": 0},
-            "mem": {"free": 160000, "blk": 110000, "min": 150000},
+            "mem": {"free": 160000, "blk": 110000, "min": 150000}, "rec": 1 if self.tofrec else 0,
             "up": int(time.monotonic() - self.started)})
 
     async def send_path(self):
@@ -611,6 +678,8 @@ class SimRobot:
                 return
 
             print("[SIM] Connected to", url)
+            self.tofrec = False
+            self.tof_frames = []
             self.emit(link="up")
             self.ev_sent = max(0, len(self.events) - 24)
             self.path_sent = 0
@@ -647,6 +716,9 @@ class SimRobot:
 
                     if self.path_sent != self.path_ver:
                         await self.send_path()
+
+                    while self.tof_frames:
+                        await ws.send(self.tof_frames.pop(0))
 
                     if self.send_settings:
                         self.send_settings = False

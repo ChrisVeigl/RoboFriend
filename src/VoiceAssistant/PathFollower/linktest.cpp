@@ -82,7 +82,14 @@ int main(int argc, char** argv) {
           "settings.bin of firmware 0.4 is converted (WiFi fields dropped)");
     saveSettings();
     check(LittleFS.files["/settings.bin"].size() == sizeof(Settings) && loadSettings() == 1, "converted settings are stored in the new size");
+    {
+      Settings o6 = cfg; o6.magic = SETTINGS_MAGIC_V6; o6.scanMarks = 1; o6.scanArrival = 1; o6.vCruise = 199;
+      LittleFS.files["/settings.bin"] = std::string((const char*)&o6, sizeof(o6));
+      check(loadSettings() == 3 && cfg.magic == SETTINGS_MAGIC && !cfg.scanMarks && !cfg.scanArrival && fabsf(cfg.vCruise - 199) < 0.01f,
+            "settings.bin of firmware 0.6.0 is kept, but the wall sweeps are switched off");
+    }
     LittleFS.files["/settings.bin"] = "garbage";
+    check(loadSettings() == 0 && !cfg.scanMarks && !cfg.scanArrival, "the wall sweeps are off by default");
     check(loadSettings() == 0 && fabsf(cfg.vCruise - DEF_V_CRUISE_MM_S) < 0.01f, "unreadable settings fall back to the defaults");
 
     // path: 16 marks at the end instead of 32
@@ -120,7 +127,7 @@ int main(int argc, char** argv) {
   ws.connect();
   std::string hello = lastOf("hello");
   check(has(hello, "\"role\":\"robot\"") && has(hello, "\"token\":\"tok\\\"en\"") && has(hello, "\"nodes\":32") &&
-        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.6.0\""),
+        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.6.1\""),
         "hello carries role, escaped token, firmware version and limits");
   tick(20);
   check(countOf("status") == 0 && countOf("event") == 0, "nothing else is sent before the hub answers");
@@ -162,6 +169,38 @@ int main(int argc, char** argv) {
   check(has(se, "\"vCruise\":{\"v\":150,\"mn\":40,\"mx\":400}") && has(se, "\"cliffOn\":{\"v\":1}") && !has(se, "ssid"),
         "settings are sent after the welcome (no WiFi settings any more)");
   check(countOf("scan") == 0, "no scan is sent while there is none");
+  flush();
+
+  // ---------- recording of the distance sensor ("tofrec") ----------
+  {
+    bool tofWas = tofAvailable; tofAvailable = true;
+    flush(); g_tofSeq++; tick(30);
+    check(ws.bin.empty() && has(lastOf("status"), "\"rec\":0"), "no sensor frames are sent unless recording is on");
+    cmd("tofrec on");
+    setPose(1234, -56, 0.5f); g_tofYaw = g_yaw;                          // the heading comes from the gyro at frame time
+    floorFallback();
+    for (int i = 0; i < 64; i++) { g_tofSnap[i] = 0; g_tofSt[i] = 255; }
+    g_tofSnap[3 * 8 + 3] = 1000; g_tofSt[3 * 8 + 3] = 5;                 // one zone near the centre sees something 1 m away
+    flush(); g_tofSeq++; tick(3);
+    bool one = ws.bin.size() == 1 && ws.bin[0].size() == TOFREC_BYTES && ws.bin[0].substr(0, 4) == "TOFR";
+    check(one, "recording on: one frame per sensor frame, 468 bytes");
+    if (!one) printf("   %zu frames, first %zu bytes, last event %s\n", ws.bin.size(), ws.bin.empty() ? 0 : ws.bin[0].size(), lastEvent().c_str());
+    if (one) {
+      const uint8_t* f = (const uint8_t*)ws.bin[0].data();
+      auto i16 = [&](int o) { return (int)(int16_t)(f[o] | (f[o + 1] << 8)); };
+      auto i32 = [&](int o) { return (int32_t)(f[o] | (f[o + 1] << 8) | (f[o + 2] << 16) | ((uint32_t)f[o + 3] << 24)); };
+      const uint8_t* z = f + TOFREC_HEAD + (3 * 8 + 3) * 7;
+      int zx = (int16_t)(z[1] | (z[2] << 8)), zy = (int16_t)(z[3] | (z[4] << 8));
+      check(i32(8) == 1234 && i32(12) == -56 && abs(i16(16) - (int)lroundf(0.5f * RAD_TO_DEG * 100)) <= 2 && f[18] == (uint8_t)state,
+            "the frame carries the pose and the state");
+      check(z[0] == 5 && zx > 900 + (int)cfg.tofOffsetX && zx < 1010 + (int)cfg.tofOffsetX && abs(zy) < 120 && f[TOFREC_HEAD] == 255 && i16(TOFREC_HEAD + 1) == 0,
+            "a valid zone is a point in the robot frame (sensor offset added); zones without a distance are empty");
+    }
+    check(has(lastOf("status"), "\"rec\":1") || (tick(30), has(lastOf("status"), "\"rec\":1")), "status shows that the recording is on");
+    cmd("tofrec off"); flush(); g_tofSeq++; tick(3);
+    check(ws.bin.empty() && has(lastEvent(), "\"tofrec\",\"on\":0"), "tofrec off ends it");
+    tofAvailable = tofWas;
+  }
   flush();
 
   // status rate

@@ -1,5 +1,5 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.6.0
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.6.1
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
@@ -57,7 +57,7 @@
 #endif
 #include "soc/gpio_struct.h"
 
-#define VERSION "0.6.0"
+#define VERSION "0.6.1"
 
 // ============================================================================
 // CONFIGURATION
@@ -191,8 +191,9 @@
 #define NAV_AT_MM               200.0f // the robot counts as standing on a map location within this distance
 
 // ---- Scan-based pose correction at marks ----
-#define DEF_SCAN_AT_MARKS       true       // sweep + store wall lines whenever a mark is placed
-#define DEF_SCAN_AT_ARRIVAL     true       // sweep + correct the pose on arrival
+// Wall sweeps cost about 12 s each and need clean walls: off by default (switch them on in the settings)
+#define DEF_SCAN_AT_MARKS       false      // sweep + store wall lines at a new mark / a new map location
+#define DEF_SCAN_AT_ARRIVAL     false      // sweep + correct the pose on arrival
 #define SCAN_HALF_RAD       (90.0f * DEG_TO_RAD)
 #define SCAN_W              0.4f       // rad/s during the measuring leg
 #define SCAN_MAX_PTS        2000
@@ -284,7 +285,8 @@ struct Settings {
   uint16_t resumeMs;
   uint8_t  cliffOn, col0Left, scanMarks, scanArrival, snap, motorInvL, motorInvR;
 };
-#define SETTINGS_MAGIC    0x53455436
+#define SETTINGS_MAGIC    0x53455437
+#define SETTINGS_MAGIC_V6 0x53455436   // firmware 0.6.0: the same fields; the wall sweeps were on by default
 #define SETTINGS_MAGIC_V4 0x53455435   // firmware 0.4: the same fields followed by 196 bytes of WiFi settings
 #define SETTINGS_V4_EXTRA 196
 
@@ -353,6 +355,7 @@ static volatile uint32_t g_tofSeq = 0;
 static volatile uint32_t g_tofLastMs = 0;
 static volatile uint16_t g_tofSnap[64];
 static volatile uint8_t  g_tofSt[64];
+static volatile bool     g_tofRec = false;     // "tofrec on": every ToF frame is sent to the hub
 static FloorModel        fm;                   // written by control side, copied by sensor task
 
 // IMU filter state (sensor task only)
@@ -533,6 +536,12 @@ static int loadSettings() {
   if (n == sizeof(t) && loadBlob("/settings.bin", &t, sizeof(t), sizeof(t)) && t.magic == SETTINGS_MAGIC) {
     cfg = t;
     return 1;
+  }
+  if (n == sizeof(t) && t.magic == SETTINGS_MAGIC_V6) {       // (t was read above)
+    cfg = t;
+    cfg.magic = SETTINGS_MAGIC;
+    cfg.scanMarks = cfg.scanArrival = 0;
+    return 3;
   }
   if (n == sizeof(t) + SETTINGS_V4_EXTRA && loadBlob("/settings.bin", &t, sizeof(t), n) &&
       t.magic == SETTINGS_MAGIC_V4) {
@@ -2175,6 +2184,7 @@ static void printHelp() {
   Serial.println(F("  list                 locations of the map and marks of the taught route"));
   Serial.println(F("  navscan [clear]      store the walls around the map location the robot stands on / forget all scans"));
   Serial.println(F("  clear                delete the stored path"));
+  Serial.println(F("  tofrec on|off        send every distance sensor frame to the hub (recording for analysis)"));
   Serial.println(F("  !                    emergency stop / abort (any time)"));
   Serial.println(F("Keys (single keypress) in teach mode AND while driving a route:"));
   Serial.println(F("  8 fwd, 2 back, 4 spin left, 6 spin right, 7 arc left, 9 arc right, 5/space stop,"));
@@ -2540,6 +2550,10 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "resume"))  { if (state == ST_OVERRIDE) resumeNavigation(); else emit("{\"error\":\"not_in_override\"}"); }
   else if (!strcmp(line, "at"))      cmdAt(arg);
   else if (!strcmp(line, "navscan")) cmdNavScan(arg);
+  else if (!strcmp(line, "tofrec")) {
+    if (arg) g_tofRec = !strcasecmp(arg, "on");
+    emit("{\"event\":\"tofrec\",\"on\":%d}", g_tofRec ? 1 : 0);
+  }
   else if (!strcmp(line, "clear")) {
     if (!idle) emit("{\"error\":\"busy\"}");
     else {
@@ -2734,14 +2748,14 @@ static void sendStatus() {
     "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
     "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
     "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"scans\":%d},"
-    "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},\"up\":%lu}",
+    "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},\"rec\":%d,\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
     fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, path.nMarks,
     (unsigned long)pathVer, (unsigned long)scanVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
-    navGridBytes > 0 ? 1 : 0, navScanCount(), memFree, memBlk, memLow, (unsigned long)(millis() / 1000));
+    navGridBytes > 0 ? 1 : 0, navScanCount(), memFree, memBlk, memLow, g_tofRec ? 1 : 0, (unsigned long)(millis() / 1000));
   linkSendC(b);
 }
 
@@ -2811,6 +2825,53 @@ static void sendScan() {
   linkSendC(b);
   sendPts("SCAN", scanPts, n, 0);
   scanSent = ver;
+}
+
+// Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 468 bytes).
+//   "TOFR", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
+//   uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones (row * 8 + column):
+//   uint8 status (5 = valid), int16 x, y, z in mm: the point in the robot frame (x forward from the axle
+//   centre, y left, z above the floor); 0 0 0 without a distance.
+#define TOFREC_HEAD  20
+#define TOFREC_BYTES (TOFREC_HEAD + 64 * 7)
+static uint32_t tofRecSeq = 0;
+
+static void sendTofRec() {
+  uint32_t seq;
+  float yawF;
+  uint16_t d[64];
+  uint8_t st[64];
+  FloorModel m;
+  portENTER_CRITICAL(&g_mux);
+  seq = g_tofSeq; yawF = g_tofYaw; m = fm;
+  for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; st[i] = g_tofSt[i]; }
+  portEXIT_CRITICAL(&g_mux);
+  if (seq == tofRecSeq) return;
+  tofRecSeq = seq;
+
+  static uint8_t buf[TOFREC_BYTES];
+  uint8_t* q = buf;
+  auto put16 = [&q](long v) {
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    *q++ = v & 0xFF; *q++ = (v >> 8) & 0xFF;
+  };
+  auto put32 = [&q](uint32_t v) { for (int i = 0; i < 4; i++) { *q++ = v & 0xFF; v >>= 8; } };
+
+  memcpy(q, "TOFR", 4); q += 4;
+  put32(millis());
+  put32((uint32_t)(int32_t)lroundf(pose.x));
+  put32((uint32_t)(int32_t)lroundf(pose.y));
+  put16(lroundf(wrapPi(P.yawSign * (yawF - yawRef)) * RAD_TO_DEG * 100.0f));
+  *q++ = (uint8_t)state;
+  *q++ = m.fitted ? 1 : 0;
+  for (int i = 0; i < 64; i++) {
+    float xr = 0, yr = 0, zr = 0;
+    if (d[i] >= 20) { zoneRobot(m, i / 8, i % 8, d[i], xr, yr, zr); xr += TOF_OFFSET_X_MM; }
+    *q++ = st[i];
+    put16(lroundf(xr)); put16(lroundf(yr)); put16(lroundf(zr));
+  }
+  if (q - buf == TOFREC_BYTES) ws.sendBIN(buf, TOFREC_BYTES);
 }
 
 static void sendSettings() {
@@ -3036,6 +3097,7 @@ static void linkEvent(WStype_t type, uint8_t* payload, size_t length) {
     case WStype_DISCONNECTED:
       if (linkUp) g_linkNote = 2;
       linkUp = false;
+      g_tofRec = false;                                        // a recording ends with the connection
       fileDrop();
       break;
     case WStype_TEXT:
@@ -3075,6 +3137,7 @@ static void linkTick() {
   if (pathSendReq || pathSent != pathVer) { pathSendReq = false; sendPath(); }
   if (scanSendReq || scanSent != scanVer) { scanSendReq = false; sendScan(); }
   if (settingsSendReq) { settingsSendReq = false; sendSettings(); }
+  if (g_tofRec && tofAvailable) sendTofRec();
 }
 
 static void linkTask(void*) {
@@ -3160,6 +3223,7 @@ void setup() {
 
   int sv = loadSettings();
   if (sv == 2) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.4\"}"); }
+  if (sv == 3) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.6.0\",\"note\":\"wall sweeps switched off\"}"); }
   paramsDefaults();
   Params tmp;
   if (loadBlob("/params.bin", &tmp, sizeof(tmp)) && tmp.magic == PARAMS_MAGIC) P = tmp;

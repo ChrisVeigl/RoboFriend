@@ -72,6 +72,7 @@ src\VoiceAssistant\AIHub\
 │   ├── robot_map.py          floor plan and exported navigation files of the robot
 │   ├── robot_tab.py          Robot tab of the window: live map, driving, upload, settings
 │   ├── robot_skill.py        driving by voice ("go to the kitchen")
+│   ├── robot_recording.py    recordings of the robot's distance sensor
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
@@ -81,6 +82,7 @@ src\VoiceAssistant\AIHub\
 ├── robot_sim.py              simulated PathFollower robot (no hardware needed)
 ├── robot_link_test.py        test of the robot link against the simulated robot
 ├── robot_skill_test.py       test of driving by voice against the simulated robot
+├── robot_recording_test.py   test of the sensor recording against the simulated robot
 ├── requirements.txt
 ├── venv\                     Python virtual environment (created below, not in git)
 ├── voices\                   Piper voice files (downloaded, not in git)
@@ -344,7 +346,7 @@ The driving robot (`../PathFollower`) connects to the same WebSocket server as t
 | Map | Floor plan with the locations and paths, the robot with its heading, its route (orange) and the way it came (green). Wheel = zoom, drag = move, *Fit* = whole map. **Click a location**: *Go to* it, or tell the robot it stands there. Double-click drives there directly. *Scan* shows the points of the last wall scan, *Taught route* a route taught without the map. |
 | Drive | *Go to* a location from the list, *Go home*. Buttons to drive by hand: hold to drive, let go to stop; the arrow keys do the same after a click on the map. *Continue the route* after you steered the robot off its way. *The robot stands on...* sets its position, with arrows for the direction it faces. **Map on the robot**: whether the robot has the map shown here, *Upload map to robot*, *Open editor*. |
 | Settings | The robot's own settings (speeds, safety distances, position correction, sensor and motor orientation). The form is built from what the robot reports, with its limits. *Apply* sends them; the robot stores them. |
-| Service | Device information (firmware, WiFi signal, free memory of the robot, sensors), calibration, wall scans, teaching a route without a map, restart. Functions that move the robot ask first. |
+| Service | Device information (firmware, WiFi signal, free memory of the robot, sensors), calibration, wall scans, sensor recording, teaching a route without a map, restart. Functions that move the robot ask first. |
 | Below | What the robot reports, in plain words (unknown messages appear as they came). The command line sends any console command of the robot, for example `status` or `scale 985`. |
 
 A first drive:
@@ -384,7 +386,22 @@ The module is `robofriend/robot_skill.py`. `robot_skill_test.py` tests it agains
 python robot_skill_test.py
 ```
 
-**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map (starting wherever it stands near a path), can be steered with the keys, and checks uploads like the firmware does. It has no sensors, so there are no obstacles and no wall scans.
+**Sensor recording.** To see what the robot's distance sensor delivers along walls, through doors and between furniture, record it during a normal drive:
+
+1. Robot tab, page *Service*, *Start recording*. Then send the robot somewhere or drive it with the keys.
+2. The points appear on the map while the robot drives: **red** = seen at wall height (10 cm above the floor and more), **orange** = low objects (4 to 10 cm), thin dark line = the way of the robot. Points on the floor are left out.
+3. *Stop recording*. The file is `../PathFollower/floorplan/recordings/tof_<date>_<time>.jsonl` (about 10 KB per second).
+4. *Show a recording...* lays an older file over the map, *Hide* removes it. The checkbox *Sensor recording* above the map switches the overlay on and off.
+
+Where red points form a straight line on a wall of the floor plan, the sensor can use that wall; where they are scattered or shifted, it cannot. The points are placed with the position the robot believed it had, so a wall that appears beside its drawn line also shows the drift of the robot. The file keeps every zone of every frame (see `robofriend/robot_recording.py` for the layout), so it can be analysed further.
+
+```powershell
+python robot_recording_test.py
+```
+
+tests the recording against the simulated robot. Its sensor is made from the drivable grid of the map: walls appear about 15 cm too near and there is no furniture, so it shows that the recording works, not what a real sensor sees.
+
+**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map (starting wherever it stands near a path), can be steered with the keys, and checks uploads like the firmware does. It has no real sensors, so there are no obstacles and no wall scans; for the sensor recording it makes up a distance sensor from the drivable grid of the map.
 
 ```powershell
 python robot_sim.py                       # assistant on this computer

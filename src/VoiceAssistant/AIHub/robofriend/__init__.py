@@ -17,5 +17,6 @@ Modules
   robot_map      floor plan and exported navigation files of the robot
   robot_tab      Robot tab of the window (live map, driving, settings)
   robot_skill    driving by voice ("go to the kitchen")
+  robot_recording  recordings of the robot's distance sensor
   cuda           CUDA DLL registration on Windows
 """

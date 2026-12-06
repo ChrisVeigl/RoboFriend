@@ -7,11 +7,16 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 > Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
 
+## What is new in v0.6.1
+
+- **Wall sweeps are off by default.** The sweeps for the scan-based pose correction take about 12 seconds per arrival and need clean walls, which a furnished room rarely offers. They can be switched on again in the settings (*Learn the walls at new locations*, *Correct the position on arrival*). Settings stored by v0.6.0 are kept, with the two sweeps switched off once.
+- **Sensor recording.** `tofrec on` sends every frame of the distance sensor to the hub, which stores it and draws the points on the floor plan. This is to see what the sensor delivers along walls and through doors, as a basis for a pose correction while driving. See "Sensor recording".
+
 ## What is new in v0.6
 
 - **Driving by the map.** `goto kitchen` finds the shortest way over the paths drawn in the floor-plan editor. No teaching is needed. See "Driving by the map".
 - **Start anywhere near a path.** The route starts at the point of the paths nearest to the robot, so a robot that was stopped on the way can be sent somewhere else at once.
-- **Wall scans for map locations.** The first time the robot arrives at a location it stores the walls it sees there; on later arrivals it corrects its position with them. The scans are kept in `/navscan.bin`.
+- **Wall scans for map locations.** The first time the robot arrives at a location it stores the walls it sees there; on later arrivals it corrects its position with them. The scans are kept in `/navscan.bin`. Off by default since v0.6.1.
 - **`at <location> @<degrees>`** tells the robot where it stands and which way it faces. `navscan` stores the walls again, `navscan clear` forgets them.
 - The **Robot tab** of the voice assistant shows the robot on the floor plan and does all of this with the mouse, and the assistant drives the robot **by voice** ("go to the kitchen", "come back home", "stop", "where are you?"). See `../AIHub/Readme.md`, section 4.5.
 - A taught route still works. It is used for names the map does not know, and when no map is loaded.
@@ -129,7 +134,7 @@ To change the WiFi or the hub address, edit the secrets file and upload the firm
 
 | Function | How |
 |---|---|
-| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, goal, the map location it stands on, obstacle and edge distances, sensor flags, signal strength, free memory (`mem`: free heap, largest free block, lowest free heap since start, in bytes), and which map it holds. |
+| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, goal, the map location it stands on, obstacle and edge distances, sensor flags, signal strength, free memory (`mem`: free heap, largest free block, lowest free heap since start, in bytes), whether the sensor recording is on (`rec`), and which map it holds. |
 | Events | Every line the robot prints on the console (`goto`, `waiting`, `cliff`, `arrived`, errors, ...) is sent as an event. |
 | Route and scans | Sent when they change: the map route the robot is driving, otherwise the taught route with its marks or the route being recorded, and the points of the last scan sweep. |
 | Commands | Any console command (`goto kitchen`, `teach`, `mark`, `cal`, ...). |
@@ -237,6 +242,8 @@ A mark with `scan_lines: 0` (see `list`) has no wall features. That happens in o
 
 ## Scan-based pose correction
 
+> Off by default since v0.6.1 (settings *Learn the walls at new locations* and *Correct the position on arrival*). A sweep takes about 12 seconds, and chair and table legs or other clutter around a location give few clean wall lines.
+
 Dead reckoning drifts. The ToF sensor can see walls, which do not drift.
 
 1. **Teaching:** at each mark the robot sweeps ±90° at 0.4 rad/s using the gyro heading, so the 45° ToF field of view covers about 225°. For each ToF column it keeps the nearest wall-like point (above the floor), converts it to world coordinates with the current pose, and gets a 2D point cloud.
@@ -255,6 +262,16 @@ Locations of the map are not taught, so their walls are learned on the way:
 - `navscan` stores the walls again for the location the robot stands on (for example after furniture was moved); `navscan clear` forgets all of them. `list` shows the number of walls per location (`-1` = none stored yet).
 - The scans are stored in `/navscan.bin` with the name and position of their location. After a new map is uploaded, scans of locations that were moved or renamed are dropped; the others stay.
 
+## Sensor recording
+
+To judge what the distance sensor can contribute to the position while the robot drives, its data can be recorded during a normal drive.
+
+- `tofrec on` / `tofrec off` (or *Start recording* in the Robot tab, page *Service*). The recording also ends when the hub connection is lost.
+- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 468 bytes each (about 7 KB per second). Driving is not affected.
+- A frame holds the time, the pose (x, y, heading at the time of the frame), the state, and for each of the 64 zones the status and the measured point in the robot frame: x forward from the axle centre, y to the left, z above the floor, in mm. The floor fit and the sensor offset are already applied, so these are the same points the obstacle and wall detection use.
+- The hub writes the frames to `floorplan/recordings/tof_<date>_<time>.jsonl` and draws them on the floor plan; see `../AIHub/Readme.md`, section 4.5. The exact layout of the frame and the file is described in `../AIHub/robofriend/robot_recording.py`.
+- The status message shows `"rec":1` while the recording is on.
+
 ## Commands
 
 | Command | Description |
@@ -262,6 +279,7 @@ Locations of the map are not taught, so their walls are learned on the way:
 | `help`, `status`, `list`, `tof`, `wifi`, `motors` | information |
 | `test`, `cal`, `dist`, `scale <mm>` | motor test and calibration |
 | `floorcal`, `scan` | ToF floor plane fit, test sweep |
+| `tofrec on` / `off` | send every distance sensor frame to the hub (sensor recording) |
 | `teach`, `retrain`, `mark [name]`, `save`, `cancel` | training |
 | `goto <name or id>`, `resume` | drive to a location of the map or of the taught route; rejoin after manual driving |
 | `at <name or id> [@deg]` | the robot stands on this location (optional heading) |
@@ -282,14 +300,14 @@ The speeds, safety distances, scan options and orientation flags listed under "H
 | `OVERRIDE_RESUME_MS`, `REJOIN_*`, `FOLLOW_MAX_DEVIATION_MM` | manual override and rejoin |
 | `SCAN_HALF_RAD`, `SCAN_W` | sweep width and speed |
 | `LINE_TOL_MM`, `LINE_MIN_LEN_MM`, `MATCH_*`, `CORR_MAX_*` | line extraction, matching and acceptance limits |
-| `SCAN_AT_MARKS`, `SCAN_AT_ARRIVAL` | turn the scans off if you do not want the sweeps |
+| `DEF_SCAN_AT_MARKS`, `DEF_SCAN_AT_ARRIVAL` | defaults of the two sweep settings (both off) |
 
 ## Limitations
 
 - **Edge detection needs a downward-tilted sensor.** Edges closer than the steepest floor ray (about 100 mm ahead) are not visible. The robot reacts at 200 mm, which leaves a margin. Very dark or glossy floors can give no echo and may cause false drop-off alarms; the check needs at least 2 zones and only counts zones that saw the floor at start-up.
 - **Thin obstacles** (chair legs, cables) can slip between the 8x8 zones. Glass and mirrors are not seen.
 - **Scan correction needs walls.** In open space, hallways of featureless shape, or with moving objects around the mark, no correction is made and the plain snap is used. People walking through the sweep can create false lines; the residual check rejects most of them.
-- **Sweeps cost time** (about 12 s per mark at teaching and at arrival). Set `SCAN_AT_ARRIVAL false` if you do not need it.
+- **Sweeps cost time** (about 12 s per mark at teaching and at arrival), which is why they are off by default.
 - **No absolute reference.** Without a magnetometer, beacons or a map, the pose is relative to the homebase. Between marks the usual odometry drift remains (roughly 1-3 % of distance).
 - **IMU gaps:** reading a ToF frame blocks the I2C bus for about 25 ms. A second I2C bus (`Wire1`) for the MPU6050 would remove this.
 - **The wheel base and the gyro scale** are calibrated against each other. Gyro scale error (a few percent) is not corrected.
@@ -305,7 +323,7 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ linktest.cpp -o linktest && 
 ```
 
 - **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), RANSAC wall extraction, and the pose correction (a known 5° / (-60, 40) mm error is recovered).
-- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. It also **drives over the map** with a simple model of the robot (it moves as commanded, nothing in the way): route and arrival, the final turn, STOP halfway and a new goal from there, refusing far from the paths, `at` with and without a heading, the fallback to the taught route, storing, keeping and dropping wall scans, and location names that need escaping. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`.
+- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. It also **drives over the map** with a simple model of the robot (it moves as commanded, nothing in the way): route and arrival, the final turn, STOP halfway and a new goal from there, refusing far from the paths, `at` with and without a heading, the fallback to the taught route, storing, keeping and dropping wall scans, and location names that need escaping. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`. It also checks that the wall sweeps are off by default and switched off in settings stored by v0.6.0, and the sensor recording frames (`tofrec`).
 - **`usbmotortest`** checks the drive lines written to the USB serial port: field order (left, then right), each on a line of its own, value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a duration:
 
 ```

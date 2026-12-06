@@ -1,0 +1,165 @@
+"""
+Recordings of the robot's distance sensor (ToF, 8x8 zones) during a drive.
+
+With "tofrec on" the robot sends one binary frame per sensor frame (15 per
+second). They are written to a file and can be laid over the floor plan,
+to see what the sensor really delivers along walls and through doors.
+
+Frame, 468 bytes, little endian:
+    "TOFR", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg),
+    uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones
+    (row * 8 + column): uint8 status (5 = valid), int16 x, y, z in mm =
+    the point in the robot frame (x forward from the axle centre, y left,
+    z above the floor); 0 0 0 without a distance.
+
+File (JSON lines): a header line
+    {"type": "tofrec", "version": 1, "started": ..., "robot": ..., ...}
+then one line per frame
+    {"t": ms, "x": mm, "y": mm, "th": deg, "s": state, "f": floor fitted,
+     "z": [[zone, status, x, y, z], ...]}      (zones with a distance only)
+The pose is in the homebase frame, like everything the robot reports.
+
+No GUI code here; used by robot_link.py, robot_tab.py and robot_sim.py.
+"""
+
+import json
+import math
+import os
+import struct
+import time
+
+TAG = b"TOFR"
+HEAD_BYTES = 20
+FRAME_BYTES = HEAD_BYTES + 64 * 7
+STATES = ("IDLE", "TEACH", "FOLLOW", "ALIGN", "OVERRIDE", "SCAN", "CAL", "MANUAL")
+VALID = 5                        # zone status of a good measurement
+
+CELL_MM = 30                     # the points are collected in cells of this size
+LOW_Z_MM = 40                    # below: the floor
+WALL_Z_MM = 100                  # from here on a point counts as wall or furniture, below as a low object
+MAX_RANGE_MM = 3500
+
+
+def parse_frame(data):
+    """Binary frame -> {"t", "x", "y", "th", "s", "f", "z": [[zone, status, x, y, z], ...]} or None."""
+
+    if len(data) != FRAME_BYTES or data[:4] != TAG:
+        return None
+
+    ms, x, y, th, state, flags = struct.unpack_from("<IiihBB", data, 4)
+    zones = []
+    for i in range(64):
+        status, zx, zy, zz = struct.unpack_from("<Bhhh", data, HEAD_BYTES + i * 7)
+        if zx or zy or zz:
+            zones.append([i, status, zx, zy, zz])
+
+    return {"t": ms, "x": x, "y": y, "th": th / 100.0,
+            "s": STATES[state] if state < len(STATES) else str(state), "f": flags & 1, "z": zones}
+
+
+def pack_frame(ms, x, y, th_deg, state, fitted, zones):
+    """The opposite of parse_frame (for the simulated robot). zones: {zone: (status, x, y, z)}."""
+
+    data = bytearray(FRAME_BYTES)
+    data[:4] = TAG
+    struct.pack_into("<IiihBB", data, 4, int(ms) & 0xFFFFFFFF, int(round(x)), int(round(y)),
+                     int(round(th_deg * 100)), STATES.index(state) if state in STATES else 0, 1 if fitted else 0)
+    for i in range(64):
+        status, zx, zy, zz = zones.get(i, (255, 0, 0, 0))
+        struct.pack_into("<Bhhh", data, HEAD_BYTES + i * 7, status,
+                         *(max(-32768, min(32767, int(round(v)))) for v in (zx, zy, zz)))
+
+    return bytes(data)
+
+
+class Recording:
+    """What is drawn on the map: the cells in which something was seen, and where the robot drove."""
+
+    def __init__(self):
+        self.frames = 0
+        self.points = 0
+        self.cells = {}              # (ix, iy) in CELL_MM steps, homebase frame -> 1 = wall height, 0 = low object
+        self.track = []              # [(x, y)] mm, homebase frame
+        self.file = None
+        self.meta = {}
+        self.started = time.time()
+        self.seconds = 0.0           # robot time between the first and the last frame
+        self._t0 = None
+
+    def add(self, frame):
+
+        self.frames += 1
+        if self._t0 is None:
+            self._t0 = frame["t"]
+        self.seconds = ((frame["t"] - self._t0) & 0xFFFFFFFF) / 1000.0
+
+        x, y = frame["x"], frame["y"]
+        if not self.track or math.hypot(x - self.track[-1][0], y - self.track[-1][1]) >= 20:
+            self.track.append((x, y))
+
+        th = math.radians(frame["th"])
+        c, s = math.cos(th), math.sin(th)
+
+        for _, status, zx, zy, zz in frame["z"]:
+            if status != VALID or zz < LOW_Z_MM or math.hypot(zx, zy) > MAX_RANGE_MM:
+                continue
+            key = (int((x + c * zx - s * zy) // CELL_MM), int((y + s * zx + c * zy) // CELL_MM))
+            kind = 1 if zz >= WALL_Z_MM else 0
+            if self.cells.get(key, -1) < kind:
+                self.cells[key] = kind
+            self.points += 1
+
+    def summary(self):
+        return f"{self.frames} sensor frames in {self.seconds:.0f} s, {len(self.cells)} cells with points"
+
+
+class Recorder(Recording):
+    """A recording that is also written to a file."""
+
+    def __init__(self, folder, meta):
+
+        super().__init__()
+        os.makedirs(folder, exist_ok=True)
+        self.file = os.path.join(folder, time.strftime("tof_%Y%m%d_%H%M%S.jsonl"))
+        self.meta = dict(meta, type="tofrec", version=1, started=time.strftime("%Y-%m-%d %H:%M:%S"))
+        self._out = open(self.file, "w", encoding="utf-8")
+        self._out.write(json.dumps(self.meta, separators=(",", ":")) + "\n")
+
+    @property
+    def open(self):
+        return self._out is not None
+
+    def add(self, frame):
+
+        super().add(frame)
+        if self._out is not None:
+            self._out.write(json.dumps(frame, separators=(",", ":")) + "\n")
+
+    def close(self):
+
+        if self._out is not None:
+            self._out.close()
+            self._out = None
+
+
+def load(path):
+    """Recording file -> Recording (with .meta and .file). Raises ValueError if it is not one."""
+
+    rec = Recording()
+    rec.file = path
+
+    with open(path, encoding="utf-8") as f:
+        try:
+            rec.meta = json.loads(f.readline())
+        except ValueError:
+            rec.meta = None
+        if not isinstance(rec.meta, dict) or rec.meta.get("type") != "tofrec":
+            raise ValueError("not a sensor recording")
+        for line in f:
+            try:
+                frame = json.loads(line)
+                rec.add(frame)
+            except (ValueError, KeyError, TypeError):
+                continue                 # a line cut off at the end of the file
+
+    return rec

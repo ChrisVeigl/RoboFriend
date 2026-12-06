@@ -14,7 +14,7 @@ robot -> hub
   status     s (state), x, y (mm), th (deg), v, w, idx, tgt (goal), at
              (map location the robot stands on), obst, cliff, blk, clf,
              fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
-             nav {ok, crc, nodes, edges, grid, scans}, mem {free, blk, min}, up  (2 - 10 per second)
+             nav {ok, crc, nodes, edges, grid, scans}, mem {free, blk, min}, rec, up  (2 - 10 per second)
   event      seq, line (one JSON line of the robot's console)
   path       v, src (path = taught route, rec = recording, nav = the map
              route the robot is driving), n, nb, marks [{n, x, y, th, idx, l}]
@@ -22,6 +22,7 @@ robot -> hub
              int16 x, y per point (cm): n route points, then nb points of
              the stored route while a new one is recorded
   scan       v, n, followed by binary frames "SCAN" (same layout)
+  binary frames "TOFR": the distance sensor while recording (robot_recording.py)
   settings   values {key: {v, mn, mx}}  (switches have only v)
   ack        id, ok, err      answer to a cmd with an id
   file_ok / file_error        name, err
@@ -45,6 +46,8 @@ import threading
 import time
 import zlib
 from collections import deque
+
+from .robot_recording import Recorder, parse_frame
 
 # Without a status message for this long the robot counts as not responding.
 STATUS_TIMEOUT_SECONDS = 3.0
@@ -78,7 +81,8 @@ class RobotLink:
         self.events = deque(maxlen=max_events)   # (seq, dict or None, raw line)
 
         # Counters the window polls to see what changed.
-        self.rev = {"link": 0, "status": 0, "settings": 0, "path": 0, "scan": 0, "events": 0}
+        self.rev = {"link": 0, "status": 0, "settings": 0, "path": 0, "scan": 0, "events": 0, "rec": 0}
+        self.recording = None            # robot_recording.Recorder: the sensor recording in progress, or the last one
 
         self._pending = {}               # "PATH" / "SCAN" -> header being filled
         self._acks = {}                  # command id -> [Event, result]
@@ -252,6 +256,47 @@ class RobotLink:
 
         return self._send({"type": "set", "values": clean})
 
+    def record_start(self, folder):
+        """Start recording the distance sensor into a new file in `folder`. Returns (ok, error text)."""
+
+        if not self.responding:
+            return False, "robot not connected"
+
+        try:
+            recorder = Recorder(folder, {"robot": self.name, "firmware": self.firmware,
+                                         "nav_crc": (self.status.get("nav") or {}).get("crc")})
+        except OSError as error:
+            return False, f"cannot write the recording ({error})"
+
+        with self._lock:
+            if self.recording is not None:
+                self.recording.close()
+            self.recording = recorder
+            self.rev["rec"] += 1
+
+        ok, err = self.command("tofrec on", wait=2.0)
+        if not ok:
+            recorder.close()
+
+        return ok, err
+
+    def record_stop(self):
+        """End the recording. Returns the Recorder (its file is closed) or None."""
+
+        self.command("tofrec off")
+
+        with self._lock:
+            recorder = self.recording
+            if recorder is not None:
+                recorder.close()
+            self.rev["rec"] += 1
+
+        return recorder
+
+    @property
+    def recording_on(self):
+        return self.recording is not None and self.recording.open
+
     def reboot(self):
         return self._send({"type": "reboot"})
 
@@ -345,6 +390,9 @@ class RobotLink:
             self._ws = None
             self._pending.clear()
             self.rev["link"] += 1
+            if self.recording is not None:           # the robot ends its recording with the connection
+                self.recording.close()
+                self.rev["rec"] += 1
 
             waiting = list(self._acks.values()) + list(self._file_events.values())
 
@@ -419,6 +467,14 @@ class RobotLink:
             return
 
         tag = data[:4].decode("ascii", "replace")
+
+        if tag == "TOFR":
+            frame = parse_frame(data)
+            with self._lock:
+                if frame is not None and self.recording is not None and self.recording.open:
+                    self.recording.add(frame)
+                    self.rev["rec"] += 1
+            return
 
         with self._lock:
 

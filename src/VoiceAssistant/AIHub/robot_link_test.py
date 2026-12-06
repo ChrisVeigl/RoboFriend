@@ -136,7 +136,7 @@ def main():
     sim = SimThread(port, "secret", speed=8.0)
     check(wait_for(lambda: link.responding), "the simulated robot connects and reports its status")
     snap = link.snapshot()
-    check(snap["name"] == "sim" and snap["firmware"] == "0.6.0-sim" and snap["limits"]["nodes"] == 32
+    check(snap["name"] == "sim" and snap["firmware"] == "0.6.1-sim" and snap["limits"]["nodes"] == 32
           and snap["limits"]["edges"] == 50, "name, firmware version and limits are known")
     check(wait_for(lambda: link.settings.get("vCruise", {}).get("v") == 150), "settings arrive after the connection")
     check(wait_for(lambda: any(d and d.get("link") == "up" for _, d, _ in link.events_after(0))),
