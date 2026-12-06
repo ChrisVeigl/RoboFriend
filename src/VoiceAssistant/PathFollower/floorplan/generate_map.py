@@ -19,14 +19,16 @@ Map frame (all outputs):
   x       = to the right in the drawing (parallel to the long top facade), metres
   y       = up in the drawing, metres  -> right-handed, heading is counter-clockwise from +x
 """
-import argparse, json, math, os, re, xml.etree.ElementTree as ET
+import argparse, json, math, os, re, shutil, subprocess, tempfile, xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SVG_IN = os.path.join(HERE, 'floorplan.svg')
 SVG_OUT = os.path.join(HERE, 'floorplan_map.svg')
+PNG_OUT = os.path.join(HERE, 'floorplan_map.png')
 MAP_DIR = os.path.join(HERE, 'map')
+README = os.path.join(HERE, 'README.md')
 
 # ---------------------------------------------------------------- scale -----------------------------
 # The PDF was exported from CAD at 1:100.  1 SVG user unit = 1 px @ 96 dpi = 0.26458 mm on paper
@@ -62,6 +64,9 @@ ROOMS = [
 ]
 DOOR_CLOSE_M = 0.10   # gaps narrower than 2x this are closed when separating rooms
 
+# Layer whose black objects are furniture (obstacles that --no-furniture leaves out)
+FURNITURE_LAYER = '_001_Einrichtung Neu'
+
 # Layers of the drawing that are hidden in floorplan_map.svg (electrical setting-out, pink dims)
 HIDE_LAYERS = ['layer-oc2', 'layer-oc8', 'layer-oc22', 'layer-oc23']
 
@@ -88,75 +93,232 @@ def parse_transform(s):
     return M
 
 
+def _arc_points(p0, rx, ry, phi, large, sweep, p1, n=16):
+    """Flatten an SVG elliptical arc (endpoint form) into n points (without p0)."""
+    if rx == 0 or ry == 0 or np.allclose(p0, p1):
+        return [p1]
+    rx, ry = abs(rx), abs(ry); c, s = math.cos(math.radians(phi)), math.sin(math.radians(phi))
+    dx, dy = (p0 - p1) / 2
+    x1, y1 = c * dx + s * dy, -s * dx + c * dy
+    lam = x1 ** 2 / rx ** 2 + y1 ** 2 / ry ** 2
+    if lam > 1:
+        rx, ry = rx * math.sqrt(lam), ry * math.sqrt(lam)
+    num = rx ** 2 * ry ** 2 - rx ** 2 * y1 ** 2 - ry ** 2 * x1 ** 2
+    co = math.sqrt(max(0.0, num / (rx ** 2 * y1 ** 2 + ry ** 2 * x1 ** 2)))
+    if large == sweep:
+        co = -co
+    cx1, cy1 = co * rx * y1 / ry, -co * ry * x1 / rx
+    cx, cy = c * cx1 - s * cy1 + (p0[0] + p1[0]) / 2, s * cx1 + c * cy1 + (p0[1] + p1[1]) / 2
+    a0 = math.atan2((y1 - cy1) / ry, (x1 - cx1) / rx)
+    a1 = math.atan2((-y1 - cy1) / ry, (-x1 - cx1) / rx)
+    da = a1 - a0
+    if sweep and da < 0:
+        da += 2 * math.pi
+    elif not sweep and da > 0:
+        da -= 2 * math.pi
+    out = []
+    for t in np.linspace(0, 1, n + 1)[1:]:
+        a = a0 + da * t
+        out.append(np.array([cx + rx * math.cos(a) * c - ry * math.sin(a) * s,
+                             cy + rx * math.cos(a) * s + ry * math.sin(a) * c]))
+    out[-1] = np.array(p1, float)
+    return out
+
+
 def parse_path(d):
-    """Return a list of (points, closed) sub-paths; cubic curves are flattened."""
+    """Return a list of (points, closed) sub-paths. Supports M L H V C S Q T A Z (absolute and
+    relative); curves and arcs are flattened into short line segments."""
     toks = TOK.findall(d); i = 0; cmd = None
     cur = np.zeros(2); start = np.zeros(2); subs = []; pts = []
+    last_ctrl = None; last_cmd = ''
 
     def num():
         nonlocal i
         v = float(toks[i]); i += 1; return v
+
+    def flag():   # arc flags may be written without separators ("a5 5 0 011 1")
+        nonlocal i
+        t = toks[i]
+        if len(t) > 1 and t[0] in '01' and not t.startswith(('0.', '1.')):
+            toks[i] = t[1:]; return int(t[0])
+        i += 1; return int(float(t))
+
+    def bez(ctrls, p):
+        P = [cur] + ctrls + [p]
+        for t in np.linspace(0, 1, 9)[1:]:
+            if len(P) == 4:
+                pts.append((1-t)**3*P[0] + 3*(1-t)**2*t*P[1] + 3*(1-t)*t*t*P[2] + t**3*P[3])
+            else:
+                pts.append((1-t)**2*P[0] + 2*(1-t)*t*P[1] + t*t*P[2])
     while i < len(toks):
         if toks[i].isalpha():
             cmd = toks[i]; i += 1
         rel = cmd.islower(); C = cmd.upper()
+        off = cur if rel else np.zeros(2)
         if C == 'Z':
             if pts:
                 pts.append(start.copy()); subs.append((pts, True)); pts = []
-            cur = start.copy(); continue
+            cur = start.copy(); last_cmd = 'Z'; continue
         if C == 'M':
             if pts:
                 subs.append((pts, False))
-            p = np.array([num(), num()]); cur = cur + p if rel else p
-            start = cur.copy(); pts = [cur.copy()]; cmd = 'l' if rel else 'L'; continue
+            cur = off + np.array([num(), num()])
+            start = cur.copy(); pts = [cur.copy()]; cmd = 'l' if rel else 'L'; last_cmd = 'M'; continue
+        if not pts:
+            pts = [cur.copy()]
+        ctrl = None
         if C == 'L':
-            p = np.array([num(), num()]); cur = cur + p if rel else p
+            cur = off + np.array([num(), num()]); pts.append(cur.copy())
         elif C == 'H':
-            x = num(); cur = np.array([cur[0] + x if rel else x, cur[1]])
+            x = num(); cur = np.array([cur[0] + x if rel else x, cur[1]]); pts.append(cur.copy())
         elif C == 'V':
-            y = num(); cur = np.array([cur[0], cur[1] + y if rel else y])
-        elif C == 'C':
-            c1 = np.array([num(), num()]); c2 = np.array([num(), num()]); p = np.array([num(), num()])
-            if rel:
-                c1, c2, p = c1 + cur, c2 + cur, p + cur
-            if not pts:
-                pts = [cur.copy()]
-            for t in np.linspace(0, 1, 9)[1:]:
-                pts.append((1-t)**3*cur + 3*(1-t)**2*t*c1 + 3*(1-t)*t*t*c2 + t**3*p)
-            cur = p; continue
+            y = num(); cur = np.array([cur[0], cur[1] + y if rel else y]); pts.append(cur.copy())
+        elif C in 'CS':
+            if C == 'C':
+                c1 = off + np.array([num(), num()])
+            else:
+                c1 = 2 * cur - last_ctrl if last_cmd in 'CS' and last_ctrl is not None else cur.copy()
+            c2 = off + np.array([num(), num()]); p = off + np.array([num(), num()])
+            bez([c1, c2], p); cur = p; ctrl = c2
+        elif C in 'QT':
+            if C == 'Q':
+                c1 = off + np.array([num(), num()])
+            else:
+                c1 = 2 * cur - last_ctrl if last_cmd in 'QT' and last_ctrl is not None else cur.copy()
+            p = off + np.array([num(), num()])
+            bez([c1], p); cur = p; ctrl = c1
+        elif C == 'A':
+            rx, ry, phi = num(), num(), num(); la, sw = flag(), flag()
+            p = off + np.array([num(), num()])
+            pts.extend(_arc_points(cur, rx, ry, phi, la, sw, p)); cur = p
         else:
             raise ValueError('unsupported path command ' + cmd)
-        if not pts:
-            pts = [start.copy()]
-        pts.append(cur.copy())
+        last_ctrl = ctrl; last_cmd = C
     if pts:
         subs.append((pts, False))
     return subs
 
 
+# ---- other SVG shapes (rect, circle, ellipse, line, polyline, polygon) -> point lists ----------------
+def _len(v, default=0.0):
+    m = re.match(r'\s*([-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?)', v or '')
+    return float(m.group(1)) if m else default
+
+
+def shape_subpaths(tag, c):
+    """Return (sub-paths, curved) for a basic shape element, or None for other tags."""
+    if tag == 'rect':
+        x, y, w, h = (_len(c.get(k)) for k in ('x', 'y', 'width', 'height'))
+        if w <= 0 or h <= 0:
+            return [], False
+        rx = _len(c.get('rx'), -1); ry = _len(c.get('ry'), -1)
+        rx = ry if rx < 0 else rx; ry = rx if ry < 0 else ry
+        rx, ry = max(0.0, min(rx, w / 2)), max(0.0, min(ry, h / 2))
+        if rx == 0 or ry == 0:
+            P = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
+            return [([np.array(p, float) for p in P], True)], False
+        d = (f'M{x + rx},{y}H{x + w - rx}A{rx},{ry} 0 0 1 {x + w},{y + ry}V{y + h - ry}'
+             f'A{rx},{ry} 0 0 1 {x + w - rx},{y + h}H{x + rx}A{rx},{ry} 0 0 1 {x},{y + h - ry}'
+             f'V{y + ry}A{rx},{ry} 0 0 1 {x + rx},{y}Z')
+        return parse_path(d), True
+    if tag in ('circle', 'ellipse'):
+        cx, cy = _len(c.get('cx')), _len(c.get('cy'))
+        if tag == 'circle':
+            rx = ry = _len(c.get('r'))
+        else:
+            rx, ry = _len(c.get('rx')), _len(c.get('ry'))
+        if rx <= 0 or ry <= 0:
+            return [], True
+        a = np.linspace(0, 2 * math.pi, 33)
+        P = [np.array([cx + rx * math.cos(t), cy + ry * math.sin(t)]) for t in a]
+        return [(P, True)], True
+    if tag == 'line':
+        P = [np.array([_len(c.get('x1')), _len(c.get('y1'))]), np.array([_len(c.get('x2')), _len(c.get('y2'))])]
+        return [(P, False)], False
+    if tag in ('polyline', 'polygon'):
+        v = [float(t) for t in TOK.findall(c.get('points', '')) if not t.isalpha()]
+        P = [np.array(v[k:k + 2]) for k in range(0, len(v) - 1, 2)]
+        if len(P) < 2:
+            return [], False
+        if tag == 'polygon':
+            P.append(P[0].copy())
+        return [(P, tag == 'polygon')], False
+    return None
+
+
+STYLE_KEYS = ('stroke', 'fill', 'stroke-width', 'display')
+COLOR_NAMES = {'black': '#000000', 'white': '#ffffff', 'red': '#ff0000'}
+
+
+def norm_color(v):
+    """'#000', 'black', 'rgb(0,0,0)', '#000000ff' -> '#000000'; None/'none' stay as they are."""
+    if v is None:
+        return None
+    v = v.strip().lower()
+    if v in COLOR_NAMES:
+        return COLOR_NAMES[v]
+    m = re.fullmatch(r'rgb\(\s*(\d+)%?\s*,\s*(\d+)%?\s*,\s*(\d+)%?\s*\)', v)
+    if m:
+        return '#%02x%02x%02x' % tuple(min(255, int(x)) for x in m.groups())
+    if re.fullmatch(r'#[0-9a-f]{3}', v):
+        return '#' + ''.join(ch * 2 for ch in v[1:])
+    if re.fullmatch(r'#[0-9a-f]{8}', v):
+        return v[:7]
+    return v
+
+
 def style(s, key):
-    m = re.search(key + r':([^;]+)', s or '')
-    return m.group(1) if m else None
+    m = re.search(r'(?:^|;)\s*' + re.escape(key) + r'\s*:([^;]+)', s or '')
+    return m.group(1).strip() if m else None
+
+
+def element_style(c, inherited):
+    """Effective stroke / fill / stroke-width: style attribute > presentation attribute > parent."""
+    st = c.get('style', ''); out = dict(inherited)
+    for k in STYLE_KEYS:
+        v = style(st, k)
+        if v is None:
+            v = c.get(k)
+        if v is not None and v != 'inherit':
+            out[k] = v
+    return out
 
 
 def load_elements(fn):
+    """All drawn geometry in SVG user units: paths and basic shapes, with transforms and inherited styles."""
     root = ET.parse(fn).getroot(); out = []
+    defaults = {'stroke': 'none', 'fill': '#000000', 'stroke-width': '1', 'display': 'inline'}
 
-    def rec(e, M, layer):
+    def rec(e, M, layer, inh):
         for c in e:
             tag = c.tag.replace(SVGNS, '')
+            if tag in ('defs', 'clipPath', 'mask', 'symbol', 'metadata', 'title', 'desc', 'text'):
+                continue
+            sty = element_style(c, inh)
+            if sty.get('display', '').strip() == 'none':
+                continue
             Mc = M @ parse_transform(c.get('transform'))
-            if tag == 'g':
-                rec(c, Mc, c.get(LABEL) or layer)
-            elif tag == 'path':
-                st = c.get('style', ''); d = c.get('d')
-                scale = math.sqrt(abs(np.linalg.det(Mc[:2, :2])))
-                for pts, closed in parse_path(d):
-                    P = np.array(pts); P = (Mc[:2, :2] @ P.T).T + Mc[:2, 2]
-                    out.append(dict(layer=layer, pts=P, closed=closed, curved=bool(re.search('[cC]', d)),
-                                    stroke=style(st, 'stroke'), fill=style(st, 'fill'),
-                                    sw=float(style(st, 'stroke-width') or 1) * scale))
-    rec(root, np.eye(3), None)
+            if tag in ('g', 'a', 'switch'):
+                rec(c, Mc, (c.get(LABEL) if c.get('{http://www.inkscape.org/namespaces/inkscape}groupmode') == 'layer'
+                            else None) or layer, sty)
+                continue
+            if tag == 'path':
+                d = c.get('d') or ''
+                subs, curved = parse_path(d), bool(re.search('[cCsSqQtTaA]', d))
+            else:
+                res = shape_subpaths(tag, c)
+                if res is None:
+                    continue
+                subs, curved = res
+            scale = math.sqrt(abs(np.linalg.det(Mc[:2, :2])))
+            for pts, closed in subs:
+                if len(pts) < 2:
+                    continue
+                P = np.array(pts); P = (Mc[:2, :2] @ P.T).T + Mc[:2, 2]
+                out.append(dict(layer=layer, tag=tag, pts=P, closed=closed, curved=curved,
+                                stroke=norm_color(sty['stroke']), fill=norm_color(sty['fill']),
+                                sw=_len(sty['stroke-width'], 1.0) * scale))
+    rec(root, np.eye(3), None, defaults)
     return out
 
 
@@ -172,8 +334,8 @@ def classify(e):
         if st != '#000000' or e['curved']:                   # door swing arcs
             return None
         return 'wall'
-    if L == '_001_Einrichtung Neu' and st == '#000000':
-        return 'furniture'
+    if L == FURNITURE_LAYER and (st == '#000000' or (st in (None, 'none') and e['fill'] == '#000000')):
+        return 'furniture'                                   # black outline, or black fill without outline
     return None
 
 
@@ -410,10 +572,64 @@ def build(args):
         json.dump(meta, f, indent=2, ensure_ascii=False)
 
     write_svg(g, floor, free, drivable, rooms, args)
+    update_readme(meta)
+    export_png()
     print(json.dumps(meta['totals']))
     for r in meta['rooms']:
         print(f"{r['id']:2d} {r['name']:18s} {r['clear_width_m']:5.2f} x {r['clear_depth_m']:5.2f} m  "
               f"floor {r['floor_area_m2']:6.2f} m2  drivable(centre) {r['drivable_centre_area_m2']:6.2f} m2")
+
+
+def export_png():
+    """Render floorplan_map.svg to floorplan_map.png with Inkscape, if it is installed."""
+    exe = shutil.which('inkscape')
+    if not exe:
+        print('note: inkscape not found, floorplan_map.png not updated')
+        return
+    area = f'{WIN_X0 - 15:.0f}:{WIN_Y0 - 15:.0f}:{WIN_X1 + 200:.0f}:{WIN_Y1 + 15:.0f}'
+    # a snap-packaged Inkscape can only use non-hidden folders in the home folder -> render there
+    tmp = tempfile.mkdtemp(prefix='floorplan_png_', dir=os.path.expanduser('~'))
+    try:
+        svg, png = os.path.join(tmp, 'map.svg'), os.path.join(tmp, 'map.png')
+        shutil.copy(SVG_OUT, svg)
+        subprocess.run([exe, svg, '-o', png, f'--export-area={area}', '-w', '2600',
+                        '--export-background=white'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=300)
+        if os.path.exists(png):
+            shutil.copy(png, PNG_OUT)
+        else:
+            print('note: inkscape export failed, floorplan_map.png not updated')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+README_BEGIN = '<!-- rooms-table:begin (generated by generate_map.py, do not edit) -->'
+README_END = '<!-- rooms-table:end -->'
+
+
+def update_readme(meta):
+    """Replace the room table between the markers in README.md (if the markers exist)."""
+    if not os.path.exists(README):
+        return
+    txt = open(README, encoding='utf-8').read()
+    a, b = txt.find(README_BEGIN), txt.find(README_END)
+    if a < 0 or b < a:
+        print('note: README.md has no rooms-table markers, table not updated')
+        return
+    furn = 'furniture is an obstacle' if meta['furniture_is_obstacle'] else 'furniture ignored'
+    rows = [f"Robot radius {meta['robot_radius_m']} m, {furn}. "
+            f"Total floor {meta['totals']['floor_area_m2']:.1f} m², drivable (centre) "
+            f"{meta['totals']['drivable_centre_area_m2']:.1f} m².", '',
+            '| id | Room | clear W × D (m) | floor m² | drivable (centre) m² |', '|---|---|---|---|---|']
+    for r in meta['rooms']:
+        drv = f"{r['drivable_centre_area_m2']:.1f}"
+        if r['drivable_centre_area_m2'] == 0:
+            drv += ' (not reachable)'
+        rows.append(f"| {r['id']} | {r['name']} | {r['clear_width_m']:.2f} × {r['clear_depth_m']:.2f} | "
+                    f"{r['floor_area_m2']:.1f} | {drv} |")
+    txt = txt[:a + len(README_BEGIN)] + '\n' + '\n'.join(rows) + '\n' + txt[b:]
+    with open(README, 'w', encoding='utf-8') as f:
+        f.write(txt)
 
 
 # inner wall corners used as landmarks (SVG units, read from the wall geometry)
