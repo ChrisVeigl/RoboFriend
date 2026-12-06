@@ -8,7 +8,7 @@ python3 generate_map.py --robot-radius 0.20  # bigger safety margin
 python3 generate_map.py --no-furniture       # ignore tables, chairs, kitchen
 ```
 
-The script needs only `numpy` and `Pillow`. It reads `floorplan.svg` but never changes it. Every run writes all outputs again and updates the room table in this README.
+The script needs only `numpy` and `Pillow`. It reads `floorplan.svg` but never changes it. (The only script that does is `scan_overlay.py --install`, which adds one layer; see "Correcting the plan with the robot's sensor".) Every run writes all outputs again and updates the room table in this README.
 
 ## Outputs
 
@@ -20,6 +20,45 @@ The script needs only `numpy` and `Pillow`. It reads `floorplan.svg` but never c
 | `map/drivable.png` | 255 where the robot **centre** may be: free floor, at least the robot radius away from walls and furniture, connected to the open office. Plan paths on this image and treat the robot as a point. |
 | `map/rooms.png` | Room id per cell (pixel value 1…9, 0 = none). |
 | `map/map.json` | Frame definition, scale, rooms (areas, clear width and depth, where they were measured, bounding box, centroid), keep-out polygons, landmarks. |
+
+## Correcting the plan with the robot's sensor
+
+Furniture gets moved and the architect's plan is not always right. The robot can record what its distance sensor sees while it drives, and `scan_overlay.py` lays these points over the plan, so the drawing can be corrected where it differs.
+
+```bash
+python3 scan_overlay.py --install     # once: adds the layer "ROBOT SCAN" to floorplan.svg
+python3 scan_overlay.py               # after new recordings: updates the overlay
+```
+
+1. **Record.** In the Robot tab of the voice assistant, page *Service*: *Start recording*, drive the robot, *Stop recording* (`../../AIHub/Readme.md`, section 4.5). The files go to `recordings/`.
+2. **Update the overlay.** Run `python3 scan_overlay.py`, or press *Update plan overlay* in the Robot tab. It combines all recordings and prints the places where plan and sensor disagree.
+3. **Correct the plan.** Open `floorplan.svg` in Inkscape. The locked layer **ROBOT SCAN** on top shows the points in the right place; move or redraw the furniture underneath. The layer links the picture `map/scan_overlay.png`, so it is up to date whenever the drawing is opened. Hide the layer with the eye symbol when it is in the way.
+4. **Regenerate the map** with `python3 generate_map.py`, check the paths in the navigation editor, export, and upload the map to the robot.
+
+| Colour | Meaning |
+|---|---|
+| red | Seen at wall height (10 cm above the floor and more). Pale: one recording saw it and another one looked past that place, so it was moved meanwhile. |
+| orange | Low objects, 4 to 10 cm high. |
+| magenta | **Unknown:** something stands where the plan shows free floor, more than 15 cm away from anything drawn. |
+| blue | **Seen through:** the plan shows a wall or furniture there, but the sensor looked through it. |
+| grey line | The way of the robot. |
+
+| File | Content |
+|---|---|
+| `map/scan_overlay.png` | Transparent picture with the size of the map grid (2 cm per pixel), shown by the layer in `floorplan.svg`. |
+| `map/scan_preview.png` | The same on top of `floorplan_map.png`, to look at without Inkscape. |
+| `map/scan_report.json` | The unknown and seen-through places: position in map metres, size, room. |
+
+What to keep in mind:
+
+- **The points are only as good as the robot's position.** They are placed where the robot believed it was: within a few centimetres near the homebase, 20 to 30 cm off after 10 to 15 m. Put the robot exactly on the homebase before recording, and use `--max-drive 8` to take only the first metres of every recording. A wall that appears shifted or rotated as a whole is drift, not a wrong plan.
+- **Several recordings are better than one.** What moved between two recordings (chairs) turns pale; what stays is probably fixed.
+- **The sensor sits low** and looks only about 22° upwards. It sees table and chair legs, cabinets, sofas and walls, not table tops. Tables are therefore normally "seen through".
+- **"Seen through" needs something behind.** The sensor can only prove that a place is empty if it saw something further along the same ray, within its range of about 3.5 m.
+- **The robot never changes the plan.** The overlay is a help for drawing; `generate_map.py` ignores the layer, and it is hidden in `floorplan_map.svg`.
+- A recording made while the robot had another map is skipped, because the homebase may have been somewhere else (`--force` uses it anyway). `--uninstall` removes the layer from `floorplan.svg`.
+
+`python3 scan_overlay_test.py` tests the script with made-up recordings: a robot with a perfect position drives the paths through a world with an extra box and a missing piece of the plan; the box must come out as unknown, the missing piece as seen through, and nothing else.
 
 ## Navigation editor: homebase, locations and paths
 

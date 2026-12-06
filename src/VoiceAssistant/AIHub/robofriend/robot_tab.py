@@ -446,6 +446,7 @@ class RobotTab:
         self.record_button.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
         ttk.Button(f, text="Show a recording...", command=self.record_open).grid(row=0, column=1, sticky="ew", padx=2, pady=2)
         ttk.Button(f, text="Hide", command=self.record_hide).grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Button(f, text="Update plan overlay", command=self.plan_overlay).grid(row=1, column=0, sticky="ew", padx=2, pady=2)
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
         self.record_label = ttk.Label(f, text="Records what the distance sensor sees while the robot drives, "
@@ -762,6 +763,29 @@ class RobotTab:
     def record_hide(self):
         self.shown_rec = None
         self.redraw()
+
+    def plan_overlay(self):
+        """All recordings -> the overlay for correcting the floor plan (floorplan/scan_overlay.py)."""
+
+        script = os.path.join(self.map.folder, "scan_overlay.py")
+        if not os.path.exists(script):
+            self.log_add(f"Not found: {script}", "error")
+            return
+
+        def work():
+            done = subprocess.run([sys.executable, script], cwd=self.map.folder, capture_output=True, text=True,
+                                  timeout=300)
+            lines = [line for line in (done.stdout + done.stderr).splitlines() if line.strip()]
+            if done.returncode != 0:
+                return "Plan overlay failed: " + (lines[-1] if lines else "no output"), "error"
+            unknown = sum(1 for line in lines if line.startswith("  x ")) if lines else 0
+            head = next((line for line in lines if "recording(s)" in line), "")
+            return (f"Plan overlay updated: {head} {unknown} place(s) where plan and sensor disagree. "
+                    "Open floorplan.svg in Inkscape (layer ROBOT SCAN), or look at map/scan_preview.png; "
+                    "the list is in map/scan_report.json."), "event"
+
+        self.log_add("Updating the plan overlay from all recordings ...", "own")
+        self._background(work)
 
     def _record_refresh(self):
         """Label and button of the recording; the map gets the new points about once a second."""

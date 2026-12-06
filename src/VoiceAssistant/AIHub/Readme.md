@@ -393,6 +393,8 @@ python robot_skill_test.py
 3. *Stop recording*. The file is `../PathFollower/floorplan/recordings/tof_<date>_<time>.jsonl` (about 10 KB per second).
 4. *Show a recording...* lays an older file over the map, *Hide* removes it. The checkbox *Sensor recording* above the map switches the overlay on and off.
 
+**Correcting the floor plan.** *Update plan overlay* combines all recordings into a picture that `floorplan.svg` shows as a layer, and lists where the plan and the sensor disagree (something standing on free floor, or drawn furniture the sensor looked through). You then correct the drawing in Inkscape on top of the real points. See `../PathFollower/floorplan/README.md`, "Correcting the plan with the robot's sensor".
+
 Where red points form a straight line on a wall of the floor plan, the sensor can use that wall; where they are scattered or shifted, it cannot. The points are placed with the position the robot believed it had, so a wall that appears beside its drawn line also shows the drift of the robot. The file keeps every zone of every frame (see `robofriend/robot_recording.py` for the layout), so it can be analysed further.
 
 ```powershell

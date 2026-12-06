@@ -11,6 +11,7 @@
    inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
    xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
    xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
    xmlns="http://www.w3.org/2000/svg"
    xmlns:svg="http://www.w3.org/2000/svg">
   <defs
@@ -14798,6 +14799,21 @@
      id="layer-oc25"
      inkscape:groupmode="layer"
      inkscape:label="G_PLANKOPF" />
+  <g
+     inkscape:groupmode="layer"
+     id="robot-scan" style="display:none"
+     inkscape:label="ROBOT SCAN (sensor recordings, scan_overlay.py)"
+     sodipodi:insensitive="true">
+    <image
+       id="robot-scan-image"
+       x="95.0000"
+       y="365.0000"
+       width="910.1102"
+       height="835.2756"
+       preserveAspectRatio="none"
+       style="image-rendering:pixelated"
+       xlink:href="map/scan_overlay.png" />
+  </g>
 <g inkscape:groupmode="layer" id="robot-grid" inkscape:label="ROBOT 4 metric grid (1 m)">
 <path d="M95.00 1200.28V365.00" style="stroke:#1e88e5;stroke-opacity:0.45;stroke-width:0.5;fill:none"/>
 <text x="95.00" y="363.00" style="font:6px sans-serif;fill:#1565c0;text-anchor:middle">0</text>

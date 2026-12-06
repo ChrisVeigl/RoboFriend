@@ -269,6 +269,7 @@ To judge what the distance sensor can contribute to the position while the robot
 - `tofrec on` / `tofrec off` (or *Start recording* in the Robot tab, page *Service*). The recording also ends when the hub connection is lost.
 - While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 468 bytes each (about 7 KB per second). Driving is not affected.
 - A frame holds the time, the pose (x, y, heading at the time of the frame), the state, and for each of the 64 zones the status and the measured point in the robot frame: x forward from the axle centre, y to the left, z above the floor, in mm. The floor fit and the sensor offset are already applied, so these are the same points the obstacle and wall detection use.
+- The recordings are also the basis for correcting the floor plan: `floorplan/scan_overlay.py` lays them over the drawing (`floorplan/README.md`, "Correcting the plan with the robot's sensor").
 - The hub writes the frames to `floorplan/recordings/tof_<date>_<time>.jsonl` and draws them on the floor plan; see `../AIHub/Readme.md`, section 4.5. The exact layout of the frame and the file is described in `../AIHub/robofriend/robot_recording.py`.
 - The status message shows `"rec":1` while the recording is on.
 

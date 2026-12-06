@@ -68,7 +68,8 @@ DOOR_CLOSE_M = 0.10   # gaps narrower than 2x this are closed when separating ro
 FURNITURE_LAYER = '_001_Einrichtung Neu'
 
 # Layers of the drawing that are hidden in floorplan_map.svg (electrical setting-out, pink dims)
-HIDE_LAYERS = ['layer-oc2', 'layer-oc8', 'layer-oc22', 'layer-oc23']
+HIDE_LAYERS = ['layer-oc2', 'layer-oc8', 'layer-oc22', 'layer-oc23',
+               'robot-scan']    # the sensor overlay of scan_overlay.py: for editing the plan, not part of the map
 
 # ---------------------------------------------------------------- SVG parsing -----------------------
 SVGNS = '{http://www.w3.org/2000/svg}'
