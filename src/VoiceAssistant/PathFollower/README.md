@@ -28,7 +28,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 - **Settings at runtime.** Speeds, safety distances, pose-correction options and ToF/motor orientation can be changed while the robot runs and are stored in flash.
 - **Manual driving when idle** (from the hub), to put the robot on the homebase or move it between runs.
-- **UART motor control** as an alternative to PWM/DIR: set `UART_MOTOR_CONTROL` to `true` and the wheel speeds are sent to UART1 as `D <right> <left> <duration>` lines (see "Motor output").
+- **Motor control through the Raspberry Pi** as an alternative to PWM/DIR: with `USB_MOTOR_CONTROL` the wheel speeds are sent on the USB serial port as `D <left> <right> <duration>` lines, and the Robofriend's Pi passes them on to the Teensy (see "Motor output").
 
 ## What is new in v0.3
 
@@ -76,32 +76,39 @@ Notes:
 - A sensor that looks horizontally cannot see stairs. The startup message `floor_not_fitted` means the floor was not visible; tilt the sensor down and run `floorcal`.
 - The robot cannot see behind itself. Reversing with key 2 is **not** protected against edges.
 
-## Motor output: PWM or serial motor controller
+## Motor output: through the Raspberry Pi (USB)
 
-By default the motors are driven with a PWM and a DIR pin each (see Wiring). If **`UART_MOTOR_CONTROL`** is `true`, no PWM/DIR pins are used. The robot sends the wheel speeds as text lines to **UART1** (9600 baud, 8N1) instead:
+On the Robofriend the motors hang on a Teensy that is connected to the Raspberry Pi. The ESP32 is plugged into a USB port of the Pi and sends the wheel speeds as text lines on its **USB serial port** (115200 baud), between the console messages:
 
 ```
-D <rightSpeed> <leftSpeed> <duration>
+D <leftSpeed> <rightSpeed> <duration>
 ```
 
-- Speeds are integers from -255 to 255 (the same scale as the PWM duty; 0 = stop). `duration` is the length of a step in ms; 0 means continuous movement.
-- `D 255 255 0` = continuous forward, `D 128 -128 0` = spin on the spot, `D 0 0 0` = stop.
-- **Enable it** in `platformio.ini` with `build_flags = -DUART_MOTOR_CONTROL=true`, or change the constant in `main.cpp`.
-- **Wiring:** ESP32 GPIO 17 (TX) to the controller's RX, common GND, 3.3 V logic. GPIO 16 is assigned as UART1 RX but not used. The PWM/DIR pins (25, 26, 32, 33) stay unused.
-- Everything else stays the same: encoders, wheel speed PI control, calibration and route following. The calibration measures the speed response per unit sent, so it works with the external controller as well.
-- **Settings in `main.cpp`** (all can be set with `-D` flags): `UART_MOTOR_TX_PIN`, `UART_MOTOR_RX_PIN`, `UART_MOTOR_BAUD`, `UART_MOTOR_EOL` (line end, default `\n`), `UART_MOTOR_SWAP_LR`, `UART_MOTOR_DURATION_MS`, `UART_MOTOR_MIN_INTERVAL_MS`, `UART_MOTOR_REFRESH_MS`.
+- Speeds are integers from -255 to 255 (0 = stop). `duration` 0 means continuous movement.
+- `D 255 255 0` = continuous forward, `D -128 128 0` = spin on the spot (counter-clockwise), `D 0 0 0` = stop.
+- Each drive line starts on a line of its own, also when a console message is being printed at that moment.
+- On the Pi, `robofriend.py` passes the `D` lines on to the Teensy and prints everything else on its console with the prefix `[pathfollower]`. The module is `src/Pi/python/pathFollowerModule.py`; see `src/Pi/README.md`.
+- The Pi finds the port by sending `id`; the robot answers `{"dev":"pathfollower","v":"..."}`.
+- Encoders, gyro and distance sensor stay on the ESP32; it is powered from the Pi's USB port. WiFi and the hub link work as before. The PWM/DIR pins (25, 26, 32, 33) stay unused.
+- Wheel speed PI control, calibration and route following are the same as with directly driven motors. The calibration measures the speed response per unit sent, so it works through the Teensy as well.
+
+This is switched on by `-DUSB_MOTOR_CONTROL=true` in `platformio.ini`. Without that flag the firmware drives two motors directly with a PWM and a DIR pin each (see Wiring).
 
 How the lines are sent:
 
-- A changed command goes out at most every 40 ms, because 9600 baud is slow (about 14 bytes per line). A **stop is sent at once**, at start-up, on STOP / abort, after a failed calibration and before a reboot.
-- An unchanged command is repeated as a keep-alive: every second in continuous mode, every half step in step mode.
-- Sending never blocks. If the UART buffer is full, the line is sent on the next control tick.
+- A changed command goes out at most every 40 ms, because the Teensy listens at 9600 baud. A **stop is sent at once**, at start-up, on STOP / abort, after a failed calibration and before a reboot.
+- An unchanged command is repeated as a keep-alive every second (also a stop).
+- Sending never blocks. If the serial buffer is full, the line is sent on the next control tick.
 - `motors` prints the mode, the last line sent and the number of lines.
+- Settings in `main.cpp` (all can be set with `-D` flags): `USB_MOTOR_SWAP_LR` (send the right wheel first), `USB_MOTOR_DURATION_MS`, `USB_MOTOR_MIN_INTERVAL_MS`, `USB_MOTOR_REFRESH_MS`.
 
-Things to check on your hardware:
+Things to know:
 
-- **Left and right.** The first value is the **right** wheel, as specified. With this order `D 128 0` drives only the right wheel, which makes the robot curve to the **left**, and `D 128 -128` spins it counter-clockwise. If your controller or your labelling expects the other way round, set `UART_MOTOR_SWAP_LR` to `true`. A wheel that runs the wrong way is fixed with the settings *motorInvL* / *motorInvR*; that works in UART mode too.
-- **Safety.** In continuous mode (`duration` 0) the controller keeps running the last command if the ESP32 crashes or loses power. If your controller stops by itself after each step, set a duration (for example 250 ms): the robot then repeats the command every 125 ms and the wheels stop within 250 ms when the messages stop. Do not use step mode if the controller **queues** steps; the queue would grow.
+- **Safety.** The Pi stops the motors if no drive line arrives for 2.5 s while the wheels are turning for the robot, and when the ESP32 is unplugged.
+- **Restart.** Opening the serial port usually restarts the ESP32 (the USB adapter's reset line). So when `robofriend.py` starts, the robot restarts and must stand on the homebase, as after power-on.
+- **Duration.** The Teensy counts `duration` in steps of 5 ms, not in ms. Leave `USB_MOTOR_DURATION_MS` at 0 (continuous).
+- **Obstacle stop of the Teensy.** The Teensy has its own obstacle stop (IR sensors). If it holds the wheels while the robot wants to drive, the robot sees wheels that do not turn and gives up with `stalled`.
+- A wheel that runs the wrong way is fixed with the settings *motorInvL* / *motorInvR*.
 
 ## Hub link
 
@@ -299,11 +306,11 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ linktest.cpp -o linktest && 
 
 - **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), RANSAC wall extraction, and the pose correction (a known 5° / (-60, 40) mm error is recovered).
 - **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. It also **drives over the map** with a simple model of the robot (it moves as commanded, nothing in the way): route and arrival, the final turn, STOP halfway and a new goal from there, refusing far from the paths, `at` with and without a heading, the fallback to the taught route, storing, keeping and dropping wall scans, and location names that need escaping. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`.
-- **`uarttest`** checks the lines written to UART1: field order (right, then left), value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a step duration:
+- **`usbmotortest`** checks the drive lines written to the USB serial port: field order (left, then right), each on a line of its own, value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a duration:
 
 ```
-g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src $J -x c++ uarttest.cpp -o uarttest && ./uarttest
-g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
+g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest && ./usbmotortest
+g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
 ```
 
 - **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"), including routes that start somewhere on a path. Give it an export folder to test real files as well:

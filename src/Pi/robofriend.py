@@ -14,6 +14,7 @@ import python.keyboardModule as keyboardModule
 import python.teensyCommunicator as teensyCommunicator
 import python.ioWarriorModule as ioWarriorModule
 import python.speechModule as speechModule
+import python.pathFollowerModule as pathFollowerModule
 
 # globals
 runFlag = True
@@ -22,6 +23,7 @@ def stop():
 	global runFlag
 
 	print "*** shutting down ... ***"
+	pathFollowerModule.stop()
 	rfidModule.stop()
 	webserverModule.stop()
 	statusModule.stop()
@@ -41,6 +43,7 @@ def main():
 	global runFlag
 
 	# starting modules
+	pathFollowerModule.start()	# before the RFID reader: both may be a ttyUSB port, this one is recognised
 	rfidModule.start()
 	webserverModule.start()
 	statusModule.start()

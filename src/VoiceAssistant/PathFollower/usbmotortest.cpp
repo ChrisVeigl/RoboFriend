@@ -1,7 +1,7 @@
-// Host test of the UART motor output ("D <right> <left> <duration>").
-// Build and run from the project folder (continuous mode, then with a 500 ms step duration):
-//   g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -I test_stubs -I src -x c++ uarttest.cpp -o uarttest && ./uarttest
-//   g++ -std=gnu++17 -O1 -DUART_MOTOR_CONTROL=true -DUART_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ uarttest.cpp -o uarttest500 && ./uarttest500
+// Host test of the motor output on the USB serial port ("D <left> <right> <duration>").
+// Build and run from the project folder (continuous mode, then with a duration of 500):
+//   g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -I test_stubs -I src -x c++ usbmotortest.cpp -o usbmotortest && ./usbmotortest
+//   g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
 #include "soc/gpio_struct.h"
 #include <Arduino.h>
 #include <Wire.h>
@@ -18,24 +18,24 @@
 static int fails = 0;
 static void check(bool c, const char* what) { printf("%s  %s\n", c ? "PASS" : "FAIL", what); if (!c) fails++; }
 static std::string take() { std::string s = g_uartOut; g_uartOut.clear(); return s; }
-static std::string line(int right, int left) { char b[48]; snprintf(b, sizeof(b), "D %d %d %d\n", right, left, (int)UART_MOTOR_DURATION_MS); return b; }
+static std::string line(int left, int right) { char b[48]; snprintf(b, sizeof(b), "\nD %d %d %d\n", left, right, (int)USB_MOTOR_DURATION_MS); return b; }
 
 int main() {
   settingsDefaults(); paramsDefaults();
-  printf("UART_MOTOR_DURATION_MS = %d\n", (int)UART_MOTOR_DURATION_MS);
-  const int DUR = UART_MOTOR_DURATION_MS;
+  printf("USB_MOTOR_DURATION_MS = %d\n", (int)USB_MOTOR_DURATION_MS);
+  const int DUR = USB_MOTOR_DURATION_MS;
 
   motorsBegin();
   check(take() == line(0, 0), "start-up sends a stop");
 
   fakeNow += 100; motorSet(0, 128); motorSet(1, 200); motorsFlush(false);
-  check(take() == line(200, 128), "right speed comes first: left 128 / right 200 -> \"D 200 128\"");
+  check(take() == "\nD 128 200 " + std::to_string(DUR) + "\n", "left speed first, on a line of its own: left 128 / right 200 -> \"D 128 200\"");
 
   fakeNow += 100; motorSet(0, 0); motorSet(1, 128); motorsFlush(false);
-  check(take() == line(128, 0), "arc: right 128, left 0 -> \"D 128 0\"");
+  check(take() == line(0, 128), "arc: left 0, right 128 -> \"D 0 128\"");
 
   fakeNow += 100; motorSet(0, -128); motorSet(1, 128); motorsFlush(false);
-  check(take() == line(128, -128), "spot turn: right 128, left -128 -> \"D 128 -128\"");
+  check(take() == line(-128, 128), "spot turn: left -128, right 128 -> \"D -128 128\"");
 
   fakeNow += 100; motorSet(0, 255); motorSet(1, 255); motorsFlush(false);
   check(take() == line(255, 255), "full forward -> \"D 255 255\"");
@@ -43,7 +43,7 @@ int main() {
   // rate limit for changed commands, but stop is immediate
   fakeNow += 100; motorSet(0, 100); motorSet(1, 100); motorsFlush(false); take();
   fakeNow += 10;  motorSet(0, 110); motorSet(1, 110); motorsFlush(false);
-  check(take().empty(), "a changed command within 40 ms is held back (9600 baud)");
+  check(take().empty(), "a changed command within 40 ms is held back (the Teensy listens at 9600 baud)");
   fakeNow += 35;  motorsFlush(false);
   check(take() == line(110, 110), "... and sent once the interval has passed");
   fakeNow += 5;   motorSet(0, 0); motorSet(1, 0); motorsFlush(false);
@@ -51,7 +51,7 @@ int main() {
 
   // keep-alive
   fakeNow += 100; motorSet(0, 90); motorSet(1, 90); motorsFlush(false); take();
-  unsigned refresh = DUR > 0 ? DUR / 2 : UART_MOTOR_REFRESH_MS;
+  unsigned refresh = DUR > 0 ? DUR / 2 : USB_MOTOR_REFRESH_MS;
   fakeNow += refresh - 1; motorsFlush(false);
   check(take().empty(), "unchanged command is not re-sent too early");
   fakeNow += 2; motorsFlush(false);
@@ -63,21 +63,21 @@ int main() {
 
   // saturation + inversion
   fakeNow += 100; motorSet(0, 999); motorSet(1, -999); motorsFlush(false);
-  check(take() == line(-255, 255), "values are limited to -255..255");
+  check(take() == line(255, -255), "values are limited to -255..255");
   cfg.motorInvL = 1;
   fakeNow += 100; motorSet(0, 100); motorSet(1, 100); motorsFlush(false);
-  check(take() == line(100, -100), "'invert left motor' also works in UART mode");
+  check(take() == line(-100, 100), "'invert left motor' also works in USB mode");
   cfg.motorInvL = 0;
 
-  // never blocks when the UART buffer is full
+  // never blocks when the serial buffer is full
   fakeNow += 100; g_uartFree = 3; motorSet(0, 60); motorSet(1, 60); motorsFlush(false);
-  check(take().empty(), "full UART buffer: nothing written, no blocking");
+  check(take().empty(), "full serial buffer: nothing written, no blocking");
   g_uartFree = 4096; fakeNow += 1; motorsFlush(false);
   check(take() == line(60, 60), "... retried on the next tick");
 
   // through the real wheel controller (open loop, as used by the calibration)
   fakeNow += 100; openLoop = true; olPwm[0] = 255; olPwm[1] = 255; wheelControl(0.02f); openLoop = false;
-  check(take() == line(255, 255), "wheelControl output reaches the UART (\"D 255 255\")");
+  check(take() == line(255, 255), "wheelControl output reaches the serial port (\"D 255 255\")");
   fakeNow += 100; motorsStop();
   check(take() == line(0, 0), "motorsStop sends \"D 0 0\" at once");
 

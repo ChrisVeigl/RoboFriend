@@ -20,7 +20,8 @@
  *            "robot"). Live map, movement, training, settings and the navigation files are handled
  *            in the assistant's window. WiFi and hub address: ../common/robofriend_secrets.h.
  *
- * Motors  : PWM + DIR pins (default) or text commands on UART1 (UART_MOTOR_CONTROL).
+ * Motors  : PWM + DIR pins, or text commands on the USB serial port for a Raspberry Pi that
+ *           passes them on to its motor controller (USB_MOTOR_CONTROL).
  *
  * Wiring (see README.md):
  *   I2C (MPU6050 + VL53L5CX) : SDA 21, SCL 22, LPn 19
@@ -62,7 +63,7 @@
 // CONFIGURATION
 // ============================================================================
 
-// ---- Pins (the PWM/DIR motor pins are not used when UART_MOTOR_CONTROL is true) ----
+// ---- Pins (the PWM/DIR motor pins are not used when USB_MOTOR_CONTROL is true) ----
 #define SDA_PIN 21
 #define SCL_PIN 22
 #define LPN_PIN 19
@@ -87,37 +88,29 @@
 #define PWM_BITS             8
 #define PWM_MAX              255
 
-// ---- Motor output: PWM + DIR pins (default) or a serial motor controller on UART1 ----
-// UART_MOTOR_CONTROL true : no PWM/DIR pins are used. The wheel speeds (-255..255, same scale as the PWM
-//                           duty) are sent to UART1 as text lines:  "D <rightSpeed> <leftSpeed> <duration>"
-//                           e.g. "D 255 255 0" = continuous forward, "D 0 0 0" = stop.
-// It can also be set in platformio.ini:  build_flags = -DUART_MOTOR_CONTROL=true
-#ifndef UART_MOTOR_CONTROL
-#define UART_MOTOR_CONTROL         false
+// ---- Motor output: PWM + DIR pins, or drive commands on the USB serial port ----
+// USB_MOTOR_CONTROL true : no PWM/DIR pins are used. The wheel speeds (-255..255, same scale as the PWM duty)
+//                          are sent on the USB serial port (Serial, 115200 baud) between the console
+//                          messages, as text lines:  "D <leftSpeed> <rightSpeed> <duration>"
+//                          e.g. "D 255 255 0" = continuous forward, "D 0 0 0" = stop.
+//                          For the Robofriend: the ESP32 is plugged into the Raspberry Pi, which passes the
+//                          "D" lines on to the Teensy motor controller and prints everything else
+//                          (src/Pi/python/pathFollowerModule.py).
+// platformio.ini sets it:  build_flags = -DUSB_MOTOR_CONTROL=true
+#ifndef USB_MOTOR_CONTROL
+#define USB_MOTOR_CONTROL         false
 #endif
-#ifndef UART_MOTOR_BAUD
-#define UART_MOTOR_BAUD            9600
+#ifndef USB_MOTOR_SWAP_LR
+#define USB_MOTOR_SWAP_LR         false   // true = send "<right> <left>" instead of "<left> <right>"
 #endif
-#ifndef UART_MOTOR_TX_PIN
-#define UART_MOTOR_TX_PIN          17      // ESP32 TX -> motor controller RX (common GND!)
+#ifndef USB_MOTOR_DURATION_MS
+#define USB_MOTOR_DURATION_MS     0       // 0 = continuous. >0 = value of the duration field, re-sent every half of it (ms)
 #endif
-#ifndef UART_MOTOR_RX_PIN
-#define UART_MOTOR_RX_PIN          16      // not used for control; UART1 needs a valid pin here (never GPIO 9/10)
+#ifndef USB_MOTOR_MIN_INTERVAL_MS
+#define USB_MOTOR_MIN_INTERVAL_MS 40      // minimum time between two different commands (the Teensy listens at 9600 baud)
 #endif
-#ifndef UART_MOTOR_EOL
-#define UART_MOTOR_EOL             "\n"    // line terminator
-#endif
-#ifndef UART_MOTOR_SWAP_LR
-#define UART_MOTOR_SWAP_LR         false   // true = send "<left> <right>" instead of "<right> <left>"
-#endif
-#ifndef UART_MOTOR_DURATION_MS
-#define UART_MOTOR_DURATION_MS     0       // 0 = continuous. >0 = step length in ms, re-sent every half step
-#endif
-#ifndef UART_MOTOR_MIN_INTERVAL_MS
-#define UART_MOTOR_MIN_INTERVAL_MS 40      // minimum time between two different commands (9600 baud is slow)
-#endif
-#ifndef UART_MOTOR_REFRESH_MS
-#define UART_MOTOR_REFRESH_MS      1000    // re-send an unchanged command this often (continuous mode)
+#ifndef USB_MOTOR_REFRESH_MS
+#define USB_MOTOR_REFRESH_MS      1000    // re-send an unchanged command this often (continuous mode)
 #endif
 
 // ---- I2C ----
@@ -555,13 +548,13 @@ static void saveSettings() {
 }
 
 // ============================================================================
-// MOTORS: PWM + DIR pins, or a serial motor controller (UART_MOTOR_CONTROL)
+// MOTORS: PWM + DIR pins, or drive commands on the USB serial port (USB_MOTOR_CONTROL)
 //   motorSet(i, v)   sets wheel i (0 = left, 1 = right) to -255..255
-//   motorsFlush()    applies the values (UART mode: sends the line; PWM mode: already applied)
+//   motorsFlush()    applies the values (USB mode: sends the line; PWM mode: already applied)
 //   motorsStop()     stops both wheels immediately
 // ============================================================================
 
-#if !UART_MOTOR_CONTROL
+#if !USB_MOTOR_CONTROL
 
 static const uint8_t PWM_PIN[2] = {MOTOR_L_PWM_PIN, MOTOR_R_PWM_PIN};
 static const uint8_t DIR_PIN[2] = {MOTOR_L_DIR_PIN, MOTOR_R_DIR_PIN};
@@ -602,59 +595,59 @@ static void motorsFlush(bool force) { (void)force; }
 static void motorsStop() { motorSet(0, 0); motorSet(1, 0); }
 static void printMotors() { emit("{\"motors\":\"pwm\"}"); }
 
-#else  // ---------------- UART motor controller ----------------
+#else  // ---------------- drive commands on the USB serial port ----------------
 
-static int      uartCmd[2]  = {0, 0};      // wanted speed per wheel (0 = left, 1 = right), -255..255
-static int      uartSent[2] = {0, 0};      // what the controller was last told
-static bool     uartEverSent = false;
-static uint32_t uartLastMs = 0;
-static uint32_t uartCount = 0;
-static char     uartLast[40] = "";
+static int      usbCmd[2]  = {0, 0};      // wanted speed per wheel (0 = left, 1 = right), -255..255
+static int      usbSent[2] = {0, 0};      // what the controller was last told
+static bool     usbEverSent = false;
+static uint32_t usbLastMs = 0;
+static uint32_t usbCount = 0;
+static char     usbLast[40] = "";
 
 static void motorSet(int i, float v) {
   if (v > PWM_MAX) v = PWM_MAX;
   if (v < -PWM_MAX) v = -PWM_MAX;
   bool inv = (i == 0) ? (cfg.motorInvL != 0) : (cfg.motorInvR != 0);
   int s = (int)lroundf(v);
-  uartCmd[i] = inv ? -s : s;
+  usbCmd[i] = inv ? -s : s;
 }
 
-// Sends "D <right> <left> <duration>" when needed. Never blocks: if the UART buffer is full it retries next tick.
-//  - a changed command is sent at most every UART_MOTOR_MIN_INTERVAL_MS, but a stop is sent at once
-//  - an unchanged command is re-sent as a keep-alive (every half step, or UART_MOTOR_REFRESH_MS if continuous)
+// Sends "D <left> <right> <duration>" when needed, on a line of its own even if a console message is being
+// printed. Never blocks: if the serial buffer is full it retries next tick.
+//  - a changed command is sent at most every USB_MOTOR_MIN_INTERVAL_MS, but a stop is sent at once
+//  - an unchanged command is re-sent as a keep-alive (every half step, or USB_MOTOR_REFRESH_MS if continuous)
 static void motorsFlush(bool force) {
   uint32_t now = millis();
-  bool changed = !uartEverSent || uartCmd[0] != uartSent[0] || uartCmd[1] != uartSent[1];
-  bool stop = (uartCmd[0] == 0 && uartCmd[1] == 0);
+  bool changed = !usbEverSent || usbCmd[0] != usbSent[0] || usbCmd[1] != usbSent[1];
+  bool stop = (usbCmd[0] == 0 && usbCmd[1] == 0);
   if (changed) {
-    if (!(force || stop || now - uartLastMs >= UART_MOTOR_MIN_INTERVAL_MS)) return;
+    if (!(force || stop || now - usbLastMs >= USB_MOTOR_MIN_INTERVAL_MS)) return;
   } else {
-    if (UART_MOTOR_DURATION_MS > 0 && stop) return;                 // nothing moving: nothing to keep alive
-    uint32_t refresh = (UART_MOTOR_DURATION_MS > 0) ? UART_MOTOR_DURATION_MS / 2 : UART_MOTOR_REFRESH_MS;
-    if (now - uartLastMs < refresh) return;
+    if (USB_MOTOR_DURATION_MS > 0 && stop) return;                 // nothing moving: nothing to keep alive
+    uint32_t refresh = (USB_MOTOR_DURATION_MS > 0) ? USB_MOTOR_DURATION_MS / 2 : USB_MOTOR_REFRESH_MS;
+    if (now - usbLastMs < refresh) return;
   }
-  int right = UART_MOTOR_SWAP_LR ? uartCmd[0] : uartCmd[1];
-  int left  = UART_MOTOR_SWAP_LR ? uartCmd[1] : uartCmd[0];
+  int first  = USB_MOTOR_SWAP_LR ? usbCmd[1] : usbCmd[0];
+  int second = USB_MOTOR_SWAP_LR ? usbCmd[0] : usbCmd[1];
   char buf[40];
-  int n = snprintf(buf, sizeof(buf), "D %d %d %d" UART_MOTOR_EOL, right, left, (int)UART_MOTOR_DURATION_MS);
-  if (n <= 0 || Serial1.availableForWrite() < n) return;
-  Serial1.write((const uint8_t*)buf, (size_t)n);
-  uartSent[0] = uartCmd[0]; uartSent[1] = uartCmd[1];
-  uartEverSent = true;
-  uartLastMs = now;
-  uartCount++;
-  snprintf(uartLast, sizeof(uartLast), "D %d %d %d", right, left, (int)UART_MOTOR_DURATION_MS);
+  int n = snprintf(buf, sizeof(buf), "\nD %d %d %d\n", first, second, (int)USB_MOTOR_DURATION_MS);
+  if (n <= 0 || Serial.availableForWrite() < n) return;
+  Serial.write((const uint8_t*)buf, (size_t)n);
+  usbSent[0] = usbCmd[0]; usbSent[1] = usbCmd[1];
+  usbEverSent = true;
+  usbLastMs = now;
+  usbCount++;
+  snprintf(usbLast, sizeof(usbLast), "D %d %d %d", first, second, (int)USB_MOTOR_DURATION_MS);
 }
 
 static void motorsBegin() {
-  Serial1.begin(UART_MOTOR_BAUD, SERIAL_8N1, UART_MOTOR_RX_PIN, UART_MOTOR_TX_PIN);
-  uartCmd[0] = uartCmd[1] = 0;
+  usbCmd[0] = usbCmd[1] = 0;
   motorsFlush(true);                                               // "D 0 0 0"
 }
-static void motorsStop() { uartCmd[0] = uartCmd[1] = 0; motorsFlush(true); }
+static void motorsStop() { usbCmd[0] = usbCmd[1] = 0; motorsFlush(true); }
 static void printMotors() {
-  emit("{\"motors\":\"uart\",\"baud\":%d,\"tx_pin\":%d,\"last\":\"%s\",\"sent\":%lu,\"duration_ms\":%d}",
-       (int)UART_MOTOR_BAUD, (int)UART_MOTOR_TX_PIN, uartLast, (unsigned long)uartCount, (int)UART_MOTOR_DURATION_MS);
+  emit("{\"motors\":\"usb\",\"last\":\"%s\",\"sent\":%lu,\"duration_ms\":%d}",
+       usbLast, (unsigned long)usbCount, (int)USB_MOTOR_DURATION_MS);
 }
 
 #endif
@@ -2166,7 +2159,7 @@ static void pulseTest() {
 
 static void printHelp() {
   Serial.println(F("Commands:"));
-  Serial.println(F("  help | status | list | tof | wifi | motors"));
+  Serial.println(F("  help | status | list | tof | wifi | motors | id"));
   Serial.println(F("  test                 1 s forward pulse (check motor direction / encoders)"));
   Serial.println(F("  cal                  motor + gyro + wheel calibration (1.5 m free space)"));
   Serial.println(F("  dist / scale <mm>    drive 1 m, then correct odometry scale with the measured distance"));
@@ -2515,6 +2508,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "tof"))     printTof();
   else if (!strcmp(line, "wifi"))    printWifi();
   else if (!strcmp(line, "motors"))  printMotors();
+  else if (!strcmp(line, "id"))      emit("{\"dev\":\"pathfollower\",\"v\":\"%s\"}", VERSION);   // the Pi finds the port with this
   else if (!strcmp(line, "test"))    { if (idle) pulseTest(); else emit("{\"error\":\"busy\"}"); }
   else if (!strcmp(line, "cal"))     { if (idle) calibrate(); else emit("{\"error\":\"busy\"}"); }
   else if (!strcmp(line, "dist"))    { if (idle) distanceTest(); else emit("{\"error\":\"busy\"}"); }
@@ -3156,7 +3150,7 @@ static void processLinkRequests() {
 void setup() {
   Serial.begin(115200);
   delay(800);
-  emit("{\"status\":\"booting\",\"v\":\"%s\"}", VERSION);
+  emit("{\"status\":\"booting\",\"dev\":\"pathfollower\",\"v\":\"%s\"}", VERSION);
 
   if (!LittleFS.begin(true)) emit("{\"error\":\"littlefs_failed\"}");
   if (!scanPts || !cumBuf || !mapRoute) {
@@ -3174,7 +3168,7 @@ void setup() {
   emit("{\"status\":\"storage\",\"calibrated\":%d,\"marks\":%u,\"runs\":%u}", P.calibrated, path.nMarks, path.runs);
   loadNavFiles(true);
 
-  // Motors (PWM + DIR pins, or UART1 motor controller)
+  // Motors (PWM + DIR pins, or drive commands on the USB serial port)
   motorsBegin();
   encodersInit();
 

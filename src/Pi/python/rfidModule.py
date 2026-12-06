@@ -1,6 +1,7 @@
 import serial
 import threading
 import gameCommunicator
+import serialPorts
 
 # globals
 serRFID = None
@@ -34,8 +35,13 @@ def start():
 
     print "starting rfidModule..."
     try:
-        serRFID = serial.Serial("/dev/ttyUSB0", 9600)
-        print('***Serial for RFID reader opened***')
+        # the first ttyUSB port that is not the PathFollower module (pathFollowerModule is started before)
+        rfidPort = serialPorts.findRfid()
+        serRFID = serial.Serial(rfidPort, 9600) if rfidPort else None
+        if serRFID is None:
+            raise IOError("no free ttyUSB port")
+        serialPorts.claim("rfid", rfidPort)
+        print('***Serial for RFID reader opened (' + rfidPort + ')***')
         RFIDReader = threading.Thread(target=serialRFIDread)
         RFIDReader.daemon = True
         RFIDReader.start()
@@ -46,4 +52,5 @@ def stop():
     global serRFID, runFlag
     print "stopping rfidModule..."
     runFlag = False
-    serRFID.close()
+    if serRFID is not None:
+        serRFID.close()
