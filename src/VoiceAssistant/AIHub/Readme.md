@@ -344,7 +344,7 @@ The driving robot (`../PathFollower`) connects to the same WebSocket server as t
 | Map | Floor plan with the locations and paths, the robot with its heading, its route (orange) and the way it came (green). Wheel = zoom, drag = move, *Fit* = whole map. **Click a location**: *Go to* it, or tell the robot it stands there. Double-click drives there directly. *Scan* shows the points of the last wall scan, *Taught route* a route taught without the map. |
 | Drive | *Go to* a location from the list, *Go home*. Buttons to drive by hand: hold to drive, let go to stop; the arrow keys do the same after a click on the map. *Continue the route* after you steered the robot off its way. *The robot stands on...* sets its position, with arrows for the direction it faces. **Map on the robot**: whether the robot has the map shown here, *Upload map to robot*, *Open editor*. |
 | Settings | The robot's own settings (speeds, safety distances, position correction, sensor and motor orientation). The form is built from what the robot reports, with its limits. *Apply* sends them; the robot stores them. |
-| Service | Device information, calibration, wall scans, teaching a route without a map, restart. Functions that move the robot ask first. |
+| Service | Device information (firmware, WiFi signal, free memory of the robot, sensors), calibration, wall scans, teaching a route without a map, restart. Functions that move the robot ask first. |
 | Below | What the robot reports, in plain words (unknown messages appear as they came). The command line sends any console command of the robot, for example `status` or `scale 985`. |
 
 A first drive:

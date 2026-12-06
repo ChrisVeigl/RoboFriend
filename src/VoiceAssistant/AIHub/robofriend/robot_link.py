@@ -14,7 +14,7 @@ robot -> hub
   status     s (state), x, y (mm), th (deg), v, w, idx, tgt (goal), at
              (map location the robot stands on), obst, cliff, blk, clf,
              fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
-             nav {ok, crc, nodes, edges, grid, scans}, up  (2 - 10 per second)
+             nav {ok, crc, nodes, edges, grid, scans}, mem {free, blk, min}, up  (2 - 10 per second)
   event      seq, line (one JSON line of the robot's console)
   path       v, src (path = taught route, rec = recording, nav = the map
              route the robot is driving), n, nb, marks [{n, x, y, th, idx, l}]

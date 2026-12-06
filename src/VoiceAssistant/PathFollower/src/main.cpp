@@ -1692,7 +1692,7 @@ static void loadNavScans() {
   size_t n = blobSize("/navscan.bin");
   if (n < 8 + sizeof(NavScan) || (n - 8) % sizeof(NavScan) || n > 8 + NAV_MAX_NODES * sizeof(NavScan)) return;
   uint8_t* buf = (uint8_t*)malloc(n);
-  if (!buf) return;
+  if (!buf) { emit("{\"error\":\"navscan_out_of_memory\",\"note\":\"stored wall scans not loaded\"}"); return; }
   uint32_t head[2] = {0, 0};
   if (loadBlob("/navscan.bin", buf, n)) memcpy(head, buf, 8);
   if (head[0] == NAVSCAN_MAGIC && head[1] == (n - 8) / sizeof(NavScan)) {
@@ -2713,7 +2713,23 @@ static void sendHello() {
   linkSend(o);
 }
 
+// Heap in bytes: free now, largest free block (what one malloc can get), lowest free since boot.
+// Read once a second: the largest block needs a walk through the heap.
+static void heapInfo(unsigned long& fr, unsigned long& blk, unsigned long& low) {
+  static bool have = false;
+  static uint32_t at = 0;
+  static unsigned long f = 0, b = 0, m = 0;
+  uint32_t now = millis();
+  if (!have || now - at >= 1000) {
+    have = true; at = now;
+    f = ESP.getFreeHeap(); b = ESP.getMaxAllocHeap(); m = ESP.getMinFreeHeap();
+  }
+  fr = f; blk = b; low = m;
+}
+
 static void sendStatus() {
+  unsigned long memFree, memBlk, memLow;
+  heapInfo(memFree, memBlk, memLow);
   bool navTgt = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || (state == ST_SCAN && mapRouteShown);
   char tg[NAME_JSON_LEN] = "", at[NAME_JSON_LEN] = "";
   if (navTgt) jsonName(tg, sizeof(tg), goal.name);
@@ -2723,14 +2739,15 @@ static void sendStatus() {
     "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
     "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
     "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
-    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"scans\":%d},\"up\":%lu}",
+    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"scans\":%d},"
+    "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
     fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, path.nMarks,
     (unsigned long)pathVer, (unsigned long)scanVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
-    navGridBytes > 0 ? 1 : 0, navScanCount(), (unsigned long)(millis() / 1000));
+    navGridBytes > 0 ? 1 : 0, navScanCount(), memFree, memBlk, memLow, (unsigned long)(millis() / 1000));
   linkSendC(b);
 }
 

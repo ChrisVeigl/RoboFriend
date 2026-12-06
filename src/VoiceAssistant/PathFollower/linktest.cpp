@@ -137,6 +137,7 @@ int main(int argc, char** argv) {
   processLinkRequests();
   tick(30);
   std::string st = lastOf("status");
+  check(has(st, "\"mem\":{\"free\":151000,\"blk\":98000,\"min\":140000}"), "status reports the heap (free, largest block, lowest)");
   check(has(st, "\"s\":\"IDLE\"") && has(st, "\"x\":1234") && has(st, "\"y\":-56") && has(st, "\"th\":28.6") && has(st, "\"nm\":3") &&
         has(st, "\"nav\":{\"ok\":0"), "status carries state, pose in mm / degrees and the map state");
   check(countOf("event") >= 2 && has(lastOf("event"), "\\\"link\\\":\\\"up\\\""), "recent events are sent, the link-up note included");

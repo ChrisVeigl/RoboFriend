@@ -79,7 +79,26 @@ ERROR_TEXT = {
     "not_at_a_location": "the robot does not stand on a location",
     "nav_file_invalid": "the map stored on the robot is damaged: upload it again",
     "hub_refused_token": "the assistant refused the robot's token",
+    "out_of_memory": "the robot is out of memory (restart it)",
+    "nav_out_of_memory": "the robot has too little memory to load its map (restart it)",
+    "navscan_out_of_memory": "the robot has too little memory for the stored wall scans (restart it)",
 }
+
+LOW_MEMORY_BLOCK = 44 * 1024     # a map upload needs up to 32 KB in one piece, and 10 KB more to check it
+
+
+def memory_text(mem):
+    """Status "mem" {free, blk, min} (bytes) -> line for the device information, or None if not reported."""
+
+    if not mem or "free" not in mem:
+        return None
+
+    text = f"Memory: {mem['free'] // 1024} KB free, largest block {mem.get('blk', 0) // 1024} KB, " \
+           f"lowest since start {mem.get('min', 0) // 1024} KB"
+    if mem.get("blk", 0) < LOW_MEMORY_BLOCK:
+        text += "  -  LOW: a map upload may fail, restart the robot"
+
+    return text
 
 
 def describe_event(data):
@@ -1175,6 +1194,9 @@ class RobotTab:
                          name + (" ok" if status.get(key) else " MISSING")
                          for name, key in (("distance", "tof"), ("gyro", "imu"), ("floor fit", "fl"))),
                      f"Taught route: {status.get('nm', 0)} locations" if status.get("nm") else "No taught route"]
+            memory = memory_text(status.get("mem"))
+            if memory:
+                lines.insert(2, memory)
             self.device_label.configure(text="\n".join(lines))
         else:
             self.device_label.configure(

@@ -46,6 +46,6 @@ struct String {
 };
 #define PGM_P const char*
 struct IPAddress { uint8_t a[4]; IPAddress(){} IPAddress(uint8_t a0,uint8_t a1,uint8_t a2,uint8_t a3){a[0]=a0;a[1]=a1;a[2]=a2;a[3]=a3;} String toString() const { char b[20]; snprintf(b,sizeof b,"%d.%d.%d.%d",a[0],a[1],a[2],a[3]); return String(b);} };
-struct EspClass { void restart(); };
+struct EspClass { void restart(); uint32_t getFreeHeap(){return 151000;} uint32_t getMaxAllocHeap(){return 98000;} uint32_t getMinFreeHeap(){return 140000;} };
 extern EspClass ESP;
 #define PROGMEM

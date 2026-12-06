@@ -122,7 +122,7 @@ To change the WiFi or the hub address, edit the secrets file and upload the firm
 
 | Function | How |
 |---|---|
-| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, goal, the map location it stands on, obstacle and edge distances, sensor flags, signal strength, and which map it holds. |
+| Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, goal, the map location it stands on, obstacle and edge distances, sensor flags, signal strength, free memory (`mem`: free heap, largest free block, lowest free heap since start, in bytes), and which map it holds. |
 | Events | Every line the robot prints on the console (`goto`, `waiting`, `cliff`, `arrived`, errors, ...) is sent as an event. |
 | Route and scans | Sent when they change: the map route the robot is driving, otherwise the taught route with its marks or the route being recorded, and the points of the last scan sweep. |
 | Commands | Any console command (`goto kitchen`, `teach`, `mark`, `cal`, ...). |

@@ -501,6 +501,7 @@ class SimRobot:
                     "nodes": len(self.nav["nodes"]) if self.nav else 0,
                     "edges": len(self.nav["edges"]) if self.nav else 0, "grid": 1 if self.grid else 0,
                     "scans": 0},
+            "mem": {"free": 160000, "blk": 110000, "min": 150000},
             "up": int(time.monotonic() - self.started)})
 
     async def send_path(self):
