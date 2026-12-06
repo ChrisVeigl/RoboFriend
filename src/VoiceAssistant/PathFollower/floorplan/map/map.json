@@ -1,0 +1,443 @@
+{
+  "source": "floorplan.svg (CAD export, scale 1:100)",
+  "frame": {
+    "description": "Map frame: origin = lower-left corner of the map grid, x to the right of the drawing (parallel to the top facade), y up in the drawing, metres. Right-handed: heading theta is counter-clockwise from +x. Same handedness as the robot frame (x forward, y left).",
+    "svg_units_to_map": "x_m = (u - 95.0000) * 0.02645833 ;  y_m = (1200.2756 - v) * 0.02645833",
+    "metres_per_svg_unit": 0.02645833333333333,
+    "map_size_m": [
+      24.08,
+      22.1
+    ]
+  },
+  "grid": {
+    "resolution_m": 0.02,
+    "width_cells": 1204,
+    "height_cells": 1105,
+    "cell_of_point": "col = floor(x_m / res), row = height_cells - 1 - floor(y_m / res)",
+    "files": {
+      "occupancy": "map/occupancy.pgm (0 = occupied, 254 = free, 205 = outside)",
+      "drivable": "map/drivable.png (255 = robot centre may be here)",
+      "rooms": "map/rooms.png (pixel value = room id)"
+    }
+  },
+  "robot_radius_m": 0.15,
+  "furniture_is_obstacle": true,
+  "landmarks": [
+    {
+      "name": "Inner corner top-left (open office)",
+      "x_m": 1.241,
+      "y_m": 20.78
+    },
+    {
+      "name": "Inner corner top-right (meeting B4.03)",
+      "x_m": 22.939,
+      "y_m": 20.78
+    },
+    {
+      "name": "Inner corner bottom-left (lounge)",
+      "x_m": 0.5,
+      "y_m": 2.039
+    }
+  ],
+  "rooms": [
+    {
+      "id": 1,
+      "name": "Open office",
+      "floor_area_m2": 90.85,
+      "free_area_m2": 88.72,
+      "drivable_centre_area_m2": 53.09,
+      "clear_width_m": 11.22,
+      "clear_depth_m": 6.78,
+      "width_line_m": [
+        [
+          1.04,
+          15.67
+        ],
+        [
+          12.26,
+          15.67
+        ]
+      ],
+      "depth_line_m": [
+        [
+          8.01,
+          20.76
+        ],
+        [
+          8.01,
+          13.98
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 0.86,
+        "y_min": 11.36,
+        "x_max": 12.32,
+        "y_max": 20.76
+      },
+      "centroid_m": [
+        6.208,
+        16.573
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Meeting B4.02",
+      "floor_area_m2": 27.78,
+      "free_area_m2": 27.18,
+      "drivable_centre_area_m2": 16.23,
+      "clear_width_m": 5.28,
+      "clear_depth_m": 5.28,
+      "width_line_m": [
+        [
+          12.38,
+          17.23
+        ],
+        [
+          17.66,
+          17.23
+        ]
+      ],
+      "depth_line_m": [
+        [
+          16.83,
+          20.76
+        ],
+        [
+          16.83,
+          15.48
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 12.38,
+        "y_min": 15.48,
+        "x_max": 17.66,
+        "y_max": 20.76
+      },
+      "centroid_m": [
+        15.022,
+        18.129
+      ]
+    },
+    {
+      "id": 3,
+      "name": "Meeting B4.03",
+      "floor_area_m2": 27.15,
+      "free_area_m2": 26.55,
+      "drivable_centre_area_m2": 15.64,
+      "clear_width_m": 5.16,
+      "clear_depth_m": 5.28,
+      "width_line_m": [
+        [
+          17.78,
+          17.23
+        ],
+        [
+          22.94,
+          17.23
+        ]
+      ],
+      "depth_line_m": [
+        [
+          22.15,
+          20.76
+        ],
+        [
+          22.15,
+          15.48
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 17.78,
+        "y_min": 15.46,
+        "x_max": 22.94,
+        "y_max": 20.76
+      },
+      "centroid_m": [
+        20.36,
+        18.129
+      ]
+    },
+    {
+      "id": 4,
+      "name": "Corridor",
+      "floor_area_m2": 29.72,
+      "free_area_m2": 29.72,
+      "drivable_centre_area_m2": 23.45,
+      "clear_width_m": 10.56,
+      "clear_depth_m": 1.36,
+      "width_line_m": [
+        [
+          12.38,
+          14.01
+        ],
+        [
+          22.94,
+          14.01
+        ]
+      ],
+      "depth_line_m": [
+        [
+          19.67,
+          15.36
+        ],
+        [
+          19.67,
+          14.0
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 12.32,
+        "y_min": 8.08,
+        "x_max": 23.12,
+        "y_max": 20.76
+      },
+      "centroid_m": [
+        19.664,
+        13.01
+      ]
+    },
+    {
+      "id": 5,
+      "name": "Lift lobby",
+      "floor_area_m2": 9.14,
+      "free_area_m2": 9.14,
+      "drivable_centre_area_m2": 7.51,
+      "clear_width_m": 2.38,
+      "clear_depth_m": 3.46,
+      "width_line_m": [
+        [
+          15.7,
+          11.71
+        ],
+        [
+          18.08,
+          11.71
+        ]
+      ],
+      "depth_line_m": [
+        [
+          16.89,
+          13.44
+        ],
+        [
+          16.89,
+          9.98
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 15.7,
+        "y_min": 9.64,
+        "x_max": 18.08,
+        "y_max": 13.78
+      },
+      "centroid_m": [
+        16.889,
+        11.716
+      ]
+    },
+    {
+      "id": 6,
+      "name": "Storage (core)",
+      "floor_area_m2": 4.82,
+      "free_area_m2": 4.82,
+      "drivable_centre_area_m2": 0.0,
+      "clear_width_m": 3.12,
+      "clear_depth_m": 1.58,
+      "width_line_m": [
+        [
+          6.96,
+          13.05
+        ],
+        [
+          10.08,
+          13.05
+        ]
+      ],
+      "depth_line_m": [
+        [
+          8.55,
+          13.86
+        ],
+        [
+          8.55,
+          12.28
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 6.9,
+        "y_min": 12.28,
+        "x_max": 10.08,
+        "y_max": 13.86
+      },
+      "centroid_m": [
+        8.551,
+        13.057
+      ]
+    },
+    {
+      "id": 7,
+      "name": "WC / shower",
+      "floor_area_m2": 7.57,
+      "free_area_m2": 7.48,
+      "drivable_centre_area_m2": 4.04,
+      "clear_width_m": 3.12,
+      "clear_depth_m": 2.78,
+      "width_line_m": [
+        [
+          6.96,
+          10.89
+        ],
+        [
+          10.08,
+          10.89
+        ]
+      ],
+      "depth_line_m": [
+        [
+          8.57,
+          12.16
+        ],
+        [
+          8.57,
+          9.38
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 6.96,
+        "y_min": 9.2,
+        "x_max": 10.08,
+        "y_max": 12.16
+      },
+      "centroid_m": [
+        8.565,
+        10.889
+      ]
+    },
+    {
+      "id": 8,
+      "name": "Side room",
+      "floor_area_m2": 7.54,
+      "free_area_m2": 7.54,
+      "drivable_centre_area_m2": 5.73,
+      "clear_width_m": 4.6,
+      "clear_depth_m": 1.64,
+      "width_line_m": [
+        [
+          0.84,
+          10.41
+        ],
+        [
+          5.44,
+          10.41
+        ]
+      ],
+      "depth_line_m": [
+        [
+          3.13,
+          11.24
+        ],
+        [
+          3.13,
+          9.6
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 0.8,
+        "y_min": 9.6,
+        "x_max": 5.52,
+        "y_max": 11.24
+      },
+      "centroid_m": [
+        3.13,
+        10.41
+      ]
+    },
+    {
+      "id": 9,
+      "name": "Lounge / kitchen",
+      "floor_area_m2": 155.93,
+      "free_area_m2": 154.29,
+      "drivable_centre_area_m2": 120.54,
+      "clear_width_m": 7.78,
+      "clear_depth_m": 7.88,
+      "width_line_m": [
+        [
+          12.4,
+          4.77
+        ],
+        [
+          20.18,
+          4.77
+        ]
+      ],
+      "depth_line_m": [
+        [
+          12.43,
+          9.46
+        ],
+        [
+          12.43,
+          1.58
+        ]
+      ],
+      "bbox_m": {
+        "x_min": 0.5,
+        "y_min": 1.28,
+        "x_max": 20.58,
+        "y_max": 11.78
+      },
+      "centroid_m": [
+        10.624,
+        5.669
+      ]
+    }
+  ],
+  "keepout": [
+    {
+      "name": "Staircase",
+      "polygon_m": [
+        [
+          10.096,
+          13.993
+        ],
+        [
+          15.69,
+          13.993
+        ],
+        [
+          15.69,
+          9.54
+        ],
+        [
+          10.096,
+          9.54
+        ]
+      ]
+    },
+    {
+      "name": "Lift shafts",
+      "polygon_m": [
+        [
+          18.097,
+          13.993
+        ],
+        [
+          20.6,
+          13.993
+        ],
+        [
+          20.6,
+          9.54
+        ],
+        [
+          18.097,
+          9.54
+        ]
+      ]
+    }
+  ],
+  "totals": {
+    "floor_area_m2": 360.5,
+    "drivable_centre_area_m2": 246.23
+  }
+}
