@@ -77,7 +77,6 @@ class Recording:
 
     def __init__(self):
         self.frames = 0
-        self.points = 0
         self.cells = {}              # (ix, iy) in CELL_MM steps, homebase frame -> 1 = wall height, 0 = low object
         self.track = []              # [(x, y)] mm, homebase frame
         self.file = None
@@ -107,7 +106,6 @@ class Recording:
             kind = 1 if zz >= WALL_Z_MM else 0
             if self.cells.get(key, -1) < kind:
                 self.cells[key] = kind
-            self.points += 1
 
     def summary(self):
         return f"{self.frames} sensor frames in {self.seconds:.0f} s, {len(self.cells)} cells with points"

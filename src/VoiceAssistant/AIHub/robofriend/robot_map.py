@@ -21,7 +21,6 @@ No GUI code here; used by robot_tab.py and by the robot skill.
 import json
 import math
 import os
-import zlib
 
 
 def is_junction(name):
@@ -210,10 +209,6 @@ class RobotMap:
     # --------------------------------------------------------
     # Content
     # --------------------------------------------------------
-
-    @property
-    def crc(self):
-        return zlib.crc32(self.nav_txt) if self.nav_txt is not None else None
 
     def names(self, junctions=True):
         """Location names, the homebase first; junctions=False leaves out the unnamed path junctions."""

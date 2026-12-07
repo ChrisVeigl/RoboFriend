@@ -260,7 +260,6 @@ def main():
     # ---- disconnect ----
     result = {}
     waiter = threading.Thread(target=lambda: result.update(r=link.command("list", wait=5)))
-    sim.robot.on_text_real = sim.robot.on_text
 
     async def swallow(msg):                      # the robot stops answering
         return None

@@ -28,10 +28,8 @@ struct portMUX_TYPE { int x; };
 #define portEXIT_CRITICAL(m) ((void)(m))
 void xTaskCreatePinnedToCore(void(*)(void*), const char*, int, void*, int, void*, int);
 void vTaskDelay(int);
-struct SerialClass { void begin(int); void begin(unsigned long, uint32_t, int, int); int availableForWrite(); size_t write(const uint8_t*, size_t); template<class T> void print(T); void println(); template<class T> void println(T); int available(); int peek(); int read(); };
+struct SerialClass { void begin(int); int availableForWrite(); size_t write(const uint8_t*, size_t); template<class T> void print(T); void println(); template<class T> void println(T); int available(); int peek(); int read(); };
 extern SerialClass Serial;
-extern SerialClass Serial1;
-#define SERIAL_8N1 0x800001c
 #include <string>
 #include <functional>
 #include <map>

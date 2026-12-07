@@ -1,6 +1,6 @@
-# Indoor Navigation Robot (ESP32) v0.6
+# Indoor Navigation Robot (ESP32) v0.6.1
 
-A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its pose at each location using wall features seen by the ToF sensor.
+A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and can correct its pose at each location using wall features seen by the ToF sensor (off by default).
 
 **Sensors:** wheel encoders, MPU6050 (gyro heading), VL53L5CX (8x8 ToF).
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).

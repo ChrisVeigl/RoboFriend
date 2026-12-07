@@ -71,7 +71,6 @@ class RobotLink:
         self.address = None
         self.firmware = None
         self.limits = dict(DEFAULT_LIMITS)
-        self.connected_since = None
 
         self.status = {}                 # last status message
         self.status_time = 0.0           # time.monotonic() of it
@@ -372,7 +371,6 @@ class RobotLink:
             limits.update({k: v for k, v in (hello.get("limits") or {}).items()
                            if isinstance(v, int)})
             self.limits = limits
-            self.connected_since = time.time()
             self.status = {}
             self.status_time = 0.0
             self._pending.clear()
@@ -387,12 +385,14 @@ class RobotLink:
             if ws is not self._ws:
                 return
 
-            self._ws = None
-            self._pending.clear()
-            self.rev["link"] += 1
+            # First the recording, then the link: whoever sees "not connected" (without the lock)
+            # must not find a recording that is still open.
             if self.recording is not None:           # the robot ends its recording with the connection
                 self.recording.close()
                 self.rev["rec"] += 1
+            self._ws = None
+            self._pending.clear()
+            self.rev["link"] += 1
 
             waiting = list(self._acks.values()) + list(self._file_events.values())
 

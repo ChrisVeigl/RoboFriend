@@ -17,7 +17,7 @@
 
 static int fails = 0;
 static void check(bool c, const char* what) { printf("%s  %s\n", c ? "PASS" : "FAIL", what); if (!c) fails++; }
-static std::string take() { std::string s = g_uartOut; g_uartOut.clear(); return s; }
+static std::string take() { std::string s = g_serialOut; g_serialOut.clear(); return s; }
 static std::string line(int left, int right) { char b[48]; snprintf(b, sizeof(b), "\nD %d %d %d\n", left, right, (int)USB_MOTOR_DURATION_MS); return b; }
 
 int main() {
@@ -70,9 +70,9 @@ int main() {
   cfg.motorInvL = 0;
 
   // never blocks when the serial buffer is full
-  fakeNow += 100; g_uartFree = 3; motorSet(0, 60); motorSet(1, 60); motorsFlush(false);
+  fakeNow += 100; g_serialFree = 3; motorSet(0, 60); motorSet(1, 60); motorsFlush(false);
   check(take().empty(), "full serial buffer: nothing written, no blocking");
-  g_uartFree = 4096; fakeNow += 1; motorsFlush(false);
+  g_serialFree = 4096; fakeNow += 1; motorsFlush(false);
   check(take() == line(60, 60), "... retried on the next tick");
 
   // through the real wheel controller (open loop, as used by the calibration)

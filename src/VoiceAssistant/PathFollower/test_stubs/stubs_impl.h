@@ -13,10 +13,9 @@ template<class T> void SerialClass::print(T){}
 void SerialClass::println(){}
 template<class T> void SerialClass::println(T){}
 void SerialClass::begin(int){} int SerialClass::available(){return 0;} int SerialClass::peek(){return 0;} int SerialClass::read(){return 0;}
-SerialClass Serial; SerialClass Serial1; std::string g_uartOut; int g_uartFree = 4096;
-void SerialClass::begin(unsigned long, uint32_t, int, int){}
-int SerialClass::availableForWrite(){ return g_uartFree; }
-size_t SerialClass::write(const uint8_t* b, size_t n){ g_uartOut.append((const char*)b, n); return n; }
+SerialClass Serial; std::string g_serialOut; int g_serialFree = 4096;
+int SerialClass::availableForWrite(){ return g_serialFree; }
+size_t SerialClass::write(const uint8_t* b, size_t n){ g_serialOut.append((const char*)b, n); return n; }
 TwoWire Wire; FSX LittleFS; GPIOdev GPIO; EspClass ESP; WiFiClass WiFi; int g_wifiStatus = 3; int g_restarts = 0;
 void EspClass::restart(){ g_restarts++; }
 void TwoWire::begin(int,int){} void TwoWire::setClock(uint32_t){}

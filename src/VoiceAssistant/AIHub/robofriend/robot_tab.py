@@ -234,7 +234,6 @@ class RobotTab:
         self._static_job = None
         self._pan = None
         self._press = None
-        self._last_pose = None
         self._node_items = {}                # canvas item -> location
 
         self.tab = ttk.Frame(notebook)
