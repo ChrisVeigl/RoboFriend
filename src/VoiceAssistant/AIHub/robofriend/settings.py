@@ -102,7 +102,7 @@ MIN_LANGUAGE_CONFIDENCE = 0.6
 # than staying: the new language must have at least this share of the
 # probability among the supported languages (0.5 = switch easily,
 # 0.95 = hardly ever) ...
-LANGUAGE_SWITCH_CONFIDENCE = 0.85
+LANGUAGE_SWITCH_CONFIDENCE = 0.98
 
 # ... and the utterance must be at least this long. Whisper often guesses
 # the language wrong for short phrases like "yes", "OK" or a name.

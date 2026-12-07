@@ -627,7 +627,7 @@ Most of the values below can also be changed in the window while the assistant r
 | `WHISPER_BEAM_SIZE` | Beam search width, default 3 |
 | `LANGUAGE` | `None` = auto-detect each utterance. Set `"de"` or `"en"` to force a language |
 | `MIN_LANGUAGE_CONFIDENCE` | Below this confidence the previous language is kept (default 0.6) |
-| `LANGUAGE_SWITCH_CONFIDENCE` | Switching to the other language needs this share of the probability among the supported languages (default 0.85; 0.5 = switch easily, 0.95 = hardly ever). Also adjustable in the window (*Lang. switch*) |
+| `LANGUAGE_SWITCH_CONFIDENCE` | Switching to the other language needs this share of the probability among the supported languages (default 0.98; 0.5 = switch easily, 0.95 = hardly ever). Also adjustable in the window (*Lang. switch*) |
 | `LANGUAGE_SWITCH_MIN_SECONDS` | Utterances shorter than this never switch the language (default 1.5 s) |
 
 **Memory**
