@@ -98,6 +98,9 @@ def main():
     check(schema["target"]["enum"] == ["robot"] and set(schema["command"]["enum"]) == {"go_to", "go_home", "stop", "status"}
           and schema["location"]["enum"] == names and "skill" in schema["type"]["enum"],
           "the answer format allows the robot commands and exactly these places")
+    order = list(schema)
+    check(order.index("target") < order.index("command") < order.index("location"),
+          "... with the place after target and command (Ollama keeps this order)")
     personality.mood = "grumpy"
     check("NOT allowed right now" in brain._system_prompt("x", None), "the prompt says when driving is refused (mood)")
     personality.mood = "neutral"
@@ -120,6 +123,8 @@ def main():
 
     results = act("go_to", "garage")
     check(results and "no place called 'garage'" in results[0] and link.state == "IDLE", "an unknown place is refused and the known ones are named")
+    results = act("go_to")
+    check(results and "no \"location\"" in results[0] and link.state == "IDLE", "go_to without a place: the model is told what is missing")
 
     personality.mood = "grumpy"
     results = act("go_to", place)

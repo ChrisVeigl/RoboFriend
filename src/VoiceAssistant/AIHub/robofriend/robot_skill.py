@@ -143,7 +143,11 @@ class RobotSkill:
         if not link.responding:
             return result(False, "not done: your driving base is not connected")
 
-        node = self.map.node(location) if location else None
+        if not location:
+            return result(False, "not done: the go_to action had no \"location\". "
+                                 f"Known places: {', '.join(self.locations())}")
+
+        node = self.map.node(location)
         if node is None:
             return result(False, f"not done: there is no place called '{location}'. "
                                  f"Known places: {', '.join(self.locations())}")

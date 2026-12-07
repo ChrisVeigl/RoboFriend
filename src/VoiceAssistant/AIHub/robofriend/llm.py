@@ -103,24 +103,32 @@ class Brain:
         }
 
         targets, commands = [], []
+        has_devices = bool(self.skills and self.skills.devices)
 
-        if self.skills and self.skills.devices:
+        if has_devices:
             targets += self.skills.targets()
             commands += self.skills.command_names()
-            action["properties"]["value"] = {"type": "number"}
 
         robot = self._robot_skill()
         if robot:
             from .robot_skill import COMMANDS, TARGET
             targets.append(TARGET)
             commands += [c for c in COMMANDS if c not in commands]
-            action["properties"]["location"] = {"type": "string", "enum": robot.locations()}
 
+        # Ollama only lets the model write the properties in the order given
+        # here. "target" and "command" must come before their arguments:
+        # otherwise the model, which writes them first, can no longer add
+        # "value" or "location" (go_to arrived without a place).
         if targets:
             action["properties"]["target"] = {"type": "string", "enum": targets}
             action["properties"]["command"] = {"type": "string", "enum": commands}
         else:
             action["properties"]["type"]["enum"] = [t for t in ACTION_TYPES if t != "skill"]
+
+        if has_devices:
+            action["properties"]["value"] = {"type": "number"}
+        if robot:
+            action["properties"]["location"] = {"type": "string", "enum": robot.locations()}
 
         # Property order matters: the rating first (the reply can already
         # follow the new mood), the reply last (can refer to the actions).
