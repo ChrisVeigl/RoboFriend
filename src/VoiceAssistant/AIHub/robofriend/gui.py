@@ -38,6 +38,10 @@ USER_COLOR = "#1b5e20"
 SYSTEM_COLOR = "#777777"
 ACTION_COLOR = "#8d6e00"
 
+# Widget classes that Tk operates with SPACE while they have the focus.
+SPACE_WIDGET_CLASSES = ("Button", "Checkbutton", "Radiobutton", "Menubutton", "Listbox",
+                        "TButton", "TCheckbutton", "TRadiobutton", "TMenubutton", "Treeview")
+
 
 # ============================================================
 # Helpers
@@ -177,6 +181,14 @@ class AssistantGui:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind_all("<KeyPress-space>", self._space_down, add="+")
         self.root.bind_all("<KeyRelease-space>", self._space_up, add="+")
+
+        # SPACE is the talk key: a button, check box or list that has the
+        # focus must not react to it as well (Tk would press it again with
+        # every key repeat: the STOP button blinked and stopped the robot).
+        if self.ptt_key is not None:
+            for widget_class in SPACE_WIDGET_CLASSES:
+                for sequence in ("<KeyPress-space>", "<KeyRelease-space>"):
+                    self.root.bind_class(widget_class, sequence, lambda e: None)
 
         # CTRL+C in the console closes the window (Tk needs regular wake-ups
         # so Python can handle the signal).
@@ -514,7 +526,7 @@ class AssistantGui:
 
         hint = "Type a message and press ENTER."
         if self.ptt_key is not None:
-            hint = "Hold the button (or SPACE while the chat has the focus) to talk. " + hint
+            hint = "Hold the button (or SPACE, except while typing in a text field) to talk. " + hint
         hint_label.configure(text=hint)
 
         self._chat_add("system", f"{self.assistant.personality.name} is ready. "
