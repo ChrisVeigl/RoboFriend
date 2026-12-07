@@ -221,6 +221,9 @@ Check the SSID and password in `robofriend_secrets.h`. The ESP32-S3 only support
 - S3-BOX: check the **mute switch** on top of the box: a red LED means the microphones are switched off in hardware.
 - Raise `MIC_GAIN_DB`, or try `MIC_CHANNEL` 0 or 1.
 
+**Words are missing, or the assistant prints "Recording ... given up"**
+The WiFi connection is too slow for the audio (256 kbit/s), for example in a network with very many devices. The serial monitor then shows `Slow connection: ... s of audio were lost` or `Sending failed`, and at connect the access point, channel and signal strength (weaker than about -75 dBm is poor). The box waits up to `MIC_BUFFER_MS` for the network and connects again by itself if sending fails; the assistant gives a recording up after 6 s without audio. Move the box closer to an access point, or use a less crowded network. The transmit power is already at its maximum.
+
 **Speech is recognized but garbled or distorted**
 Lower `MIC_GAIN_DB` (for example to 24). Speak 20 to 50 cm from the box.
 

@@ -32,6 +32,18 @@
 // Microphone audio is sent in frames of this length.
 #define MIC_FRAME_MS            100
 
+// Microphone audio waits in a buffer of this length while the network is
+// slow. If it is full, audio is lost (gaps in the recording).
+#define MIC_BUFFER_MS           1500
+
+// Longest time loop() spends sending microphone audio in one pass, so the
+// button is still read on a slow connection.
+#define SEND_BUDGET_MS          30
+
+// After the button is released, the waiting audio is sent for at most this
+// long; what is left then is dropped.
+#define FLUSH_MAX_MS            2500
+
 // Playback buffer. The server sends at most 0.4 s ahead of real time,
 // so 1 s (32 KB at 16 kHz) is plenty.
 #define SPEAKER_BUFFER_BYTES    32768

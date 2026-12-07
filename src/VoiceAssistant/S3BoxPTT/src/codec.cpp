@@ -17,6 +17,9 @@ static void wr(uint8_t addr, uint8_t reg, uint8_t value)
     Wire.write(value);
 
     if (Wire.endTransmission() != 0) {
+        if (i2c_ok) {                       // only the first failure of an attempt
+            Serial.printf("[CODEC] I2C write failed: chip 0x%02X, register 0x%02X\n", addr, reg);
+        }
         i2c_ok = false;
     }
 }
@@ -71,6 +74,13 @@ bool es8311_init(uint8_t volume_percent)
         Serial.println("[CODEC] ES8311 not found on I2C");
         return false;
     }
+
+    // The first write after power-on can fail (Espressif's driver writes
+    // this register twice for that reason): its result does not count.
+    i2c_ok = false;
+    wr(ES8311, 0x44, 0x08);
+    delay(2);
+    wr(ES8311, 0x44, 0x08);
 
     i2c_ok = true;
 

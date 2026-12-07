@@ -94,6 +94,7 @@ class RemoteAudioServer:
         chunk_ms=40,
         lead_seconds=0.4,
         accept_audio=True,
+        stall_seconds=6,
     ):
 
         self.host = host
@@ -104,6 +105,10 @@ class RemoteAudioServer:
         self.min_recording_bytes = int(min_recording_seconds * sample_rate) * 2
         self.chunk_bytes = int(sample_rate * chunk_ms / 1000) * 2
         self.lead_seconds = lead_seconds
+
+        # A recording that gets no audio for this long is given up (the
+        # device hangs or its connection is stuck). 0 = wait forever.
+        self.stall_seconds = stall_seconds
 
         # False = only the robot may connect (started without --remote).
         self.accept_audio = accept_audio
@@ -168,7 +173,7 @@ class RemoteAudioServer:
             ping_timeout=20,
         ):
             ready.set()
-            await asyncio.Future()   # run forever
+            await self._watch_recordings()   # runs forever
 
     # --------------------------------------------------------
     # Thread-safe API for the assistant (main thread)
@@ -318,12 +323,43 @@ class RemoteAudioServer:
         if remaining > 0:
             await asyncio.sleep(remaining)
 
+    async def _watch_recordings(self):
+        """Give up recordings whose device stopped sending (see stall_seconds)."""
+
+        loop = asyncio.get_running_loop()
+
+        while True:
+
+            await asyncio.sleep(1)
+
+            if not self.stall_seconds:
+                continue
+
+            for ws, info in list(self._clients.items()):
+
+                if info["recording"] is None or \
+                        loop.time() - info["last_audio"] < self.stall_seconds:
+                    continue
+
+                info["recording"] = None
+
+                print(f"[REMOTE] Recording from {info['name']} given up: "
+                      f"no audio for {self.stall_seconds} s (slow or lost connection).")
+
+                await self._send(ws, json.dumps({"type": "state", "state": self._state()}))
+
+    def _state(self):
+        return "processing" if self.busy.is_set() else "idle"
+
     async def _handler(self, ws):
+
+        loop = asyncio.get_running_loop()
 
         info = {
             "role": None,
             "name": "%s:%s" % ws.remote_address[:2],
             "recording": None,
+            "last_audio": 0.0,       # loop time of the last "start" or audio frame
         }
 
         try:
@@ -339,6 +375,7 @@ class RemoteAudioServer:
                         continue
 
                     rec = info["recording"]
+                    info["last_audio"] = loop.time()
 
                     if rec is not None and \
                             len(rec) < self.max_recording_bytes:
@@ -405,11 +442,9 @@ class RemoteAudioServer:
                         "mood": self.mood,
                     }))
 
-                    await self._send(ws, json.dumps({
-                        "type": "state",
-                        "state": "processing" if self.busy.is_set()
-                        else "idle",
-                    }))
+                    await self._send(ws, json.dumps(
+                        {"type": "state", "state": self._state()}
+                    ))
 
                 elif ws in self._clients and info["role"] == "robot":
 
@@ -427,6 +462,7 @@ class RemoteAudioServer:
                         await self._send(ws, json.dumps({"type": "busy"}))
                     else:
                         info["recording"] = bytearray()
+                        info["last_audio"] = loop.time()
                         print(f"\n[REMOTE] Recording from {info['name']}...")
 
                 elif kind == "stop":
@@ -435,6 +471,10 @@ class RemoteAudioServer:
                     info["recording"] = None
 
                     if rec is None:
+                        # Rejected or given up: the device waits for a state.
+                        await self._send(ws, json.dumps(
+                            {"type": "state", "state": self._state()}
+                        ))
                         continue
 
                     seconds = len(rec) / (self.sample_rate * 2)
@@ -472,6 +512,7 @@ class RemoteAudioServer:
         finally:
 
             if self._clients.pop(ws, None) is not None:
-                print(f"\n[REMOTE] {info['name']} disconnected.")
+                print(f"\n[REMOTE] {info['name']} disconnected"
+                      + (" during a recording (dropped)." if info["recording"] is not None else "."))
                 if info["role"] == "robot" and self.robot is not None:
                     self.robot.on_disconnect(ws)

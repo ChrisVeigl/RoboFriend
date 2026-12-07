@@ -39,6 +39,7 @@ static StreamBufferHandle_t mic_buffer;      // mic_task -> loop()
 static StreamBufferHandle_t speaker_buffer;  // loop() -> speaker_task
 
 static volatile bool mic_active = false;
+static volatile uint32_t mic_dropped_bytes = 0;   // audio lost because the network was too slow
 static volatile uint32_t last_playback_ms = 0;
 
 enum class ServerState { Idle, Processing, Speaking };
@@ -50,6 +51,8 @@ static bool recording = false;
 static uint32_t recording_start_ms = 0;
 static uint32_t release_ms = 0;              // 0 = button still held
 static bool latched = false;                 // started by a tap: tap again to send
+static bool flushing = false;                // input released: sending what is still waiting
+static uint32_t flush_start_ms = 0;
 static uint32_t busy_until_ms = 0;
 
 // ------------------------------------------------------------------
@@ -143,8 +146,13 @@ static void mic_task(void *)
 
         ui_mic_level = audio_level(mono, n);
 
-        // Drop audio if loop() cannot keep up (no blocking here).
-        xStreamBufferSend(mic_buffer, mono, n * 2, 0);
+        // Drop the block if loop() cannot keep up (no blocking here, and
+        // never half a block: that would split a sample).
+        if (xStreamBufferSpacesAvailable(mic_buffer) >= n * 2) {
+            xStreamBufferSend(mic_buffer, mono, n * 2, 0);
+        } else {
+            mic_dropped_bytes += n * 2;
+        }
     }
 }
 
@@ -212,19 +220,36 @@ static void drain_mic_buffer()
     }
 }
 
-static void send_mic_audio(bool flush)
+// Sends the waiting microphone audio, whole frames only (partial = also
+// the rest at the end). On a slow connection the microphone can deliver
+// faster than the network takes it: so stop after SEND_BUDGET_MS, to keep
+// loop() running (button, WebSocket). Returns false if a send failed.
+static bool send_mic_audio(bool partial)
 {
     static uint8_t frame[MIC_FRAME_BYTES];
 
-    while (xStreamBufferBytesAvailable(mic_buffer) >= MIC_FRAME_BYTES ||
-           (flush && xStreamBufferBytesAvailable(mic_buffer) > 0)) {
+    const uint32_t start = millis();
+
+    while (millis() - start < SEND_BUDGET_MS) {
+
+        size_t waiting = xStreamBufferBytesAvailable(mic_buffer);
+
+        if (waiting < MIC_FRAME_BYTES && !(partial && waiting > 0)) {
+            break;
+        }
 
         size_t n = xStreamBufferReceive(mic_buffer, frame, sizeof(frame), 0);
 
-        if (n > 0) {
-            ws.sendBIN(frame, n);
+        if (n == 0) {
+            break;
+        }
+
+        if (!ws.sendBIN(frame, n)) {
+            return false;
         }
     }
+
+    return true;
 }
 
 static void start_recording()
@@ -233,6 +258,8 @@ static void start_recording()
 
     ws.sendTXT("{\"type\":\"start\"}");
 
+    mic_dropped_bytes = 0;
+    flushing = false;
     mic_active = true;
     recording = true;
     recording_start_ms = millis();
@@ -268,27 +295,55 @@ static void release_recording()
     }
 }
 
+// End of the utterance: the microphone stops, the audio that still waits
+// is sent by loop() (at most FLUSH_MAX_MS), then finish_recording().
 static void stop_recording()
 {
     mic_active = false;
     delay(20);                               // let mic_task finish its block
 
-    send_mic_audio(true);
+    flushing = true;
+    flush_start_ms = millis();
+}
+
+static void finish_recording()
+{
+    drain_mic_buffer();                      // only left if the connection was too slow
+
     ws.sendTXT("{\"type\":\"stop\"}");
 
     recording = false;
+    flushing = false;
     latched = false;
     server_state = ServerState::Processing;  // confirmed by the server
 
-    Serial.printf("[PTT] Sent %.1f s of audio\n", (millis() - recording_start_ms) / 1000.0f);
+    Serial.printf("[PTT] Sent %.1f s of audio\n", (flush_start_ms - recording_start_ms) / 1000.0f);
+
+    if (mic_dropped_bytes) {
+        Serial.printf("[PTT] Slow connection: %.1f s of audio were lost\n",
+                      mic_dropped_bytes / 2.0f / AUDIO_SAMPLE_RATE);
+    }
 }
 
 static void abort_recording()
 {
     mic_active = false;
     recording = false;
+    flushing = false;
     latched = false;
     drain_mic_buffer();
+}
+
+// A send failed: the connection is stuck or gone, and a frame may have been
+// sent only in part. Close it; the WebSocket client connects again by itself.
+static void drop_connection()
+{
+    Serial.println("[WS] Sending failed - closing the connection");
+
+    abort_recording();
+    busy_until_ms = millis() + 1000;
+
+    ws.disconnect();
 }
 
 // ------------------------------------------------------------------
@@ -535,7 +590,13 @@ static void update_ui()
         bool connected = WiFi.status() == WL_CONNECTED;
 
         if (connected != wifi_connected) {
-            Serial.println(connected ? "[WiFi] Connected, IP " + WiFi.localIP().toString() : "[WiFi] Connection lost");
+            if (connected) {
+                Serial.printf("[WiFi] Connected, IP %s, access point %s, channel %d, %d dBm\n",
+                              WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(),
+                              (int)WiFi.channel(), (int)WiFi.RSSI());
+            } else {
+                Serial.println("[WiFi] Connection lost");
+            }
         }
 
         wifi_connected = connected;
@@ -545,13 +606,13 @@ static void update_ui()
 
     Face face;
 
-    if (recording) {
+    if (recording && !flushing) {
         face = Face::Listening;
     } else if ((int32_t)(busy_until_ms - millis()) > 0) {
         face = Face::Busy;
     } else if (server_state == ServerState::Speaking || is_playing()) {
         face = Face::Speaking;
-    } else if (server_state == ServerState::Processing) {
+    } else if (server_state == ServerState::Processing || flushing) {
         face = Face::Thinking;
     } else {
         face = Face::Idle;
@@ -567,7 +628,7 @@ static void update_ui()
     display_status_unlock();
 
 #ifdef PIN_LED
-    digitalWrite(PIN_LED, recording ? LOW : HIGH);    // LED on while listening
+    digitalWrite(PIN_LED, recording && !flushing ? LOW : HIGH);    // LED on while listening
 #endif
 }
 
@@ -601,7 +662,13 @@ void setup()
     delay(50);
 #endif
 
-    mic_buffer = xStreamBufferCreate(MIC_FRAME_BYTES * 4, 1);
+    // Room for MIC_BUFFER_MS of audio while the network is slow.
+    mic_buffer = xStreamBufferCreate(AUDIO_SAMPLE_RATE / 1000 * MIC_BUFFER_MS * 2, 1);
+
+    if (mic_buffer == nullptr) {
+        mic_buffer = xStreamBufferCreate(MIC_FRAME_BYTES * 4, 1);
+    }
+
     speaker_buffer = xStreamBufferCreate(SPEAKER_BUFFER_BYTES, 1);
 
     i2s_setup();                             // MCLK must run before codec setup
@@ -613,8 +680,20 @@ void setup()
     touch_begin();
 #endif
 
-    bool dac_ok = es8311_init(SPEAKER_VOLUME);
-    bool adc_ok = es7210_init(MIC_GAIN_DB);
+    // Right after power-on a codec may not answer yet: try a few times.
+    bool dac_ok = false;
+    bool adc_ok = false;
+
+    for (int attempt = 1; attempt <= 5 && !(dac_ok && adc_ok); attempt++) {
+
+        if (attempt > 1) {
+            Serial.printf("[CODEC] Setup failed, attempt %d\n", attempt);
+            delay(100);
+        }
+
+        dac_ok = dac_ok || es8311_init(SPEAKER_VOLUME);
+        adc_ok = adc_ok || es7210_init(MIC_GAIN_DB);
+    }
 
     display_status_lock();
     ui_status().dac_ok = dac_ok;
@@ -634,6 +713,12 @@ void setup()
     WiFi.setHostname(DEVICE_NAME);
     WiFi.setSleep(false);                    // lower latency, steadier streaming
     WiFi.setAutoReconnect(true);
+
+    // Several access points with the same name: look at all channels and
+    // take the strongest one (the default is the first one found).
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
@@ -652,8 +737,8 @@ void setup()
     // ---- WebSocket (reconnects automatically) ----
     ws.begin(SERVER_HOST, SERVER_PORT, "/");
     ws.onEvent(on_ws_event);
-    ws.setReconnectInterval(3000);
-    ws.enableHeartbeat(15000, 5000, 2);
+    ws.setReconnectInterval(1000);
+    ws.enableHeartbeat(10000, 4000, 2);      // a dead connection is noticed after about 20 s
 }
 
 void loop()
@@ -682,9 +767,13 @@ void loop()
 
     if (recording) {
 
-        send_mic_audio(false);
-
-        if (release_ms && millis() - release_ms >= PTT_RELEASE_TAIL_MS) {
+        if (!send_mic_audio(flushing)) {
+            drop_connection();
+        } else if (flushing) {
+            if (xStreamBufferIsEmpty(mic_buffer) || millis() - flush_start_ms >= FLUSH_MAX_MS) {
+                finish_recording();
+            }
+        } else if (release_ms && millis() - release_ms >= PTT_RELEASE_TAIL_MS) {
             stop_recording();
         } else if (millis() - recording_start_ms >= MAX_RECORDING_MS) {
             Serial.println("[PTT] Maximum recording length reached");
