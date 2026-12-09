@@ -52,6 +52,25 @@ void set_sensorThresholds()
   Sensors.setSensorThresholds(left,middle,right);
 }
 
+// C L|R <point> <duty> | C S | C E | C X | C ?   (speed curves, see Motor.h)
+void motor_curve()
+{
+  char *arg = SCmd.next();
+  if (arg == NULL) { Serial.println("C: missing argument"); return; }
+  char c = arg[0];
+  if (c == 'L' || c == 'R') {
+    char *p = SCmd.next();
+    char *d = SCmd.next();
+    if (p == NULL || d == NULL || !motorCurve_set(c == 'L' ? 0 : 1, atoi(p), atoi(d)))
+      Serial.println("C: bad value");
+  }
+  else if (c == 'S') { motorCurve_save(); Serial.println("C: saved"); }
+  else if (c == 'E') { Serial.println(motorCurve_load() ? "C: loaded" : "C: no saved curve, defaults"); }
+  else if (c == 'X') { motorCurve_defaults(); Serial.println("C: defaults"); }
+  else if (c == '?') motorCurve_print();
+  else Serial.println("C: unknown");
+}
+
 void unsupported_command() {
   Serial.println("Unsupported command");
 }
@@ -61,6 +80,7 @@ void parser_init()
   SCmd.addCommand("D",drive);  
   SCmd.addCommand("R",report_sensorValues);  
   SCmd.addCommand("S",set_sensorThresholds);  
+  SCmd.addCommand("C",motor_curve);
   SCmd.addDefaultHandler(unsupported_command);
 }
 

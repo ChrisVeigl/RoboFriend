@@ -20,13 +20,12 @@
  *            "robot"). Live map, movement, training, settings and the navigation files are handled
  *            in the assistant's window. WiFi and hub address: ../common/robofriend_secrets.h.
  *
- * Motors  : PWM + DIR pins, or text commands on the USB serial port for a Raspberry Pi that
- *           passes them on to its motor controller (USB_MOTOR_CONTROL).
+ * Motors  : drive commands "D <left> <right> <duration>" on the USB serial port. The Raspberry Pi
+ *           passes them on to the Teensy motor controller (src/Pi/python/pathFollowerModule.py).
  *
  * Wiring (see README.md):
- *   I2C (MPU6050 + VL53L5CX) : SDA 21, SCL 22, LPn 19
- *   Left  motor : PWM 25, DIR 26        Right motor : PWM 32, DIR 33
- *   Left  encoder: A 34, B 35           Right encoder: A 36, B 39
+ *   I2C (MPU6050 + VL53L5CX) : SDA 21, SCL 22, LPn 25
+ *   Left  encoder: A 19, B 23           Right encoder: A 18, B 5   (internal pull-ups, see encoders.h)
  *
  * Serial commands (115200 baud): type "help".
  */
@@ -63,43 +62,23 @@
 // CONFIGURATION
 // ============================================================================
 
-// ---- Pins (the PWM/DIR motor pins are not used when USB_MOTOR_CONTROL is true) ----
+// ---- Pins ----
 #define SDA_PIN 21
 #define SCL_PIN 22
-#define LPN_PIN 19
+#define LPN_PIN 25         // VL53L5CX LPn (not connected on the Robofriend; the breakout keeps it high)
+// Encoder pins, wheel size, ticks per revolution and wheel base: src/encoders.h
+#include "encoders.h"
 
-#define MOTOR_L_PWM_PIN 25
-#define MOTOR_L_DIR_PIN 26
-#define MOTOR_R_PWM_PIN 32
-#define MOTOR_R_DIR_PIN 33
-
-#define ENC_L_A_PIN 34
-#define ENC_L_B_PIN 35
-#define ENC_R_A_PIN 36
-#define ENC_R_B_PIN 39
-
-// ---- Drivetrain (adjust to your robot!) ----
-#define WHEEL_DIAMETER_MM    65.0f
-#define TICKS_PER_WHEEL_REV  1320.0f   // after x4 decoding, at the wheel (CPR * 4 * gear ratio)
-#define WHEEL_BASE_MM        150.0f    // initial guess, refined by "cal"
 #define DEF_MOTOR_L_INVERT       false     // flip if "test" drives the wheel backwards
 #define DEF_MOTOR_R_INVERT       false
-#define PWM_FREQ_HZ          20000
-#define PWM_BITS             8
-#define PWM_MAX              255
+#define PWM_MAX              255           // wheel speed range of the "D" command: -255..255
 
-// ---- Motor output: PWM + DIR pins, or drive commands on the USB serial port ----
-// USB_MOTOR_CONTROL true : no PWM/DIR pins are used. The wheel speeds (-255..255, same scale as the PWM duty)
-//                          are sent on the USB serial port (Serial, 115200 baud) between the console
-//                          messages, as text lines:  "D <leftSpeed> <rightSpeed> <duration>"
-//                          e.g. "D 255 255 0" = continuous forward, "D 0 0 0" = stop.
-//                          For the Robofriend: the ESP32 is plugged into the Raspberry Pi, which passes the
-//                          "D" lines on to the Teensy motor controller and prints everything else
-//                          (src/Pi/python/pathFollowerModule.py).
-// platformio.ini sets it:  build_flags = -DUSB_MOTOR_CONTROL=true
-#ifndef USB_MOTOR_CONTROL
-#define USB_MOTOR_CONTROL         false
-#endif
+// ---- Motor output: drive commands on the USB serial port ----
+// The wheel speeds (-255..255) are sent on the USB serial port (Serial, 115200 baud) between the console
+// messages, as text lines:  "D <leftSpeed> <rightSpeed> <duration>"
+// e.g. "D 255 255 0" = continuous forward, "D 0 0 0" = stop.
+// The ESP32 is plugged into the Raspberry Pi, which passes the "D" lines on to the Teensy motor controller
+// and prints everything else (src/Pi/python/pathFollowerModule.py).
 #ifndef USB_MOTOR_SWAP_LR
 #define USB_MOTOR_SWAP_LR         false   // true = send "<right> <left>" instead of "<left> <right>"
 #endif
@@ -134,7 +113,7 @@
 #define DEF_TOF_OFFSET_X_MM        70.0f   // ToF distance in front of the wheel-axle centre
 
 // ---- Obstacles ----
-#define DEF_ROBOT_HALF_WIDTH_MM   100.0f
+#define DEF_ROBOT_HALF_WIDTH_MM   190.0f   // Robofriend: 38 cm over the wheels
 #define CORRIDOR_MARGIN_MM    30.0f
 #define FLOOR_TOL_MM          20.0f    // floor noise band (+3 % of range)
 #define OBST_MIN_Z_MM         30.0f    // points higher than this above the floor are obstacles
@@ -164,22 +143,22 @@
 
 // ---- Navigation ----
 #define PATH_SPACING_MM     50.0f
-#define DEF_V_CRUISE_MM_S       150.0f
+#define DEF_V_CRUISE_MM_S       100.0f   // Robofriend: about 150 mm/s per wheel at full speed ("D 255"): keep headroom for the controller
 #define V_MIN_MM_S          60.0f
-#define W_MAX               1.8f
+#define W_MAX               0.8f       // 0.8 rad/s = 136 mm/s per wheel at a 340 mm wheel base
 #define DEF_LOOKAHEAD_MIN_MM    150.0f
 #define LOOKAHEAD_MAX_MM    350.0f
 #define LOOKAHEAD_GAIN      1.0f
 #define ROT_ENTER_RAD       (60.0f * DEG_TO_RAD)
 #define ROT_EXIT_RAD        (15.0f * DEG_TO_RAD)
-#define ROT_MIN_W           0.5f
-#define ROT_MAX_W           1.5f
+#define ROT_MIN_W           0.3f
+#define ROT_MAX_W           0.7f
 #define ROT_KP              2.0f
 #define ARRIVE_TOL_MM       40.0f
 #define ALIGN_TOL_RAD       (4.0f * DEG_TO_RAD)
 #define DEF_SNAP_POSE_TO_MARK   true       // fallback on arrival if no scan correction was possible
-#define DEF_V_TELEOP            120.0f
-#define DEF_W_TELEOP            1.0f
+#define DEF_V_TELEOP            100.0f
+#define DEF_W_TELEOP            0.5f
 
 // ---- Manual override / rejoin ----
 #define DEF_OVERRIDE_RESUME_MS      3000   // auto-resume this long after you stop (only if you drove)
@@ -500,7 +479,7 @@ static void paramsDefaults() {
   float mm = PI * WHEEL_DIAMETER_MM / TICKS_PER_WHEEL_REV;
   P.mmPerTick[0] = P.mmPerTick[1] = mm;
   P.wheelBase = WHEEL_BASE_MM;
-  P.k[0] = P.k[1] = 8.0f;
+  P.k[0] = P.k[1] = 2.7f;            // ticks/s per speed unit; Robofriend: ~600 ticks/s at 255. "cal" measures it
   P.db[0] = P.db[1] = 35.0f;
   P.encSign[0] = P.encSign[1] = 1;
   P.yawSign = 1;
@@ -557,54 +536,11 @@ static void saveSettings() {
 }
 
 // ============================================================================
-// MOTORS: PWM + DIR pins, or drive commands on the USB serial port (USB_MOTOR_CONTROL)
+// MOTORS: drive commands on the USB serial port
 //   motorSet(i, v)   sets wheel i (0 = left, 1 = right) to -255..255
-//   motorsFlush()    applies the values (USB mode: sends the line; PWM mode: already applied)
+//   motorsFlush()    sends the line when needed
 //   motorsStop()     stops both wheels immediately
 // ============================================================================
-
-#if !USB_MOTOR_CONTROL
-
-static const uint8_t PWM_PIN[2] = {MOTOR_L_PWM_PIN, MOTOR_R_PWM_PIN};
-static const uint8_t DIR_PIN[2] = {MOTOR_L_DIR_PIN, MOTOR_R_DIR_PIN};
-
-static void pwmInit(int i) {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcAttach(PWM_PIN[i], PWM_FREQ_HZ, PWM_BITS);
-#else
-  ledcSetup(i, PWM_FREQ_HZ, PWM_BITS);
-  ledcAttachPin(PWM_PIN[i], i);
-#endif
-}
-static void pwmWrite(int i, uint32_t duty) {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcWrite(PWM_PIN[i], duty);
-#else
-  ledcWrite(i, duty);
-#endif
-}
-
-static void motorSet(int i, float pwm) {
-  if (pwm > PWM_MAX) pwm = PWM_MAX;
-  if (pwm < -PWM_MAX) pwm = -PWM_MAX;
-  bool fwd = pwm >= 0;
-  bool inv = (i == 0) ? (cfg.motorInvL != 0) : (cfg.motorInvR != 0);
-  digitalWrite(DIR_PIN[i], (fwd != inv) ? HIGH : LOW);
-  pwmWrite(i, (uint32_t)fabsf(pwm));
-}
-
-static void motorsBegin() {
-  for (int i = 0; i < 2; i++) {
-    pinMode(DIR_PIN[i], OUTPUT);
-    pwmInit(i);
-    motorSet(i, 0);
-  }
-}
-static void motorsFlush(bool force) { (void)force; }
-static void motorsStop() { motorSet(0, 0); motorSet(1, 0); }
-static void printMotors() { emit("{\"motors\":\"pwm\"}"); }
-
-#else  // ---------------- drive commands on the USB serial port ----------------
 
 static int      usbCmd[2]  = {0, 0};      // wanted speed per wheel (0 = left, 1 = right), -255..255
 static int      usbSent[2] = {0, 0};      // what the controller was last told
@@ -659,37 +595,9 @@ static void printMotors() {
        usbLast, (unsigned long)usbCount, (int)USB_MOTOR_DURATION_MS);
 }
 
-#endif
-
 // ============================================================================
-// ENCODERS (x4 quadrature, interrupt based)
+// ENCODERS: x4 quadrature, interrupt based (src/encoders.h)
 // ============================================================================
-
-struct Enc { volatile int32_t count; volatile uint8_t prev; uint8_t pinA, pinB; };
-static Enc enc[2] = {{0, 0, ENC_L_A_PIN, ENC_L_B_PIN}, {0, 0, ENC_R_A_PIN, ENC_R_B_PIN}};
-
-static const int8_t QEM[16] = {0, 1, -1, 0,  -1, 0, 0, 1,  1, 0, 0, -1,  0, -1, 1, 0};
-
-static inline uint8_t IRAM_ATTR fastRead(uint8_t pin) {
-  return pin < 32 ? ((GPIO.in >> pin) & 1) : ((GPIO.in1.val >> (pin - 32)) & 1);
-}
-
-static void IRAM_ATTR encISR(void* arg) {
-  Enc* e = (Enc*)arg;
-  uint8_t s = (fastRead(e->pinA) << 1) | fastRead(e->pinB);
-  e->count += QEM[(e->prev << 2) | s];
-  e->prev = s;
-}
-
-static void encodersInit() {
-  for (int i = 0; i < 2; i++) {
-    pinMode(enc[i].pinA, INPUT);
-    pinMode(enc[i].pinB, INPUT);
-    enc[i].prev = (fastRead(enc[i].pinA) << 1) | fastRead(enc[i].pinB);
-    attachInterruptArg(digitalPinToInterrupt(enc[i].pinA), encISR, &enc[i], CHANGE);
-    attachInterruptArg(digitalPinToInterrupt(enc[i].pinB), encISR, &enc[i], CHANGE);
-  }
-}
 
 static inline int32_t ticks(int i) { return (int32_t)P.encSign[i] * enc[i].count; }
 
@@ -2088,7 +1996,7 @@ static void calibrate() {
   // ---- Step 2: spin one gyro turn: yaw sign + effective wheel base ----
   float yaw0 = g_yaw;
   int32_t a0 = ticks(0), a1 = ticks(1);
-  setBody(0, 1.2f);
+  setBody(0, 0.7f);                                  // within the Robofriend's wheel speed limit (~9 s per turn)
   uint32_t t0 = millis();
   while (fabsf(g_yaw - yaw0) < TWO_PI && millis() - t0 < 15000) CAL_WAIT(20);
   setBody(0, 0);
@@ -2108,7 +2016,7 @@ static void calibrate() {
   for (int dirn = 1; dirn >= -1; dirn -= 2) {
     float y0 = g_yaw;
     int32_t b0 = ticks(0), b1 = ticks(1);
-    setBody(dirn * 120.0f, 0);
+    setBody(dirn * 100.0f, 0);
     CAL_WAIT(3000);
     setBody(0, 0);
     CAL_WAIT(800);
@@ -2163,6 +2071,148 @@ static void pulseTest() {
 }
 
 // ============================================================================
+// MOTOR CURVES ("motorcal", blocking): measures the speed of each motor at 13 levels, driving forward and
+// back at each level (the robot stays roughly in place), and sends the Teensy a table per wheel
+// ("C L|R <point> <duty>", then "C S" = stored in its EEPROM) that makes both motors equally fast and
+// their speed proportional to the drive command. Measured through the Teensy's default tables ("C X").
+// ============================================================================
+
+#define MC_POINTS    8                        // = CURVE_POINTS of the Teensy (speeds 0, 36, 73 ... 255)
+#define MC_DUTY_MIN  20                       // Teensy default table: duty = 20 + speed * 492 / 255
+#define MC_DUTY_MAX  512                      // = MOTOR_MAX_DUTY of the Teensy
+#define MC_MOVE_TPS  20.0f                    // a wheel counts as turning above this many ticks/s
+// Drive levels; the Teensy switches the direction pins only above 4 (MOVE_THRESHOLD)
+static const int MC_LV[] = {5, 7, 10, 20, 30, 45, 60, 80, 105, 135, 170, 210, 255};
+#define MC_N ((int)(sizeof(MC_LV) / sizeof(MC_LV[0])))
+
+static int mcDefaultDuty(int speed) { return MC_DUTY_MIN + speed * (MC_DUTY_MAX - MC_DUTY_MIN) / 255; }
+static int mcPointSpeed(int k) { return (k * 255 + (MC_POINTS - 1) / 2) / (MC_POINTS - 1); }
+static char mcWheel(int i) { return ((i == 0) != USB_MOTOR_SWAP_LR) ? 'L' : 'R'; }
+
+// A line for the Teensy, passed on by the Pi like the drive commands
+static void teensySend(const char* line) {
+  Serial.print("\n");
+  Serial.print(line);
+  Serial.print("\n");
+}
+
+static void mcEnd(const char* what, const char* reason) {
+  olPwm[0] = olPwm[1] = 0;
+  openLoop = false;
+  setBody(0, 0);
+  motorsStop();
+  teensySend("C E");                          // back to the tables stored in the Teensy
+  state = ST_IDLE;
+  if (reason) emit("{\"motorcal\":\"%s\",\"reason\":\"%s\"}", what, reason);
+  else emit("{\"motorcal\":\"%s\"}", what);
+}
+
+// Drives both wheels at drive command c (negative = backwards); tick rate of each wheel (absolute)
+static bool mcMeasure(int c, float tps[2]) {
+  olPwm[0] = olPwm[1] = (float)c;
+  if (!tickWait(400 + 5 * abs(c))) return false;   // the Teensy ramps by 400 units/s, from -c to c
+  int32_t a[2] = {enc[0].count, enc[1].count};
+  if (!tickWait(700)) return false;
+  for (int i = 0; i < 2; i++) tps[i] = fabsf((enc[i].count - a[i]) / 0.7f);
+  return true;
+}
+
+static void motorCalibrate() {
+  state = ST_CAL;
+  setBody(0, 0);
+  emit("{\"motorcal\":\"start\",\"note\":\"robot on the floor, 0.5 m free in front and behind, about 45 s; send ! to abort\"}");
+  teensySend("C X");                          // measure with the default tables
+  if (!tickWait(1000)) { mcEnd("aborted", nullptr); return; }
+
+  // ---- measure: speed (ticks/s) of each wheel per level, mean of forward and back ----
+  float v[2][MC_N];
+  openLoop = true;
+  for (int j = 0; j < MC_N; j++) {
+    float f[2], b[2];
+    if (!mcMeasure(MC_LV[j], f) || !mcMeasure(-MC_LV[j], b)) { mcEnd("aborted", nullptr); return; }
+    for (int i = 0; i < 2; i++) v[i][j] = 0.5f * (f[i] + b[i]);
+    emit("{\"motorcal\":\"level\",\"speed\":%d,\"duty\":%d,\"left_fwd\":%.0f,\"left_back\":%.0f,"
+         "\"right_fwd\":%.0f,\"right_back\":%.0f}", MC_LV[j], mcDefaultDuty(MC_LV[j]), f[0], b[0], f[1], b[1]);
+  }
+  olPwm[0] = olPwm[1] = 0;
+  if (!tickWait(800)) { mcEnd("aborted", nullptr); return; }
+  openLoop = false;
+
+  // ---- curve per wheel: duty -> speed, from the duty where it starts to turn, never falling ----
+  float cd[2][MC_N + 1], cv[2][MC_N + 1], vTop[2];
+  int cn[2];
+  for (int i = 0; i < 2; i++) {
+    int first = -1;
+    for (int j = 0; j < MC_N && first < 0; j++) if (v[i][j] >= MC_MOVE_TPS) first = j;
+    if (first < 0) { mcEnd("failed", i == 0 ? "left_wheel_not_turning" : "right_wheel_not_turning"); return; }
+    float d0 = mcDefaultDuty(MC_LV[first]);
+    float dStart;
+    if (first > 0) dStart = mcDefaultDuty(MC_LV[first - 1]);
+    else if (v[i][1] > v[i][0]) {             // extrapolate to speed 0 from the first two levels
+      float d1 = mcDefaultDuty(MC_LV[1]);
+      dStart = d0 - v[i][0] * (d1 - d0) / (v[i][1] - v[i][0]);
+    } else dStart = 0;
+    dStart = constrain(dStart, 0.0f, d0 - 1.0f);
+    int n = 0;
+    cd[i][n] = dStart; cv[i][n] = 0; n++;
+    float run = 0;
+    for (int j = first; j < MC_N; j++) {
+      run = fmaxf(run, v[i][j]);
+      cd[i][n] = mcDefaultDuty(MC_LV[j]); cv[i][n] = run; n++;
+    }
+    cn[i] = n;
+    vTop[i] = run;
+  }
+  float vMax = fminf(vTop[0], vTop[1]);       // both wheels must reach the top speed
+  if (vMax < 50.0f) { mcEnd("failed", "motors_too_slow"); return; }
+
+  // ---- table: the duty that gives speed vMax * s / 255 at each table speed s ----
+  int table[2][MC_POINTS];
+  for (int i = 0; i < 2; i++) {
+    for (int k = 0; k < MC_POINTS; k++) {
+      float d = cd[i][0];
+      if (k > 0) {
+        float vt = vMax * mcPointSpeed(k) / 255.0f;
+        d = cd[i][cn[i] - 1];
+        for (int s = 0; s < cn[i] - 1; s++) {
+          if (cv[i][s + 1] >= vt && cv[i][s + 1] > cv[i][s]) {
+            d = cd[i][s] + (cd[i][s + 1] - cd[i][s]) * (vt - cv[i][s]) / (cv[i][s + 1] - cv[i][s]);
+            break;
+          }
+        }
+      }
+      int di = constrain((int)lroundf(d), 0, MC_DUTY_MAX);
+      if (k > 0 && di < table[i][k - 1]) di = table[i][k - 1];
+      table[i][k] = di;
+    }
+  }
+
+  // ---- send + store on the Teensy ----
+  char line[24];
+  for (int i = 0; i < 2; i++) {
+    for (int k = 0; k < MC_POINTS; k++) {
+      snprintf(line, sizeof(line), "C %c %d %d", mcWheel(i), k, table[i][k]);
+      teensySend(line);
+      if (!tickWait(20)) { mcEnd("aborted", nullptr); return; }
+    }
+  }
+  teensySend("C S");
+
+  // The wheel speed is now about vMax * command / 255 on both sides: feed-forward of the speed controller
+  for (int i = 0; i < 2; i++) { P.k[i] = vMax / 255.0f; P.db[i] = 0; }
+  saveBlob("/params.bin", &P, sizeof(P));
+
+  char tl[2][48];
+  for (int i = 0; i < 2; i++) {
+    int n = 0;
+    for (int k = 0; k < MC_POINTS; k++) n += snprintf(tl[i] + n, sizeof(tl[i]) - n, k ? ",%d" : "%d", table[i][k]);
+  }
+  state = ST_IDLE;
+  emit("{\"motorcal\":\"done\",\"top_ticks_s\":%.0f,\"top_mm_s\":%.0f,\"left\":[%s],\"right\":[%s],"
+       "\"note\":\"stored on the Teensy; run cal next\"}", vMax, vMax * P.mmPerTick[0], tl[0], tl[1]);
+}
+
+// ============================================================================
 // COMMANDS
 // ============================================================================
 
@@ -2170,6 +2220,8 @@ static void printHelp() {
   Serial.println(F("Commands:"));
   Serial.println(F("  help | status | list | tof | wifi | motors | id"));
   Serial.println(F("  test                 1 s forward pulse (check motor direction / encoders)"));
+  Serial.println(F("  motorcal             measure both motors, store equalising speed curves on the Teensy"));
+  Serial.println(F("                       (robot on the floor, 0.5 m free in front and behind; run cal afterwards)"));
   Serial.println(F("  cal                  motor + gyro + wheel calibration (1.5 m free space)"));
   Serial.println(F("  dist / scale <mm>    drive 1 m, then correct odometry scale with the measured distance"));
   Serial.println(F("  floorcal             fit the floor plane (robot standing still, floor visible)"));
@@ -2521,6 +2573,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "id"))      emit("{\"dev\":\"pathfollower\",\"v\":\"%s\"}", VERSION);   // the Pi finds the port with this
   else if (!strcmp(line, "test"))    { if (idle) pulseTest(); else emit("{\"error\":\"busy\"}"); }
   else if (!strcmp(line, "cal"))     { if (idle) calibrate(); else emit("{\"error\":\"busy\"}"); }
+  else if (!strcmp(line, "motorcal")) { if (idle) motorCalibrate(); else emit("{\"error\":\"busy\"}"); }
   else if (!strcmp(line, "dist"))    { if (idle) distanceTest(); else emit("{\"error\":\"busy\"}"); }
   else if (!strcmp(line, "floorcal")) {
     if (!idle) emit("{\"error\":\"busy\"}");
@@ -3232,7 +3285,7 @@ void setup() {
   emit("{\"status\":\"storage\",\"calibrated\":%d,\"marks\":%u,\"runs\":%u}", P.calibrated, path.nMarks, path.runs);
   loadNavFiles(true);
 
-  // Motors (PWM + DIR pins, or drive commands on the USB serial port)
+  // Motors (drive commands on the USB serial port) + encoders
   motorsBegin();
   encodersInit();
 

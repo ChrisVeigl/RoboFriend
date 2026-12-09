@@ -14,6 +14,7 @@
 #define IRAM_ATTR
 #define INPUT 0
 #define OUTPUT 1
+#define INPUT_PULLUP 5
 #define HIGH 1
 #define LOW 0
 #define CHANGE 3

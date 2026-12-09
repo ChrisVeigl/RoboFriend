@@ -1,9 +1,10 @@
 # Bridge between the ESP32 PathFollower module (USB serial) and the Teensy.
 #
-# The PathFollower (src/VoiceAssistant/PathFollower, built with
-# USB_MOTOR_CONTROL) is plugged into the Pi. On its USB serial port it sends
+# The PathFollower (src/VoiceAssistant/PathFollower) is plugged into the Pi.
+# On its USB serial port it sends
 #   "D <left> <right> <duration>"   wheel speeds  -> passed on to the Teensy
 #   "S <left> <middle> <right>"     IR thresholds -> passed on to the Teensy
+#   "C L|R <point> <duty>", "C S|E|X|?"  motor speed curves ("motorcal") -> passed on to the Teensy
 #   everything else                 its log       -> printed on the console
 # and it takes its console commands there (sendCommand("goto kitchen")).
 #
@@ -36,6 +37,7 @@ LOG_PREFIX = "[pathfollower] "
 
 DRIVE = re.compile(r"^D(\s+-?\d{1,4}){0,3}$")
 THRESHOLDS = re.compile(r"^S(\s+\d{1,5}){0,3}$")
+CURVE = re.compile(r"^C(\s+[LR]\s+[0-7]\s+\d{1,4}|\s+[SEX?])$")
 
 logDriveCommands = False        # True: print every command passed on to the Teensy
 
@@ -96,7 +98,7 @@ def handleLine(line):
         elif driving:                       # the first stop after a drive; repeats are dropped
             driving = False
             _toTeensy(line)
-    elif THRESHOLDS.match(line):
+    elif THRESHOLDS.match(line) or CURVE.match(line):
         _toTeensy(line)
     else:
         print(LOG_PREFIX + line)

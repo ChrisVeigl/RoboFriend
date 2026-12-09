@@ -33,7 +33,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 - **Settings at runtime.** Speeds, safety distances, pose-correction options and ToF/motor orientation can be changed while the robot runs and are stored in flash.
 - **Manual driving when idle** (from the hub), to put the robot on the homebase or move it between runs.
-- **Motor control through the Raspberry Pi** as an alternative to PWM/DIR: with `USB_MOTOR_CONTROL` the wheel speeds are sent on the USB serial port as `D <left> <right> <duration>` lines, and the Robofriend's Pi passes them on to the Teensy (see "Motor output").
+- **Motor control through the Raspberry Pi**: the wheel speeds are sent on the USB serial port as `D <left> <right> <duration>` lines, and the Robofriend's Pi passes them on to the Teensy (see "Motor output"). The ESP32 has no motor pins.
 
 ## What is new in v0.3
 
@@ -55,24 +55,46 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 ## Wiring
 
-All logic at 3.3 V. Common ground between ESP32, motor driver, sensors and encoders.
+All logic at 3.3 V. Common ground between ESP32, sensors, encoders and the Robofriend (Pi / Teensy).
 
 | Function | ESP32 pin |
 |---|---|
 | I2C SDA (MPU6050 + VL53L5CX) | GPIO 21 |
 | I2C SCL | GPIO 22 |
-| VL53L5CX LPn | GPIO 19 |
-| Left motor PWM / DIR | GPIO 25 / GPIO 26 |
-| Right motor PWM / DIR | GPIO 32 / GPIO 33 |
-| Left encoder A / B | GPIO 34 / GPIO 35 |
-| Right encoder A / B | GPIO 36 / GPIO 39 |
+| VL53L5CX LPn | GPIO 25 |
+| Left encoder A / B | GPIO 19 / GPIO 23 |
+| Right encoder A / B | GPIO 18 / GPIO 5 |
+| Motors | none: USB serial to the Pi (see "Motor output") |
+
+Pins, wheel size and encoder resolution are in `src/encoders.h`.
+
+Drivetrain (Robofriend):
+
+| | Value |
+|---|---|
+| Wheel diameter | 172 mm |
+| Encoder | optical light barrier, 7 slots, on the motor shaft, gear 1:78 |
+| Ticks per wheel turn | 7 slots x 4 edges (A and B, rising and falling) x 78 = **2184**, 0.247 mm per tick (one channel alone: 1092) |
+| Wheel base | 340 mm, between the middles of the two tyres (outer width 380 mm). `cal` measures the effective value. |
+| Encoder direction | mirrored mounting: the right encoder counts backwards, so `ENC_R_REVERSE` is set in `src/encoders.h` |
+| Top speed | about 150 mm/s per wheel at `D 255` (Teensy PWM limit 512 of 1024). Cruise speed 100 mm/s, turn rate at most 0.8 rad/s |
 
 Notes:
 
-- GPIO 34, 35, 36, 39 are input-only and have **no internal pull-ups**. If your encoders are open-collector, add 10 k pull-ups to 3V3.
-- **Power the encoders from 3V3**, not 5 V.
-- The motor driver must accept a **PWM + DIR** interface. Drivers with two inputs per motor (IN1/IN2) need a change in `motorSet()`.
-- Hand-guided teaching requires a driver that coasts at PWM 0. If your motors brake, teach with the keys instead.
+- The encoders are open-collector light barriers. The inputs use the ESP32's **internal pull-ups** (about 45 kOhm). If the encoder test shows many `bad` steps or a channel that does not switch cleanly, add 4.7..10 kOhm pull-ups to 3V3.
+- **Power the encoders from 3V3**, or make sure their outputs never pull up to 5 V (open collector: fine).
+- GPIO 5 is the Lolin32's onboard LED: it blinks with the right encoder's B channel. GPIO 5 is also a strapping pin, but it only sets the SDIO timing, so the sensor level at boot does not matter.
+- Hand-guided teaching requires motors that coast at speed 0. If the Teensy brakes them, teach with the keys instead.
+
+### Encoder test
+
+`src/encodertest.cpp` is a small program of its own that only reads the encoders and prints the counts four times a second:
+
+```
+pio run -e encodertest -t upload -t monitor
+```
+
+Turn each wheel forward by hand: its count must rise, and one full turn should give about 2184. About 1092 means one channel is not counting. `AB=` shows the two pin levels, `bad=` counts impossible steps (missed edges). Key `r` resets the counts. Upload the robot firmware again with `pio run -e lolin32 -t upload`.
 
 ### ToF mounting (important for stairs detection)
 
@@ -94,10 +116,8 @@ D <leftSpeed> <rightSpeed> <duration>
 - Each drive line starts on a line of its own, also when a console message is being printed at that moment.
 - On the Pi, `robofriend.py` passes the `D` lines on to the Teensy and prints everything else on its console with the prefix `[pathfollower]`. The module is `src/Pi/python/pathFollowerModule.py`; see `src/Pi/README.md`.
 - The Pi finds the port by sending `id`; the robot answers `{"dev":"pathfollower","v":"..."}`.
-- Encoders, gyro and distance sensor stay on the ESP32; it is powered from the Pi's USB port. WiFi and the hub link work as before. The PWM/DIR pins (25, 26, 32, 33) stay unused.
+- Encoders, gyro and distance sensor stay on the ESP32; it is powered from the Pi's USB port. WiFi and the hub link work as before.
 - Wheel speed PI control, calibration and route following are the same as with directly driven motors. The calibration measures the speed response per unit sent, so it works through the Teensy as well.
-
-This is switched on by `-DUSB_MOTOR_CONTROL=true` in `platformio.ini`. Without that flag the firmware drives two motors directly with a PWM and a DIR pin each (see Wiring).
 
 How the lines are sent:
 
@@ -172,11 +192,29 @@ Turning edge detection off removes the stairs protection.
 ## First start, in this order
 
 1. **`test`**: both wheels forward for 1 s. If a wheel runs backwards, set `MOTOR_L_INVERT` / `MOTOR_R_INVERT`.
-2. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's PWM gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
-3. **`dist`**, then measure the real distance and send **`scale <mm>`**.
-4. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
-5. **`tof`**: shows the 8x8 frame and the active floor model (`fitted` or `fallback`).
-6. **`scan`**: the robot sweeps ±90° and prints the wall lines it finds. Stand in front of a straight wall: you should get a sharp line with many points. If walls look smeared or no line is found, flip `TOF_COL0_IS_LEFT`.
+2. **`motorcal`** (robot on the floor, 0.5 m free in front and behind, about 45 s): see "Motor speed curves" below.
+3. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's speed gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
+4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
+5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
+6. **`tof`**: shows the 8x8 frame and the active floor model (`fitted` or `fallback`).
+7. **`scan`**: the robot sweeps ±90° and prints the wall lines it finds. Stand in front of a straight wall: you should get a sharp line with many points. If walls look smeared or no line is found, flip `TOF_COL0_IS_LEFT`.
+
+### Motor speed curves (`motorcal`)
+
+The Robofriend's two motors respond very differently to the same PWM (the right one is almost at full speed at 20 % duty, the left one rises slowly). The Teensy therefore keeps a **speed curve per wheel**: a table of 8 PWM duties at the drive speeds 0, 36, 73, 109, 146, 182, 219, 255, stored in its EEPROM. Every drive command goes through it, also from the tablet, the web page and voice driving, so both wheels turn equally fast and the speed is proportional to the command.
+
+`motorcal` measures and sets these tables:
+
+1. It switches the Teensy to its default tables (`C X`) and drives both wheels at 13 levels from 5 to 255, each level forward and then backward (the robot stays about in place), measuring the tick rate of each wheel.
+2. For each wheel it builds the curve PWM duty -> speed and picks the duties that give `top * speed / 255` at the 8 table speeds. `top` is the top speed of the slower wheel.
+3. It sends the tables (`C L <point> <duty>`, `C R ...`, 16 lines) and `C S` (save in the EEPROM), and sets the speed controller's feed-forward to the new, linear response. Run `cal` afterwards.
+
+Each level is printed (`left_fwd`, `left_back`, ...), and at the end the two tables. Notes:
+
+- Do it **on the floor**: in the air the motors have no load and the curves differ a lot.
+- The Teensy's IR obstacle stop holds the wheels while driving forward: keep the area in front of the robot free, otherwise `left_fwd` / `right_fwd` stay at 0.
+- `!` aborts; the Teensy then goes back to the tables in its EEPROM (`C E`).
+- The Pi passes the `C` lines on (`pathFollowerModule.py`); the Teensy needs the firmware with the speed curves (`src/Teensy`).
 
 ## Driving by the map
 
@@ -278,7 +316,7 @@ To judge what the distance sensor can contribute to the position while the robot
 | Command | Description |
 |---|---|
 | `help`, `status`, `list`, `tof`, `wifi`, `motors` | information |
-| `test`, `cal`, `dist`, `scale <mm>` | motor test and calibration |
+| `test`, `motorcal`, `cal`, `dist`, `scale <mm>` | motor test, motor speed curves (stored on the Teensy) and calibration |
 | `floorcal`, `scan` | ToF floor plane fit, test sweep |
 | `tofrec on` / `off` | send every distance sensor frame to the hub (sensor recording) |
 | `teach`, `retrain`, `mark [name]`, `save`, `cancel` | training |
@@ -328,8 +366,8 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ linktest.cpp -o linktest && 
 - **`usbmotortest`** checks the drive lines written to the USB serial port: field order (left, then right), each on a line of its own, value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a duration:
 
 ```
-g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest && ./usbmotortest
-g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
+g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest && ./usbmotortest
+g++ -std=gnu++17 -O1 -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
 ```
 
 - **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"), including routes that start somewhere on a path. Give it an export folder to test real files as well:

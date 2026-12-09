@@ -2,11 +2,73 @@
 #include <TimerThree.h>
 #include "Motor.h"
 #include "Sensor.h"
+#include <avr/eeprom.h>
 
 Motor::Motor() {}
 Motor::~Motor() {}
 
 extern long loopcounter;
+
+// ---- Speed curves (see Motor.h) ----
+static const uint8_t CURVE_SPEED[CURVE_POINTS] = {0, 36, 73, 109, 146, 182, 219, 255};
+static uint16_t curve[2][CURVE_POINTS];          // [0] = left, [1] = right
+
+#define CURVE_MAGIC     0x4D43                   // "MC"
+#define CURVE_EEPROM    ((void*)0)               // EEPROM address (nothing else uses the EEPROM)
+struct CurveStore { uint16_t magic; uint16_t duty[2][CURVE_POINTS]; uint16_t sum; };
+
+static uint16_t curveSum(const CurveStore& c) {
+  uint16_t s = c.magic;
+  for (int w = 0; w < 2; w++)
+    for (int k = 0; k < CURVE_POINTS; k++) s = (uint16_t)(s * 31 + c.duty[w][k]);
+  return s;
+}
+
+void motorCurve_defaults() {
+  for (int w = 0; w < 2; w++)
+    for (int k = 0; k < CURVE_POINTS; k++) curve[w][k] = map(CURVE_SPEED[k], 0, 255, 20, 512);
+}
+
+bool motorCurve_load() {
+  CurveStore c;
+  eeprom_read_block(&c, CURVE_EEPROM, sizeof(c));
+  if (c.magic != CURVE_MAGIC || c.sum != curveSum(c)) { motorCurve_defaults(); return false; }
+  for (int w = 0; w < 2; w++)
+    for (int k = 0; k < CURVE_POINTS; k++) curve[w][k] = min(c.duty[w][k], (uint16_t)MOTOR_MAX_DUTY);
+  return true;
+}
+
+void motorCurve_save() {
+  CurveStore c;
+  c.magic = CURVE_MAGIC;
+  memcpy(c.duty, curve, sizeof(curve));
+  c.sum = curveSum(c);
+  eeprom_update_block(&c, CURVE_EEPROM, sizeof(c));
+}
+
+bool motorCurve_set(int wheel, int point, int duty) {
+  if (wheel < 0 || wheel > 1 || point < 0 || point >= CURVE_POINTS || duty < 0 || duty > MOTOR_MAX_DUTY) return false;
+  curve[wheel][point] = duty;
+  return true;
+}
+
+void motorCurve_print() {
+  for (int w = 0; w < 2; w++) {
+    Serial.print(w == 0 ? "Curve L:" : "Curve R:");
+    for (int k = 0; k < CURVE_POINTS; k++) { Serial.print(' '); Serial.print(curve[w][k]); }
+    Serial.println();
+  }
+}
+
+// PWM duty for a speed of 1..255 (interpolated in the wheel's table)
+static unsigned int curveDuty(int wheel, int speed) {
+  if (speed > 255) speed = 255;
+  int k = 0;
+  while (k < CURVE_POINTS - 2 && speed > CURVE_SPEED[k + 1]) k++;
+  long d0 = curve[wheel][k], d1 = curve[wheel][k + 1];
+  long d = d0 + (d1 - d0) * (speed - CURVE_SPEED[k]) / (CURVE_SPEED[k + 1] - CURVE_SPEED[k]);
+  return (unsigned int)constrain(d, 0L, (long)MOTOR_MAX_DUTY);
+}
 
 void Motor::init() {
     Timer3.initialize(100);   // 100us period = 10kHz frequency for PWM pins  
@@ -24,6 +86,8 @@ void Motor::init() {
     intendedLeftSpeed=leftSpeed=0;
     intendedRightSpeed=rightSpeed=0;
     intendedDuration=0;
+
+    motorCurve_load();
 }
 
 
@@ -53,16 +117,15 @@ void Motor::updateMotors()
   else if (leftSpeed > MOVE_THRESHOLD)  { digitalWrite(LeftBackwardPin, LOW); digitalWrite(LeftForwardPin, HIGH); }
   else if (leftSpeed < -MOVE_THRESHOLD) { digitalWrite(LeftForwardPin, LOW); digitalWrite(LeftBackwardPin, HIGH); }
   
-  if (rightSpeed == 0) { digitalWrite(RightForwardPin, LOW); digitalWrite(RightForwardPin, LOW); }
+  if (rightSpeed == 0) { digitalWrite(RightForwardPin, LOW); digitalWrite(RightBackwardPin, LOW); }
   else if (rightSpeed > MOVE_THRESHOLD)  { digitalWrite(RightBackwardPin, LOW); digitalWrite(RightForwardPin, HIGH); }
   else if (rightSpeed < -MOVE_THRESHOLD) { digitalWrite(RightForwardPin, LOW); digitalWrite(RightBackwardPin, HIGH); }
 
-  if (rightSpeed)
-    Timer3.pwm(RightPWMPin, map((rightSpeed<0) ? -rightSpeed : rightSpeed,0,255,20,600));   // right motor slighty slower: compensate PWMs!
+  // speed -> PWM duty through each wheel's speed curve (calibrated by "motorcal" on the PathFollower)
+  if (rightSpeed) Timer3.pwm(RightPWMPin, curveDuty(1, (rightSpeed<0) ? -rightSpeed : rightSpeed));
   else Timer3.pwm(RightPWMPin,0);
-  
-  if (leftSpeed)
-     Timer3.pwm(LeftPWMPin, map((leftSpeed<0) ? -leftSpeed : leftSpeed,0,255,20,512));
+
+  if (leftSpeed) Timer3.pwm(LeftPWMPin, curveDuty(0, (leftSpeed<0) ? -leftSpeed : leftSpeed));
   else Timer3.pwm(LeftPWMPin,0);
 
   if (PRINT_MOTORSPEED_MESSAGES) {

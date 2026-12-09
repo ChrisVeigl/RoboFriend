@@ -1,7 +1,7 @@
 // Host test of the motor output on the USB serial port ("D <left> <right> <duration>").
 // Build and run from the project folder (continuous mode, then with a duration of 500):
-//   g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -I test_stubs -I src -x c++ usbmotortest.cpp -o usbmotortest && ./usbmotortest
-//   g++ -std=gnu++17 -O1 -DUSB_MOTOR_CONTROL=true -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
+//   g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ usbmotortest.cpp -o usbmotortest && ./usbmotortest
+//   g++ -std=gnu++17 -O1 -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
 #include "soc/gpio_struct.h"
 #include <Arduino.h>
 #include <Wire.h>
