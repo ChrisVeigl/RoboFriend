@@ -11,21 +11,21 @@ extern long loopcounter;
 
 // ---- Speed curves (see Motor.h) ----
 static const uint8_t CURVE_SPEED[CURVE_POINTS] = {0, 36, 73, 109, 146, 182, 219, 255};
-static uint16_t curve[2][CURVE_POINTS];          // [0] = left, [1] = right
+static uint16_t curve[CURVE_TABLES][CURVE_POINTS];   // left fwd, right fwd, left back, right back
 
-#define CURVE_MAGIC     0x4D43                   // "MC"
+#define CURVE_MAGIC     0x4D44                   // "MD" (0x4D43 = the older two-table version: not loaded)
 #define CURVE_EEPROM    ((void*)0)               // EEPROM address (nothing else uses the EEPROM)
-struct CurveStore { uint16_t magic; uint16_t duty[2][CURVE_POINTS]; uint16_t sum; };
+struct CurveStore { uint16_t magic; uint16_t duty[CURVE_TABLES][CURVE_POINTS]; uint16_t sum; };
 
 static uint16_t curveSum(const CurveStore& c) {
   uint16_t s = c.magic;
-  for (int w = 0; w < 2; w++)
+  for (int w = 0; w < CURVE_TABLES; w++)
     for (int k = 0; k < CURVE_POINTS; k++) s = (uint16_t)(s * 31 + c.duty[w][k]);
   return s;
 }
 
 void motorCurve_defaults() {
-  for (int w = 0; w < 2; w++)
+  for (int w = 0; w < CURVE_TABLES; w++)
     for (int k = 0; k < CURVE_POINTS; k++) curve[w][k] = map(CURVE_SPEED[k], 0, 255, 20, 512);
 }
 
@@ -33,7 +33,7 @@ bool motorCurve_load() {
   CurveStore c;
   eeprom_read_block(&c, CURVE_EEPROM, sizeof(c));
   if (c.magic != CURVE_MAGIC || c.sum != curveSum(c)) { motorCurve_defaults(); return false; }
-  for (int w = 0; w < 2; w++)
+  for (int w = 0; w < CURVE_TABLES; w++)
     for (int k = 0; k < CURVE_POINTS; k++) curve[w][k] = min(c.duty[w][k], (uint16_t)MOTOR_MAX_DUTY);
   return true;
 }
@@ -46,26 +46,29 @@ void motorCurve_save() {
   eeprom_update_block(&c, CURVE_EEPROM, sizeof(c));
 }
 
-bool motorCurve_set(int wheel, int point, int duty) {
-  if (wheel < 0 || wheel > 1 || point < 0 || point >= CURVE_POINTS || duty < 0 || duty > MOTOR_MAX_DUTY) return false;
-  curve[wheel][point] = duty;
+bool motorCurve_set(int table, int point, int duty) {
+  if (table < 0 || table >= CURVE_TABLES || point < 0 || point >= CURVE_POINTS || duty < 0 || duty > MOTOR_MAX_DUTY) return false;
+  curve[table][point] = duty;
   return true;
 }
 
 void motorCurve_print() {
-  for (int w = 0; w < 2; w++) {
-    Serial.print(w == 0 ? "Curve L:" : "Curve R:");
+  static const char* const NAME[CURVE_TABLES] = {"Curve L (fwd): ", "Curve R (fwd): ", "Curve l (back):", "Curve r (back):"};
+  for (int w = 0; w < CURVE_TABLES; w++) {
+    Serial.print(NAME[w]);
     for (int k = 0; k < CURVE_POINTS; k++) { Serial.print(' '); Serial.print(curve[w][k]); }
     Serial.println();
   }
 }
 
-// PWM duty for a speed of 1..255 (interpolated in the wheel's table)
+// PWM duty for a speed of -255..255, not 0 (interpolated in the table of the wheel and direction)
 static unsigned int curveDuty(int wheel, int speed) {
+  int t = wheel;
+  if (speed < 0) { speed = -speed; t += 2; }
   if (speed > 255) speed = 255;
   int k = 0;
   while (k < CURVE_POINTS - 2 && speed > CURVE_SPEED[k + 1]) k++;
-  long d0 = curve[wheel][k], d1 = curve[wheel][k + 1];
+  long d0 = curve[t][k], d1 = curve[t][k + 1];
   long d = d0 + (d1 - d0) * (speed - CURVE_SPEED[k]) / (CURVE_SPEED[k + 1] - CURVE_SPEED[k]);
   return (unsigned int)constrain(d, 0L, (long)MOTOR_MAX_DUTY);
 }
@@ -122,10 +125,10 @@ void Motor::updateMotors()
   else if (rightSpeed < -MOVE_THRESHOLD) { digitalWrite(RightForwardPin, LOW); digitalWrite(RightBackwardPin, HIGH); }
 
   // speed -> PWM duty through each wheel's speed curve (calibrated by "motorcal" on the PathFollower)
-  if (rightSpeed) Timer3.pwm(RightPWMPin, curveDuty(1, (rightSpeed<0) ? -rightSpeed : rightSpeed));
+  if (rightSpeed) Timer3.pwm(RightPWMPin, curveDuty(1, rightSpeed));
   else Timer3.pwm(RightPWMPin,0);
 
-  if (leftSpeed) Timer3.pwm(LeftPWMPin, curveDuty(0, (leftSpeed<0) ? -leftSpeed : leftSpeed));
+  if (leftSpeed) Timer3.pwm(LeftPWMPin, curveDuty(0, leftSpeed));
   else Timer3.pwm(LeftPWMPin,0);
 
   if (PRINT_MOTORSPEED_MESSAGES) {

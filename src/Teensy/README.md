@@ -2,17 +2,19 @@
 
 Motor control, IR obstacle sensors and the serial commands from the Raspberry Pi (`D <left> <right> <duration>` drive, `R` report sensors, `S` set sensor thresholds).
 
-## Serial commands (9600 baud, line end ``, at most 15 characters per line)
+## Serial commands (9600 baud, line end `
+`, at most 15 characters per line)
 
 | Command | |
 |---|---|
 | `D <left> <right> <duration>` | drive: speeds -255..255, duration in steps of 5 ms (0 = continuous); `D` alone stops |
 | `R` | report the sensor values |
 | `S <left> <middle> <right>` | IR obstacle thresholds |
-| `C L <point> <duty>` / `C R ...` | set a point (0..7) of the left / right speed curve, duty 0..512 |
+| `C L <point> <duty>` / `C R ...` | set a point (0..7) of the left / right forward speed curve, duty 0..512 |
+| `C l ...` / `C r ...` | the same for the backward curves |
 | `C S` / `C E` / `C X` / `C ?` | save the curves in the EEPROM / load them / default curves / print them |
 
-**Speed curves:** each wheel has a table of 8 PWM duties at the speeds 0, 36, 73, 109, 146, 182, 219, 255 (interpolated in between), stored in the EEPROM. They make the two motors equally fast. Without a stored table the old linear mapping is used (20..512). They are measured and sent by `motorcal` on the PathFollower (`src/VoiceAssistant/PathFollower`, README "Motor speed curves").
+**Speed curves:** each wheel has a table per direction of 8 PWM duties at the speeds 0, 36, 73, 109, 146, 182, 219, 255 (interpolated in between), stored in the EEPROM. They make the two motors equally fast. Without a stored table the old linear mapping is used (20..512). They are measured and sent by `motorcal` on the PathFollower (`src/VoiceAssistant/PathFollower`, README "Motor speed curves").
 
 ## Build and flash with PlatformIO (recommended)
 

@@ -1962,6 +1962,10 @@ static void calibrate() {
     for (int i = 0; i < 2; i++) tpsRaw[s][i] = (enc[i].count - a[i]) / 1.2f;
   }
 
+  if (fabsf(tpsRaw[1][0]) < 5.0f && fabsf(tpsRaw[1][1]) < 5.0f) {   // nothing moved forward at all
+    calFail("wheels_not_turning_forward_teensy_ir_obstacle_stop");
+    return;
+  }
   for (int i = 0; i < 2; i++) {
     if (fabsf(tpsRaw[1][i]) < 5.0f) {
       calFail(i == 0 ? "left_encoder_not_counting" : "right_encoder_not_counting");
@@ -2071,23 +2075,39 @@ static void pulseTest() {
 }
 
 // ============================================================================
-// MOTOR CURVES ("motorcal", blocking): measures the speed of each motor at 13 levels, driving forward and
-// back at each level (the robot stays roughly in place), and sends the Teensy a table per wheel
-// ("C L|R <point> <duty>", then "C S" = stored in its EEPROM) that makes both motors equally fast and
-// their speed proportional to the drive command. Measured through the Teensy's default tables ("C X").
+// MOTOR CURVES ("motorcal", blocking). The Teensy turns a drive speed into a PWM duty through a table per
+// wheel and direction (8 points: speeds 0, 36, 73 ... 255). motorcal makes all four tables give the same,
+// proportional wheel speed:
+//   1. sweep: 13 levels, each forward and then backward (the robot stays about in place), through the
+//      Teensy's default tables ("C X"): speed of each wheel and direction as a function of the PWM duty
+//   2. first tables: the duty that gives vTop * speed / 255, read from the measured curves
+//      (vTop = the top speed of the slowest wheel and direction)
+//   3. MC_PASSES correction passes: drive each table speed forward and back with the new tables, measure,
+//      and move each duty by the remaining speed error (the curves bend between the measured levels)
+//   4. send the tables ("C L|R|l|r <point> <duty>") and store them on the Teensy ("C S")
 // ============================================================================
 
 #define MC_POINTS    8                        // = CURVE_POINTS of the Teensy (speeds 0, 36, 73 ... 255)
+#define MC_TABLES    4                        // left fwd, right fwd, left back, right back
 #define MC_DUTY_MIN  20                       // Teensy default table: duty = 20 + speed * 492 / 255
 #define MC_DUTY_MAX  512                      // = MOTOR_MAX_DUTY of the Teensy
 #define MC_MOVE_TPS  20.0f                    // a wheel counts as turning above this many ticks/s
-// Drive levels; the Teensy switches the direction pins only above 4 (MOVE_THRESHOLD)
+#define MC_PASSES    2
+// Sweep levels; the Teensy switches the direction pins only above 4 (MOVE_THRESHOLD)
 static const int MC_LV[] = {5, 7, 10, 20, 30, 45, 60, 80, 105, 135, 170, 210, 255};
 #define MC_N ((int)(sizeof(MC_LV) / sizeof(MC_LV[0])))
 
 static int mcDefaultDuty(int speed) { return MC_DUTY_MIN + speed * (MC_DUTY_MAX - MC_DUTY_MIN) / 255; }
 static int mcPointSpeed(int k) { return (k * 255 + (MC_POINTS - 1) / 2) / (MC_POINTS - 1); }
-static char mcWheel(int i) { return ((i == 0) != USB_MOTOR_SWAP_LR) ? 'L' : 'R'; }
+
+// Table t = wheel + 2 * direction (0 = forward); its letter on the Teensy. A wheel whose motor is inverted
+// (motorInvL / motorInvR) is driven through the Teensy's table of the other direction.
+static char mcLetter(int t) {
+  int wheel = t & 1, back = t >> 1;
+  int tw = ((wheel == 0) != USB_MOTOR_SWAP_LR) ? 0 : 1;
+  bool inv = (wheel == 0) ? (cfg.motorInvL != 0) : (cfg.motorInvR != 0);
+  return "LRlr"[tw + 2 * (back ^ (inv ? 1 : 0))];
+}
 
 // A line for the Teensy, passed on by the Pi like the drive commands
 static void teensySend(const char* line) {
@@ -2117,99 +2137,159 @@ static bool mcMeasure(int c, float tps[2]) {
   return true;
 }
 
+// Measured curve of each table: duty -> speed, from the duty where the wheel starts, never falling
+static float mcD[MC_TABLES][MC_N + 1], mcV[MC_TABLES][MC_N + 1];
+static int   mcCn[MC_TABLES];
+
+static float mcInvert(int t, float vt) {        // duty for speed vt
+  for (int s = 0; s < mcCn[t] - 1; s++)
+    if (mcV[t][s + 1] >= vt && mcV[t][s + 1] > mcV[t][s])
+      return mcD[t][s] + (mcD[t][s + 1] - mcD[t][s]) * (vt - mcV[t][s]) / (mcV[t][s + 1] - mcV[t][s]);
+  return mcD[t][mcCn[t] - 1];
+}
+static float mcSlope(int t, float d) {          // ticks/s per duty unit near duty d
+  int s = 0;
+  while (s < mcCn[t] - 2 && d > mcD[t][s + 1]) s++;
+  float dd = mcD[t][s + 1] - mcD[t][s];
+  return dd > 0 ? (mcV[t][s + 1] - mcV[t][s]) / dd : 0;
+}
+
+static bool mcSendTables(const int table[MC_TABLES][MC_POINTS]) {
+  char line[24];
+  for (int t = 0; t < MC_TABLES; t++) {
+    for (int k = 0; k < MC_POINTS; k++) {
+      snprintf(line, sizeof(line), "C %c %d %d", mcLetter(t), k, table[t][k]);
+      teensySend(line);
+      if (!tickWait(20)) return false;
+    }
+  }
+  return true;
+}
+
 static void motorCalibrate() {
   state = ST_CAL;
   setBody(0, 0);
-  emit("{\"motorcal\":\"start\",\"note\":\"robot on the floor, 0.5 m free in front and behind, about 45 s; send ! to abort\"}");
+  emit("{\"motorcal\":\"start\",\"note\":\"robot on the floor, 0.5 m free in front and behind, about 100 s; send ! to abort\"}");
   teensySend("C X");                          // measure with the default tables
   if (!tickWait(1000)) { mcEnd("aborted", nullptr); return; }
 
-  // ---- measure: speed (ticks/s) of each wheel per level, mean of forward and back ----
-  float v[2][MC_N];
+  // ---- 1. sweep ----
+  float v[MC_TABLES][MC_N];
   openLoop = true;
   for (int j = 0; j < MC_N; j++) {
     float f[2], b[2];
     if (!mcMeasure(MC_LV[j], f) || !mcMeasure(-MC_LV[j], b)) { mcEnd("aborted", nullptr); return; }
-    for (int i = 0; i < 2; i++) v[i][j] = 0.5f * (f[i] + b[i]);
+    v[0][j] = f[0]; v[1][j] = f[1]; v[2][j] = b[0]; v[3][j] = b[1];
     emit("{\"motorcal\":\"level\",\"speed\":%d,\"duty\":%d,\"left_fwd\":%.0f,\"left_back\":%.0f,"
          "\"right_fwd\":%.0f,\"right_back\":%.0f}", MC_LV[j], mcDefaultDuty(MC_LV[j]), f[0], b[0], f[1], b[1]);
+    // From speed 30 on both directions must move. The Teensy holds all forward speeds at 0 while one of its
+    // IR obstacle sensors is above its threshold ("IRSensors=" on the Pi's console).
+    if (MC_LV[j] >= 30) {
+      bool fwd  = f[0] >= MC_MOVE_TPS || f[1] >= MC_MOVE_TPS;
+      bool back = b[0] >= MC_MOVE_TPS || b[1] >= MC_MOVE_TPS;
+      if (fwd != back) {
+        mcEnd("failed", fwd ? "no_backward_motion" : "no_forward_motion_teensy_ir_obstacle_stop");
+        return;
+      }
+    }
+  }
+  olPwm[0] = olPwm[1] = 0;
+  if (!tickWait(800)) { mcEnd("aborted", nullptr); return; }
+
+  static const char* const NOT_TURNING[MC_TABLES] = {
+    "left_wheel_not_turning_forward", "right_wheel_not_turning_forward",
+    "left_wheel_not_turning_backward", "right_wheel_not_turning_backward"};
+  float vTop = 1e9f;
+  for (int t = 0; t < MC_TABLES; t++) {
+    int first = -1;
+    for (int j = 0; j < MC_N && first < 0; j++) if (v[t][j] >= MC_MOVE_TPS) first = j;
+    if (first < 0) { mcEnd("failed", NOT_TURNING[t]); return; }
+    float d0 = mcDefaultDuty(MC_LV[first]);
+    float dStart;
+    if (first > 0) dStart = mcDefaultDuty(MC_LV[first - 1]);
+    else if (v[t][1] > v[t][0]) {             // extrapolate to speed 0 from the first two levels
+      float d1 = mcDefaultDuty(MC_LV[1]);
+      dStart = d0 - v[t][0] * (d1 - d0) / (v[t][1] - v[t][0]);
+    } else dStart = 0;
+    int n = 0;
+    mcD[t][n] = constrain(dStart, 0.0f, d0 - 1.0f); mcV[t][n] = 0; n++;
+    float run = 0;
+    for (int j = first; j < MC_N; j++) {
+      run = fmaxf(run, v[t][j]);
+      mcD[t][n] = mcDefaultDuty(MC_LV[j]); mcV[t][n] = run; n++;
+    }
+    mcCn[t] = n;
+    vTop = fminf(vTop, run);                  // every wheel and direction must reach the top speed
+  }
+  if (vTop < 50.0f) { mcEnd("failed", "motors_too_slow"); return; }
+
+  // ---- 2. first tables ----
+  int table[MC_TABLES][MC_POINTS];
+  for (int t = 0; t < MC_TABLES; t++) {
+    for (int k = 0; k < MC_POINTS; k++) {
+      float d = (k == 0) ? mcD[t][0] : mcInvert(t, vTop * mcPointSpeed(k) / 255.0f);
+      int di = constrain((int)lroundf(d), 0, MC_DUTY_MAX);
+      if (k > 0 && di < table[t][k - 1]) di = table[t][k - 1];
+      table[t][k] = di;
+    }
+  }
+  if (!mcSendTables(table)) { mcEnd("aborted", nullptr); return; }
+
+  // ---- 3. correction passes ----
+  float prevD[MC_TABLES][MC_POINTS], prevV[MC_TABLES][MC_POINTS];
+  bool havePrev = false;
+  float worst = 0;
+  for (int pass = 1; pass <= MC_PASSES; pass++) {
+    worst = 0;
+    for (int k = 1; k < MC_POINTS; k++) {
+      int c = mcPointSpeed(k);
+      float f[2], b[2];
+      if (!mcMeasure(c, f) || !mcMeasure(-c, b)) { mcEnd("aborted", nullptr); return; }
+      float meas[MC_TABLES] = {f[0], f[1], b[0], b[1]};
+      float vt = vTop * c / 255.0f;
+      for (int t = 0; t < MC_TABLES; t++) {
+        float err = vt - meas[t];
+        worst = fmaxf(worst, fabsf(err) / vt);
+        float d = table[t][k];
+        // slope: from this and the last pass if the duty moved enough, otherwise from the sweep
+        float slope = 0;
+        if (havePrev && fabsf(d - prevD[t][k]) >= 2.0f) slope = (meas[t] - prevV[t][k]) / (d - prevD[t][k]);
+        if (slope <= 0) slope = mcSlope(t, d);
+        slope = fmaxf(slope, 0.5f);
+        float step = constrain(err / slope, -fmaxf(4.0f, 0.3f * d), fmaxf(4.0f, 0.3f * d));
+        prevD[t][k] = d; prevV[t][k] = meas[t];
+        table[t][k] = constrain((int)lroundf(d + step), 0, MC_DUTY_MAX);
+      }
+      emit("{\"motorcal\":\"check\",\"pass\":%d,\"speed\":%d,\"target\":%.0f,\"left_fwd\":%.0f,\"right_fwd\":%.0f,"
+           "\"left_back\":%.0f,\"right_back\":%.0f}", pass, c, vt, f[0], f[1], b[0], b[1]);
+    }
+    havePrev = true;
+    for (int t = 0; t < MC_TABLES; t++)       // keep each table rising
+      for (int k = 1; k < MC_POINTS; k++) if (table[t][k] < table[t][k - 1]) table[t][k] = table[t][k - 1];
+    if (!mcSendTables(table)) { mcEnd("aborted", nullptr); return; }
+    emit("{\"motorcal\":\"pass\",\"pass\":%d,\"worst_error_pct\":%.1f}", pass, worst * 100.0f);
   }
   olPwm[0] = olPwm[1] = 0;
   if (!tickWait(800)) { mcEnd("aborted", nullptr); return; }
   openLoop = false;
 
-  // ---- curve per wheel: duty -> speed, from the duty where it starts to turn, never falling ----
-  float cd[2][MC_N + 1], cv[2][MC_N + 1], vTop[2];
-  int cn[2];
-  for (int i = 0; i < 2; i++) {
-    int first = -1;
-    for (int j = 0; j < MC_N && first < 0; j++) if (v[i][j] >= MC_MOVE_TPS) first = j;
-    if (first < 0) { mcEnd("failed", i == 0 ? "left_wheel_not_turning" : "right_wheel_not_turning"); return; }
-    float d0 = mcDefaultDuty(MC_LV[first]);
-    float dStart;
-    if (first > 0) dStart = mcDefaultDuty(MC_LV[first - 1]);
-    else if (v[i][1] > v[i][0]) {             // extrapolate to speed 0 from the first two levels
-      float d1 = mcDefaultDuty(MC_LV[1]);
-      dStart = d0 - v[i][0] * (d1 - d0) / (v[i][1] - v[i][0]);
-    } else dStart = 0;
-    dStart = constrain(dStart, 0.0f, d0 - 1.0f);
-    int n = 0;
-    cd[i][n] = dStart; cv[i][n] = 0; n++;
-    float run = 0;
-    for (int j = first; j < MC_N; j++) {
-      run = fmaxf(run, v[i][j]);
-      cd[i][n] = mcDefaultDuty(MC_LV[j]); cv[i][n] = run; n++;
-    }
-    cn[i] = n;
-    vTop[i] = run;
-  }
-  float vMax = fminf(vTop[0], vTop[1]);       // both wheels must reach the top speed
-  if (vMax < 50.0f) { mcEnd("failed", "motors_too_slow"); return; }
-
-  // ---- table: the duty that gives speed vMax * s / 255 at each table speed s ----
-  int table[2][MC_POINTS];
-  for (int i = 0; i < 2; i++) {
-    for (int k = 0; k < MC_POINTS; k++) {
-      float d = cd[i][0];
-      if (k > 0) {
-        float vt = vMax * mcPointSpeed(k) / 255.0f;
-        d = cd[i][cn[i] - 1];
-        for (int s = 0; s < cn[i] - 1; s++) {
-          if (cv[i][s + 1] >= vt && cv[i][s + 1] > cv[i][s]) {
-            d = cd[i][s] + (cd[i][s + 1] - cd[i][s]) * (vt - cv[i][s]) / (cv[i][s + 1] - cv[i][s]);
-            break;
-          }
-        }
-      }
-      int di = constrain((int)lroundf(d), 0, MC_DUTY_MAX);
-      if (k > 0 && di < table[i][k - 1]) di = table[i][k - 1];
-      table[i][k] = di;
-    }
-  }
-
-  // ---- send + store on the Teensy ----
-  char line[24];
-  for (int i = 0; i < 2; i++) {
-    for (int k = 0; k < MC_POINTS; k++) {
-      snprintf(line, sizeof(line), "C %c %d %d", mcWheel(i), k, table[i][k]);
-      teensySend(line);
-      if (!tickWait(20)) { mcEnd("aborted", nullptr); return; }
-    }
-  }
+  // ---- 4. store ----
   teensySend("C S");
 
-  // The wheel speed is now about vMax * command / 255 on both sides: feed-forward of the speed controller
-  for (int i = 0; i < 2; i++) { P.k[i] = vMax / 255.0f; P.db[i] = 0; }
+  // The wheel speed is now about vTop * command / 255 on both sides: feed-forward of the speed controller
+  for (int i = 0; i < 2; i++) { P.k[i] = vTop / 255.0f; P.db[i] = 0; }
   saveBlob("/params.bin", &P, sizeof(P));
 
-  char tl[2][48];
-  for (int i = 0; i < 2; i++) {
+  char tl[MC_TABLES][48];
+  for (int t = 0; t < MC_TABLES; t++) {
     int n = 0;
-    for (int k = 0; k < MC_POINTS; k++) n += snprintf(tl[i] + n, sizeof(tl[i]) - n, k ? ",%d" : "%d", table[i][k]);
+    for (int k = 0; k < MC_POINTS; k++) n += snprintf(tl[t] + n, sizeof(tl[t]) - n, k ? ",%d" : "%d", table[t][k]);
   }
   state = ST_IDLE;
-  emit("{\"motorcal\":\"done\",\"top_ticks_s\":%.0f,\"top_mm_s\":%.0f,\"left\":[%s],\"right\":[%s],"
-       "\"note\":\"stored on the Teensy; run cal next\"}", vMax, vMax * P.mmPerTick[0], tl[0], tl[1]);
+  emit("{\"motorcal\":\"tables\",\"left_fwd\":[%s],\"right_fwd\":[%s],\"left_back\":[%s],\"right_back\":[%s]}",
+       tl[0], tl[1], tl[2], tl[3]);
+  emit("{\"motorcal\":\"done\",\"top_ticks_s\":%.0f,\"top_mm_s\":%.0f,\"last_pass_worst_pct\":%.1f,"
+       "\"note\":\"stored on the Teensy; run cal next\"}", vTop, vTop * P.mmPerTick[0], worst * 100.0f);
 }
 
 // ============================================================================

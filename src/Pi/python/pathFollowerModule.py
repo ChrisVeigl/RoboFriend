@@ -4,7 +4,7 @@
 # On its USB serial port it sends
 #   "D <left> <right> <duration>"   wheel speeds  -> passed on to the Teensy
 #   "S <left> <middle> <right>"     IR thresholds -> passed on to the Teensy
-#   "C L|R <point> <duty>", "C S|E|X|?"  motor speed curves ("motorcal") -> passed on to the Teensy
+#   "C L|R|l|r <point> <duty>", "C S|E|X|?"  motor speed curves ("motorcal") -> passed on to the Teensy
 #   everything else                 its log       -> printed on the console
 # and it takes its console commands there (sendCommand("goto kitchen")).
 #
@@ -37,7 +37,7 @@ LOG_PREFIX = "[pathfollower] "
 
 DRIVE = re.compile(r"^D(\s+-?\d{1,4}){0,3}$")
 THRESHOLDS = re.compile(r"^S(\s+\d{1,5}){0,3}$")
-CURVE = re.compile(r"^C(\s+[LR]\s+[0-7]\s+\d{1,4}|\s+[SEX?])$")
+CURVE = re.compile(r"^C(\s+[LRlr]\s+[0-7]\s+\d{1,4}|\s+[SEX?])$")
 
 logDriveCommands = False        # True: print every command passed on to the Teensy
 
@@ -55,7 +55,7 @@ searchReported = False
 def _text(raw):
     """Bytes from the port -> printable ASCII text without the line end."""
 
-    text = raw.decode("ascii", "replace").replace(u"�", "?")
+    text = raw.decode("ascii", "replace").replace(u"\ufffd", "?")
 
     return str("".join(c if 32 <= ord(c) < 127 else "?" for c in text.rstrip("\r\n")))
 

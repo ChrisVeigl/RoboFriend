@@ -192,7 +192,7 @@ Turning edge detection off removes the stairs protection.
 ## First start, in this order
 
 1. **`test`**: both wheels forward for 1 s. If a wheel runs backwards, set `MOTOR_L_INVERT` / `MOTOR_R_INVERT`.
-2. **`motorcal`** (robot on the floor, 0.5 m free in front and behind, about 45 s): see "Motor speed curves" below.
+2. **`motorcal`** (robot on the floor, 0.5 m free in front and behind, about 100 s): see "Motor speed curves" below.
 3. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's speed gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
@@ -201,18 +201,19 @@ Turning edge detection off removes the stairs protection.
 
 ### Motor speed curves (`motorcal`)
 
-The Robofriend's two motors respond very differently to the same PWM (the right one is almost at full speed at 20 % duty, the left one rises slowly). The Teensy therefore keeps a **speed curve per wheel**: a table of 8 PWM duties at the drive speeds 0, 36, 73, 109, 146, 182, 219, 255, stored in its EEPROM. Every drive command goes through it, also from the tablet, the web page and voice driving, so both wheels turn equally fast and the speed is proportional to the command.
+The Robofriend's two motors respond very differently to the same PWM (the right one is almost at full speed at 20 % duty, the left one rises slowly). The Teensy therefore keeps a **speed curve per wheel and direction** (4 tables; forward and backward differ by up to 5 %): a table of 8 PWM duties at the drive speeds 0, 36, 73, 109, 146, 182, 219, 255, stored in its EEPROM. Every drive command goes through it, also from the tablet, the web page and voice driving, so both wheels turn equally fast and the speed is proportional to the command.
 
 `motorcal` measures and sets these tables:
 
-1. It switches the Teensy to its default tables (`C X`) and drives both wheels at 13 levels from 5 to 255, each level forward and then backward (the robot stays about in place), measuring the tick rate of each wheel.
-2. For each wheel it builds the curve PWM duty -> speed and picks the duties that give `top * speed / 255` at the 8 table speeds. `top` is the top speed of the slower wheel.
-3. It sends the tables (`C L <point> <duty>`, `C R ...`, 16 lines) and `C S` (save in the EEPROM), and sets the speed controller's feed-forward to the new, linear response. Run `cal` afterwards.
+1. **Sweep:** it switches the Teensy to its default tables (`C X`) and drives both wheels at 13 levels from 5 to 255, each level forward and then backward (the robot stays about in place), measuring the tick rate of each wheel.
+2. **First tables:** for each wheel and direction it builds the curve PWM duty -> speed and picks the duties that give `top * speed / 255` at the 8 table speeds. `top` is the top speed of the slowest wheel and direction.
+3. **Two correction passes:** it drives each table speed forward and back with the new tables, measures, and moves each duty by the remaining speed error. This matters for the right motor, whose curve bends strongly between the measured levels.
+4. It sends the tables (`C L|R|l|r <point> <duty>`, 32 lines; lower case = backward) and `C S` (save in the EEPROM), and sets the speed controller's feed-forward to the new, linear response. Run `cal` afterwards.
 
-Each level is printed (`left_fwd`, `left_back`, ...), and at the end the two tables. Notes:
+Printed: each sweep level (`left_fwd`, `left_back`, ...), each checked table speed with its target, the worst error of each pass, and at the end the four tables. Expect a few percent from speed 50 up. Below about 36 the right motor is too steep for the PWM resolution (one duty step changes its speed by ~20 %); the robot's own speed control corrects that while it drives. Notes:
 
 - Do it **on the floor**: in the air the motors have no load and the curves differ a lot.
-- The Teensy's IR obstacle stop holds the wheels while driving forward: keep the area in front of the robot free, otherwise `left_fwd` / `right_fwd` stay at 0.
+- The Teensy's IR obstacle stop holds all forward speeds at 0 while one of its IR sensors is above its threshold (the Pi prints `IRSensors=left/middle/right` every few seconds; defaults 220/450/220). Keep the area in front of the robot free. If the robot can drive backward but not forward, `motorcal` stops with `no_forward_motion_teensy_ir_obstacle_stop` and `cal` with `wheels_not_turning_forward_teensy_ir_obstacle_stop`; nothing is stored.
 - `!` aborts; the Teensy then goes back to the tables in its EEPROM (`C E`).
 - The Pi passes the `C` lines on (`pathFollowerModule.py`); the Teensy needs the firmware with the speed curves (`src/Teensy`).
 

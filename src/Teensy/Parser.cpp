@@ -52,16 +52,18 @@ void set_sensorThresholds()
   Sensors.setSensorThresholds(left,middle,right);
 }
 
-// C L|R <point> <duty> | C S | C E | C X | C ?   (speed curves, see Motor.h)
+// C L|R|l|r <point> <duty> | C S | C E | C X | C ?   (speed curves, see Motor.h)
 void motor_curve()
 {
   char *arg = SCmd.next();
   if (arg == NULL) { Serial.println("C: missing argument"); return; }
   char c = arg[0];
-  if (c == 'L' || c == 'R') {
+  const char *tables = "LRlr";               // L fwd, R fwd, L back, R back
+  const char *t = strchr(tables, c);
+  if (c && t) {
     char *p = SCmd.next();
     char *d = SCmd.next();
-    if (p == NULL || d == NULL || !motorCurve_set(c == 'L' ? 0 : 1, atoi(p), atoi(d)))
+    if (p == NULL || d == NULL || !motorCurve_set(t - tables, atoi(p), atoi(d)))
       Serial.println("C: bad value");
   }
   else if (c == 'S') { motorCurve_save(); Serial.println("C: saved"); }
