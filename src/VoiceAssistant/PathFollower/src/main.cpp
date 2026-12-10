@@ -2137,10 +2137,15 @@ static void mcEnd(const char* what, const char* reason) {
   else emit("{\"motorcal\":\"%s\"}", what);
 }
 
-// Drives both wheels at drive command c (negative = backwards); tick rate of each wheel (absolute)
+// Drives both wheels at drive command c (negative = backwards); tick rate of each wheel (absolute).
+// The Teensy ramps the speed by 400 units/s, so the wait before measuring depends on the change from the
+// previous command (e.g. -255 -> 36 takes 0.73 s), plus 400 ms for the wheels to settle.
+static int mcLastCmd = 0;
 static bool mcMeasure(int c, float tps[2]) {
   olPwm[0] = olPwm[1] = (float)c;
-  if (!tickWait(400 + 5 * abs(c))) return false;   // the Teensy ramps by 400 units/s, from -c to c
+  int ramp = (abs(c - mcLastCmd) * 5 + 1) / 2;      // 2.5 ms per unit
+  mcLastCmd = c;
+  if (!tickWait(400 + ramp)) return false;
   int32_t a[2] = {enc[0].count, enc[1].count};
   if (!tickWait(700)) return false;
   for (int i = 0; i < 2; i++) tps[i] = fabsf((enc[i].count - a[i]) / 0.7f);
@@ -2181,6 +2186,7 @@ static void motorCalibrate() {
   setBody(0, 0);
   emit("{\"motorcal\":\"start\",\"note\":\"robot on the floor, 0.5 m free in front and behind, about 100 s; send ! to abort\"}");
   teensySend("C X");                          // measure with the default tables
+  mcLastCmd = 0;
   if (!tickWait(1000)) { mcEnd("aborted", nullptr); return; }
 
   // ---- 1. sweep ----
@@ -2276,6 +2282,7 @@ static void motorCalibrate() {
     havePrev = true;
     for (int t = 0; t < MC_TABLES; t++)       // keep each table rising
       for (int k = 1; k < MC_POINTS; k++) if (table[t][k] < table[t][k - 1]) table[t][k] = table[t][k - 1];
+    olPwm[0] = olPwm[1] = 0;                  // stand still while the tables are sent (mcMeasure waits for the ramp)
     if (!mcSendTables(table)) { mcEnd("aborted", nullptr); return; }
     emit("{\"motorcal\":\"pass\",\"pass\":%d,\"worst_error_pct\":%.1f}", pass, worst * 100.0f);
   }
