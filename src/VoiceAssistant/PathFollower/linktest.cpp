@@ -69,7 +69,7 @@ static const char* NAV_OK =
     "EDGE 1 1 2 2\nV 1000 0\nV 1000 1000\nEND\n";
 
 int main(int argc, char** argv) {
-  settingsDefaults(); paramsDefaults();
+  allocBuffers(); settingsDefaults(); paramsDefaults();
 
   // ---------- files of firmware 0.4 are converted ----------
   {

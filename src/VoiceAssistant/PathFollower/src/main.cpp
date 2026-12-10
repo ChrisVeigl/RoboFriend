@@ -344,8 +344,10 @@ static unsigned long lastImuUs = 0;
 static float prevYaw = 0, yawAccum = 0;
 
 // Scan buffer
-// On the heap: the static RAM segment of the ESP32 is too small for all large buffers (checked in setup)
-static Pt*      scanPts = (Pt*)calloc(SCAN_MAX_PTS, sizeof(Pt));
+// On the heap: the static RAM segment of the ESP32 is too small for all large buffers. Allocated in setup()
+// (allocBuffers), NOT in a global initializer: those run before the ESP32 has released all of its RAM, and
+// 34 KB there left too little for the main task (boot loop "assert failed: esp_startup_start_app_common").
+static Pt*      scanPts = nullptr;
 static int      scanN = 0;
 static uint32_t scanSeqSeen = 0;
 
@@ -383,7 +385,7 @@ static volatile bool g_navReloadReq = false;
 static NavScan  navScans[NAV_MAX_NODES];     // wall scans of the map locations (index = node)
 
 // The route the follower drives: the taught route (path.pts) or a route over the map graph (mapRoute)
-static Pt*      mapRoute = (Pt*)calloc(MAX_POINTS, sizeof(Pt));   // on the heap, see scanPts
+static Pt*      mapRoute = nullptr;                                // on the heap, see scanPts
 static Pt*      route = nullptr;
 static int      routeN = 0;
 static Goal     goal = {"", 0, 0, 0, false, -1};
@@ -1444,7 +1446,15 @@ static bool recMark(const char* name) {
   return true;
 }
 
-static float* cumBuf = (float*)calloc(MAX_POINTS, sizeof(float));   // heap, see scanPts
+static float* cumBuf = nullptr;                                     // heap, see scanPts
+
+// The large buffers (see scanPts). Returns false if one could not be allocated.
+static bool allocBuffers() {
+  if (!scanPts)  scanPts  = (Pt*)calloc(SCAN_MAX_PTS, sizeof(Pt));
+  if (!mapRoute) mapRoute = (Pt*)calloc(MAX_POINTS, sizeof(Pt));
+  if (!cumBuf)   cumBuf   = (float*)calloc(MAX_POINTS, sizeof(float));
+  return scanPts && mapRoute && cumBuf;
+}
 
 static bool mergeRuns(PathData& A, const PathData& B) {
   if (A.nMarks != B.nMarks || A.nMarks < 2) return false;
@@ -3349,7 +3359,7 @@ void setup() {
   emit("{\"status\":\"booting\",\"dev\":\"pathfollower\",\"v\":\"%s\"}", VERSION);
 
   if (!LittleFS.begin(true)) emit("{\"error\":\"littlefs_failed\"}");
-  if (!scanPts || !cumBuf || !mapRoute) {
+  if (!allocBuffers()) {
     emit("{\"error\":\"out_of_memory\",\"note\":\"halted\"}");
     for (;;) delay(1000);
   }

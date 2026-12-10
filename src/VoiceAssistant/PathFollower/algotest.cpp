@@ -50,7 +50,7 @@ static void snapshotToMd(float* md, bool* ok) {
 
 int main() {
   srand(1);
-  settingsDefaults(); paramsDefaults();      // runtime settings must be initialised (setup() does this in the firmware)
+  allocBuffers(); settingsDefaults(); paramsDefaults();      // runtime settings must be initialised (setup() does this in the firmware)
   int fails = 0;
   auto check = [&](bool c, const char* what){ printf("%s  %s\n", c?"PASS":"FAIL", what); if(!c) fails++; };
 

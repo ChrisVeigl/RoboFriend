@@ -21,7 +21,7 @@ static std::string take() { std::string s = g_serialOut; g_serialOut.clear(); re
 static std::string line(int left, int right) { char b[48]; snprintf(b, sizeof(b), "\nD %d %d %d\n", left, right, (int)USB_MOTOR_DURATION_MS); return b; }
 
 int main() {
-  settingsDefaults(); paramsDefaults();
+  allocBuffers(); settingsDefaults(); paramsDefaults();
   printf("USB_MOTOR_DURATION_MS = %d\n", (int)USB_MOTOR_DURATION_MS);
   const int DUR = USB_MOTOR_DURATION_MS;
 
