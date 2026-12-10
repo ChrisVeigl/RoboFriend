@@ -28,6 +28,12 @@ batMovingAverageN = 30
 statusCount = 0
 batWasLow = False
 
+# Battery thresholds (12 V lead-acid, averaged over batMovingAverageN readings). The voltage sags while the
+# motors run, so the warning must not come too early; shutdown stays below the warning, recharge above it.
+BAT_WARN_VOLT = 11.8          # "please recharge me" (was 12.0: it came already while driving at > 12 V)
+BAT_SHUTDOWN_VOLT = 11.6      # the Pi shuts down (was 11.8)
+BAT_RECHARGED_VOLT = 12.1     # "thank you for recharging" after a warning (was 12.15)
+
 def getStatus():
     return currentStatus
 
@@ -86,15 +92,15 @@ def StatusInfo():
         gameCommunicator.sendtogui("battery;"+str(getBatteryVoltage()))
 
         print ("Battery= " + str(getBatteryPercent()) + "% ("  + str(getBatteryVoltage()) + " Volt)")
-        if statusCount >= batMovingAverageN and getBatteryVoltage() < 12.0:
+        if statusCount >= batMovingAverageN and getBatteryVoltage() < BAT_WARN_VOLT:
             batWasLow = True
             speechModule.speakBatteryLow()
-            print ("LOW BATTERY - Please Recharge! Robofriend will shutdown automatically at 11.8 Volt!")
-        if statusCount >= batMovingAverageN and getBatteryVoltage() < 11.8:
+            print ("LOW BATTERY - Please Recharge! Robofriend will shutdown automatically at " + str(BAT_SHUTDOWN_VOLT) + " Volt!")
+        if statusCount >= batMovingAverageN and getBatteryVoltage() < BAT_SHUTDOWN_VOLT:
             speechModule.speakBatteryShutdown()
             sleep(5)
             os.system("init 0")
-        if batWasLow and getBatteryVoltage() > 12.15:
+        if batWasLow and getBatteryVoltage() > BAT_RECHARGED_VOLT:
             batWasLow = False
             speechModule.speakOnRecharge()
         print ("IRSensors="+str(getIRLeft())+"/"+str(getIRMiddle())+"/"+str(getIRRight()))
