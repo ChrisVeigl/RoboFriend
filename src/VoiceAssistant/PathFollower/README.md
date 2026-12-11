@@ -48,6 +48,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 - **Pose** (x, y, heading) comes from dead reckoning in a frame anchored at the homebase: distance from the wheel encoders, heading from the gyro.
 - **Route** is stored as breadcrumbs every 50 mm plus named marks (pose and id), saved in LittleFS.
 - **Replay** uses pure-pursuit path following. A mark that lies behind the robot is reached by turning around and following the route in reverse.
+- **Heading.** The gyro rate about the vertical is integrated. The vertical comes from the accelerometer, so the MPU6050 may be mounted in any position. While the robot stands still (no encoder ticks, no drive command, for 0.5 s) the heading is held and the gyro bias is re-estimated, so it does not drift on the homebase.
 - **ToF floor model.** At boot, RANSAC fits a plane through the 8x8 range points. That gives sensor height and tilt, so every zone can be turned into a point in the robot frame (forward, left, height above floor). It also decides which row order the sensor uses.
 - **Obstacles:** points between 30 mm and 400 mm above the floor inside the robot corridor. Stop and wait, resume when clear.
 - **Drop-offs:** a floor ray that lands more than 45 mm below floor level, or returns no echo where the floor was seen at start-up, is a drop-off. The robot stops while the last visible floor point is still at least 200 mm away.
@@ -333,7 +334,7 @@ To judge what the distance sensor can contribute to the position while the robot
 
 | Command | Description |
 |---|---|
-| `help`, `status`, `list`, `tof`, `wifi`, `motors` | information |
+| `help`, `status`, `list`, `tof`, `imu`, `wifi`, `motors` | information (`imu`: up direction in the gyro frame, gyro bias, current yaw rate, heading, standing still) |
 | `test`, `motorcal`, `cal`, `dist`, `scale <mm>` | motor test, motor speed curves (stored on the Teensy) and calibration |
 | `floorcal`, `scan` | ToF floor plane fit, test sweep |
 | `tofrec on` / `off` | send every distance sensor frame to the hub (sensor recording) |

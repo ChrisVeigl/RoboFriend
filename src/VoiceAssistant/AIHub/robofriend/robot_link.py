@@ -9,13 +9,16 @@ skill; all methods can be called from any thread.
 Protocol (JSON text frames with a "type", see ../PathFollower/README.md)
 -----------------------------------------------------------------------
 robot -> hub
-  hello      role, name, token, fw, limits {nodes, edges, verts, name,
+  hello      role, name, token, fw, boot (random per robot start), limits {nodes, edges, verts, name,
              route_pts, marks, file, chunk}
   status     s (state), x, y (mm), th (deg), v, w, idx, tgt (goal), at
              (map location the robot stands on), obst, cliff, blk, clf,
              fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
              nav {ok, crc, nodes, edges, grid, scans}, mem {free, blk, min}, rec, up  (2 - 10 per second)
-  event      seq, line (one JSON line of the robot's console)
+  event      seq, line (one JSON line of the robot's console). seq counts from 1 at every robot start;
+             on a new connection the robot sends its recent events again. The link drops those it has
+             already (same boot, seq not higher) and numbers the rest itself, so events_after() keeps
+             working across robot restarts.
   path       v, src (path = taught route, rec = recording, nav = the map
              route the robot is driving), n, nb, marks [{n, x, y, th, idx, l}]
              followed by binary frames "PATH" + uint16 first point +
@@ -77,7 +80,10 @@ class RobotLink:
         self.settings = {}               # key -> {"v", "mn", "mx"}
         self.path = {"v": 0, "src": "path", "marks": [], "pts": [], "base": []}
         self.scan = {"v": 0, "pts": []}
-        self.events = deque(maxlen=max_events)   # (seq, dict or None, raw line)
+        self.events = deque(maxlen=max_events)   # (seq, dict or None, raw line); seq numbered by the link
+        self._event_count = 0            # last seq given out (never goes back)
+        self._robot_seq = 0              # highest event seq of the robot received since its start
+        self._boot = None                # boot id from the robot's hello
 
         # Counters the window polls to see what changed.
         self.rev = {"link": 0, "status": 0, "settings": 0, "path": 0, "scan": 0, "events": 0, "rec": 0}
@@ -367,6 +373,10 @@ class RobotLink:
             self.name = name
             self.address = address
             self.firmware = hello.get("fw")
+            boot = hello.get("boot")
+            if boot is None or boot != self._boot:   # robot restarted (or too old to tell): its seq starts again
+                self._robot_seq = 0
+            self._boot = boot
             limits = dict(DEFAULT_LIMITS)
             limits.update({k: v for k, v in (hello.get("limits") or {}).items()
                            if isinstance(v, int)})
@@ -416,6 +426,10 @@ class RobotLink:
                 self.rev["status"] += 1
 
             elif kind == "event":
+                robot_seq = int(msg.get("seq", 0))
+                if robot_seq <= self._robot_seq:
+                    return                               # sent again after a reconnect: already here
+                self._robot_seq = robot_seq
                 line = str(msg.get("line", ""))
                 try:
                     data = json.loads(line)
@@ -423,7 +437,8 @@ class RobotLink:
                         data = None
                 except ValueError:
                     data = None
-                self.events.append((int(msg.get("seq", 0)), data, line))
+                self._event_count += 1
+                self.events.append((self._event_count, data, line))
                 self.rev["events"] += 1
                 if data is not None:
                     callback = (self.on_event, data)

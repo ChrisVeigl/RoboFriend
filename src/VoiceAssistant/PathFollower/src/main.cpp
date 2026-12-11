@@ -59,7 +59,7 @@
 #define OTA_PASSWORD ""                // firmware update over WiFi: off without a password (env:lolin32_ota reads it too)
 #endif
 #include "soc/gpio_struct.h"
-
+ 
 #define VERSION "0.6.1"
 
 // ============================================================================
@@ -105,7 +105,9 @@
 #define IMU_INTERVAL_US     5000
 #define GYRO_LSB_PER_DPS    65.5f
 #define ACCEL_LSB_PER_G     16384.0f
-#define MADGWICK_BETA       0.08f
+#define UP_ALPHA            0.002f     // re-estimation rate of the up direction while the robot stands still
+#define IMU_MOVE_DPS        8.0f       // a yaw rate above this is a real turn even without wheel ticks (lifted)
+#define IMU_SPIKE_DPS       20.0f      // a sample this far from its neighbours is a read error: replaced
 #define GYRO_CAL_SAMPLES    500
 #define GYRO_BIAS_ALPHA     0.002f     // bias re-estimation rate while the robot stands still
 
@@ -335,6 +337,8 @@ static bool tofAvailable = false;
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile float    g_yaw = 0;            // unwrapped gyro yaw (rad), sensor frame
 static volatile bool     g_robotStill = false;
+static volatile bool     g_i2cQuiet = false;     // set before a restart: the sensor task leaves the I2C bus alone
+static volatile bool     g_otaActive = false;    // firmware update over WiFi in progress
 static volatile float    g_tofMinMm = 9999;    // nearest obstacle ahead (forward distance)
 static volatile float    g_cliffMm = 9999;     // nearest drop-off ahead (distance of last visible floor)
 static volatile float    g_tofYaw = 0;         // gyro yaw at the time of the last ToF frame
@@ -347,9 +351,14 @@ static FloorModel        fm;                   // written by control side, copie
 
 // IMU filter state (sensor task only)
 static float gyroBiasX = 0, gyroBiasY = 0, gyroBiasZ = 0;
-static float quatW = 1, quatX = 0, quatY = 0, quatZ = 0;
+static float upX = 0, upY = 0, upZ = 1;          // unit "up" vector in the sensor frame (from the accelerometer)
 static unsigned long lastImuUs = 0;
-static float prevYaw = 0, yawAccum = 0;
+static float yawAccum = 0;
+static volatile float g_yawRate = 0;            // rad/s, for "imu"
+static uint8_t  imuAddr = MPU_ADDR_PRIMARY;
+static int16_t  gyroHist[2][3];                 // the two previous gyro samples (spike filter)
+static volatile uint32_t g_imuReads = 0, g_imuReadErr = 0, g_imuSpikes = 0;
+static volatile float    g_imuNoise2 = 0;       // mean square of the yaw rate while standing still (rad/s)^2
 
 // Scan buffer
 // On the heap: the static RAM segment of the ESP32 is too small for all large buffers. Allocated in setup()
@@ -612,117 +621,139 @@ static void printMotors() {
 static inline int32_t ticks(int i) { return (int32_t)P.encSign[i] * enc[i].count; }
 
 // ============================================================================
-// IMU: Madgwick 6-axis filter (axis remap verified on the hardware)
+// IMU: heading = gyro rate about the vertical, integrated. Works in any mounting position of the MPU6050:
+// the "up" direction in the sensor frame comes from the accelerometer (averaged at boot, refined while the
+// robot stands still), and the yaw rate is the gyro vector projected onto it. While the robot stands still
+// (no encoder ticks, no drive command) the heading is held and the gyro bias is re-estimated.
 // ============================================================================
 
-static void madgwickUpdateIMU(float gx, float gy, float gz,
-                              float ax, float ay, float az, float dt) {
-  float q0 = quatW, q1 = quatX, q2 = quatY, q3 = quatZ;
-  float recipNorm, s0, s1, s2, s3;
-  float qDot1, qDot2, qDot3, qDot4;
-  float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2, _8q1, _8q2;
-  float q0q0, q1q1, q2q2, q3q3;
-
-  qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
-  qDot2 = 0.5f * ( q0 * gx + q2 * gz - q3 * gy);
-  qDot3 = 0.5f * ( q0 * gy - q1 * gz + q3 * gx);
-  qDot4 = 0.5f * ( q0 * gz + q1 * gy - q2 * gx);
-
-  if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
-    recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
-    ax *= recipNorm; ay *= recipNorm; az *= recipNorm;
-
-    _2q0 = 2.0f * q0; _2q1 = 2.0f * q1; _2q2 = 2.0f * q2; _2q3 = 2.0f * q3;
-    _4q0 = 4.0f * q0; _4q1 = 4.0f * q1; _4q2 = 4.0f * q2;
-    _8q1 = 8.0f * q1; _8q2 = 8.0f * q2;
-    q0q0 = q0 * q0; q1q1 = q1 * q1; q2q2 = q2 * q2; q3q3 = q3 * q3;
-
-    s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
-    s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
-    s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
-    s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
-
-    recipNorm = 1.0f / sqrtf(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
-    s0 *= recipNorm; s1 *= recipNorm; s2 *= recipNorm; s3 *= recipNorm;
-
-    qDot1 -= MADGWICK_BETA * s0;
-    qDot2 -= MADGWICK_BETA * s1;
-    qDot3 -= MADGWICK_BETA * s2;
-    qDot4 -= MADGWICK_BETA * s3;
-  }
-
-  q0 += qDot1 * dt; q1 += qDot2 * dt; q2 += qDot3 * dt; q3 += qDot4 * dt;
-  recipNorm = 1.0f / sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-  quatW = q0 * recipNorm; quatX = q1 * recipNorm; quatY = q2 * recipNorm; quatZ = q3 * recipNorm;
-}
+static bool imuRead(int16_t& ax, int16_t& ay, int16_t& az, int16_t& gx, int16_t& gy, int16_t& gz);
 
 static void calibrateGyro() {
   long sx = 0, sy = 0, sz = 0;
+  float ux = 0, uy = 0, uz = 0;
   int16_t ax, ay, az, gx, gy, gz;
+  int n = 0;
   for (int i = 0; i < GYRO_CAL_SAMPLES; i++) {
-    imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
-    sx += gx; sy += gy; sz += gz;
     delay(2);
+    if (!imuRead(ax, ay, az, gx, gy, gz)) continue;
+    sx += gx; sy += gy; sz += gz;
+    ux += ax; uy += ay; uz += az;
+    n++;
   }
-  gyroBiasX = (float)sx / GYRO_CAL_SAMPLES;
-  gyroBiasY = (float)sy / GYRO_CAL_SAMPLES;
-  gyroBiasZ = (float)sz / GYRO_CAL_SAMPLES;
+  if (n < GYRO_CAL_SAMPLES / 2) return;
+  gyroBiasX = (float)sx / n;
+  gyroBiasY = (float)sy / n;
+  gyroBiasZ = (float)sz / n;
+  for (int i = 0; i < 3; i++) gyroHist[0][i] = gyroHist[1][i] = (int16_t)lroundf(i == 0 ? gyroBiasX : i == 1 ? gyroBiasY : gyroBiasZ);
+  float l = sqrtf(ux * ux + uy * uy + uz * uz);
+  if (l > 1.0f) { upX = ux / l; upY = uy / l; upZ = uz / l; }
 }
 
-static void initQuaternionFromAccel() {
-  int16_t ax, ay, az, gx, gy, gz;
-  imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
-  // Axis remap (same as in updateImu): x' = -ay, y' = ax, z' = az
-  float fax = -ay / ACCEL_LSB_PER_G;
-  float fay = ax / ACCEL_LSB_PER_G;
-  float faz = az / ACCEL_LSB_PER_G;
-  float roll  = atan2f(fay, faz);
-  float pitch = atan2f(-fax, sqrtf(fay * fay + faz * faz));
-  float cr = cosf(roll * 0.5f),  sr = sinf(roll * 0.5f);
-  float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
-  quatW = cr * cp; quatX = sr * cp; quatY = cr * sp; quatZ = -sr * sp;
-}
+static inline int16_t med3(int16_t a, int16_t b, int16_t c) { return max(min(a, b), min(max(a, b), c)); }
 
-static float quatYaw() {
-  return atan2f(2.0f * (quatW * quatZ + quatX * quatY),
-                1.0f - 2.0f * (quatY * quatY + quatZ * quatZ));
+// One sample: accelerometer and gyro. Unlike getMotion6(), a failed or short I2C read is detected (the library
+// would hand out the previous buffer contents as a new sample).
+static bool imuRead(int16_t& ax, int16_t& ay, int16_t& az, int16_t& gx, int16_t& gy, int16_t& gz) {
+  uint8_t b[14];
+  g_imuReads = g_imuReads + 1;
+  if (I2Cdev::readBytes(imuAddr, 0x3B, 14, b) != 14) { g_imuReadErr = g_imuReadErr + 1; return false; }
+  ax = (int16_t)((b[0] << 8) | b[1]);  ay = (int16_t)((b[2] << 8) | b[3]);  az = (int16_t)((b[4] << 8) | b[5]);
+  gx = (int16_t)((b[8] << 8) | b[9]);  gy = (int16_t)((b[10] << 8) | b[11]); gz = (int16_t)((b[12] << 8) | b[13]);
+  return true;
 }
 
 static void updateImu() {
   unsigned long now = micros();
   if ((now - lastImuUs) < IMU_INTERVAL_US) return;
+  int16_t ax, ay, az, g[3];
+  if (!imuRead(ax, ay, az, g[0], g[1], g[2])) return;   // retried next round; the next good sample covers the gap
   float dt = (now - lastImuUs) * 1e-6f;
   lastImuUs = now;
   if (dt > 0.1f) dt = 0.1f;
 
-  int16_t ax, ay, az, gx, gy, gz;
-  imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+  // Spike filter: median of this and the two previous samples, per axis (delays a real turn by one sample)
+  const int16_t spike = (int16_t)(IMU_SPIKE_DPS * GYRO_LSB_PER_DPS);
+  int16_t m[3];
+  bool spiked = false;
+  for (int i = 0; i < 3; i++) {
+    m[i] = med3(g[i], gyroHist[0][i], gyroHist[1][i]);
+    if (abs((int)g[i] - (int)m[i]) > spike) spiked = true;
+    gyroHist[1][i] = gyroHist[0][i];
+    gyroHist[0][i] = g[i];
+  }
+  if (spiked) g_imuSpikes = g_imuSpikes + 1;
+  int16_t gx = m[0], gy = m[1], gz = m[2];
 
-  // Zero-velocity update: re-estimate gyro bias while the robot stands still
-  if (g_robotStill) {
+  const float k = DEG_TO_RAD / GYRO_LSB_PER_DPS;
+  float rate = (((float)gx - gyroBiasX) * upX + ((float)gy - gyroBiasY) * upY + ((float)gz - gyroBiasZ) * upZ) * k;
+  // Standing still = no wheel ticks, no drive command, and no clear rotation (the robot may be lifted and turned)
+  bool still = g_robotStill && fabsf(rate) < IMU_MOVE_DPS * DEG_TO_RAD;
+  if (still) {
+    g_imuNoise2 = g_imuNoise2 + 0.01f * (rate * rate - g_imuNoise2);
+    // Zero-velocity update: gyro bias and the up direction, re-estimated while the robot stands still
     gyroBiasX += GYRO_BIAS_ALPHA * ((float)gx - gyroBiasX);
     gyroBiasY += GYRO_BIAS_ALPHA * ((float)gy - gyroBiasY);
     gyroBiasZ += GYRO_BIAS_ALPHA * ((float)gz - gyroBiasZ);
+    float l = sqrtf((float)ax * ax + (float)ay * ay + (float)az * az);
+    if (l > 0.5f * ACCEL_LSB_PER_G && l < 1.5f * ACCEL_LSB_PER_G) {
+      upX += UP_ALPHA * (ax / l - upX);
+      upY += UP_ALPHA * (ay / l - upY);
+      upZ += UP_ALPHA * (az / l - upZ);
+      float n = sqrtf(upX * upX + upY * upY + upZ * upZ);
+      upX /= n; upY /= n; upZ /= n;
+    }
   }
 
-  const float degToRad = 0.01745329252f;
-  float gxr = ((float)gx - gyroBiasX) / GYRO_LSB_PER_DPS * degToRad;
-  float gyr = ((float)gy - gyroBiasY) / GYRO_LSB_PER_DPS * degToRad;
-  float gzr = ((float)gz - gyroBiasZ) / GYRO_LSB_PER_DPS * degToRad;
-  float axf = ax / ACCEL_LSB_PER_G;
-  float ayf = ay / ACCEL_LSB_PER_G;
-  float azf = az / ACCEL_LSB_PER_G;
-
-  // Axis remap: -90 degree rotation about Z (x' = -y, y' = x, z' = z)
-  madgwickUpdateIMU(-gyr, gxr, gzr,
-                    -ayf, axf, azf,
-                    dt);
-
-  float y = quatYaw();
-  float d = wrapPi(y - prevYaw);
-  prevYaw = y;
-  yawAccum += d;
+  rate = (((float)gx - gyroBiasX) * upX + ((float)gy - gyroBiasY) * upY + ((float)gz - gyroBiasZ) * upZ) * k;
+  g_yawRate = rate;
+  if (!still) yawAccum += rate * dt;                 // standing still: the heading does not change
   g_yaw = yawAccum;
+}
+
+// "imu": mounting, bias and the current rates, to check the gyro
+static void printImu() {
+  if (!imuAvailable) { emit("{\"error\":\"imu_not_found\"}"); return; }
+  float ux = upX, uy = upY, uz = upZ;
+  float tilt = acosf(constrain(fabsf(uz), 0.0f, 1.0f)) * RAD_TO_DEG;
+  emit("{\"imu\":\"state\",\"up\":[%.2f,%.2f,%.2f],\"z_tilt_deg\":%.0f,\"bias_dps\":[%.2f,%.2f,%.2f],"
+       "\"yaw_rate_dps\":%.2f,\"yaw_deg\":%.1f,\"still\":%d}",
+       ux, uy, uz, tilt, gyroBiasX / GYRO_LSB_PER_DPS, gyroBiasY / GYRO_LSB_PER_DPS, gyroBiasZ / GYRO_LSB_PER_DPS,
+       g_yawRate * RAD_TO_DEG, g_yaw * RAD_TO_DEG, g_robotStill ? 1 : 0);
+  // noise: rms yaw rate while standing still (a good MPU6050: below 0.1 deg/s); read errors and spikes since boot
+  emit("{\"imu\":\"quality\",\"noise_dps\":%.2f,\"reads\":%lu,\"read_errors\":%lu,\"spikes\":%lu}",
+       sqrtf(g_imuNoise2) * RAD_TO_DEG, (unsigned long)g_imuReads, (unsigned long)g_imuReadErr,
+       (unsigned long)g_imuSpikes);
+}
+
+// ============================================================================
+// I2C bus recovery: after the ESP32 restarted in the middle of a transfer (OTA update, reset button), the
+// sensors stay powered and one of them may still hold SDA low, waiting for clock pulses. Then neither sensor
+// answers ("tof_init_failed", "imu_not_found") until the power is cycled. Up to 9 clock pulses let it finish
+// its byte; a STOP condition then frees the bus.
+// ============================================================================
+
+static void i2cBusRecover() {
+  pinMode(SDA_PIN, INPUT_PULLUP);
+  pinMode(SCL_PIN, INPUT_PULLUP);
+  delayMicroseconds(10);
+  if (digitalRead(SDA_PIN) == HIGH && digitalRead(SCL_PIN) == HIGH) return;     // bus free
+  bool sclStuck = digitalRead(SCL_PIN) == LOW;
+  pinMode(SCL_PIN, OUTPUT_OPEN_DRAIN);
+  int pulses = 0;
+  for (; pulses < 9 && digitalRead(SDA_PIN) == LOW; pulses++) {
+    digitalWrite(SCL_PIN, LOW);  delayMicroseconds(10);
+    digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10);
+  }
+  pinMode(SDA_PIN, OUTPUT_OPEN_DRAIN);                // STOP: SDA low -> high while SCL is high
+  digitalWrite(SDA_PIN, LOW);  delayMicroseconds(10);
+  digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(SDA_PIN, HIGH); delayMicroseconds(10);
+  pinMode(SDA_PIN, INPUT_PULLUP);
+  pinMode(SCL_PIN, INPUT_PULLUP);
+  delayMicroseconds(10);
+  emit("{\"i2c\":\"recovered\",\"pulses\":%d,\"scl_was_low\":%d,\"sda_now\":%d}",
+       pulses, sclStuck ? 1 : 0, digitalRead(SDA_PIN));
 }
 
 // ============================================================================
@@ -1045,6 +1076,7 @@ static void processTof() {
 // Sensor task: the only code that touches the I2C bus after setup()
 static void sensorTask(void*) {
   for (;;) {
+    if (g_i2cQuiet) { vTaskDelay(5); continue; }       // a restart is coming: no transfer may be cut off
     if (imuAvailable) updateImu();
     if (tofAvailable && sensor.isDataReady()) {
       if (sensor.getRangingData(&measurementData)) processTof();
@@ -2349,7 +2381,7 @@ static void motorCalibrate() {
 
 static void printHelp() {
   Serial.println(F("Commands:"));
-  Serial.println(F("  help | status | list | tof | wifi | motors | id"));
+  Serial.println(F("  help | status | list | tof | imu | wifi | motors | id"));
   Serial.println(F("  test                 1 s forward pulse (check motor direction / encoders)"));
   Serial.println(F("  motorcal             measure both motors, store equalising speed curves on the Teensy"));
   Serial.println(F("                       (robot on the floor, 0.5 m free in front and behind; run cal afterwards)"));
@@ -2705,6 +2737,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "list"))    printMarks();
   else if (!strcmp(line, "tof"))     printTof();
   else if (!strcmp(line, "wifi"))    printWifi();
+  else if (!strcmp(line, "imu"))     printImu();
   else if (!strcmp(line, "motors"))  printMotors();
   else if (!strcmp(line, "id"))      emit("{\"dev\":\"pathfollower\",\"v\":\"%s\"}", VERSION);   // the Pi finds the port with this
   else if (!strcmp(line, "test"))    { if (idle) pulseTest(); else emit("{\"error\":\"busy\"}"); }
@@ -2826,6 +2859,7 @@ static void pollSerial() {
 #define LINK_FILE_MAX         (32 * 1024)
 #define LINK_FILE_CHUNK       4096       // the WebSockets library accepts frames of up to 15 KB
 #define LINK_FILE_TIMEOUT_MS  5000
+#define LINK_RESTART_MS       60000   // no hub connection for this long (WiFi up): restart the WebSocket client
 
 static WebSocketsClient ws;
 static bool     wsStarted = false;
@@ -2885,16 +2919,27 @@ static bool linkBusy() { return state == ST_CAL || state == ST_SCAN || g_busyDep
 static void linkSend(const String& s) { ws.sendTXT(s.c_str(), s.length()); }
 static void linkSendC(const char* s) { ws.sendTXT(s, strlen(s)); }
 
+// Link diagnostics (written by the link task)
+static volatile uint32_t g_linkLoops = 0, g_wsConnects = 0, g_wsDisconnects = 0, g_wsRestarts = 0;
+static TaskHandle_t linkTaskHandle = nullptr;
+
 static void printWifi() {
   bool up = (WiFi.status() == WL_CONNECTED);
   emit("{\"wifi\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"hub\":\"%s:%d\",\"link\":\"%s\"}",
        up ? "connected" : "offline", WIFI_SSID, up ? WiFi.localIP().toString().c_str() : "-",
        up ? WiFi.RSSI() : 0, SERVER_HOST, (int)SERVER_PORT, linkUp ? "up" : "down");
+  // link_loops grows while the link task runs; connects/disconnects of the WebSocket; restarts = link client
+  // restarted after 60 s without a hub connection; stack_free = unused stack of the link task (bytes)
+  emit("{\"link_diag\":1,\"link_loops\":%lu,\"ws_connects\":%lu,\"ws_disconnects\":%lu,\"ws_restarts\":%lu,\"stack_free\":%u}",
+       (unsigned long)g_linkLoops, (unsigned long)g_wsConnects, (unsigned long)g_wsDisconnects,
+       (unsigned long)g_wsRestarts, linkTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(linkTaskHandle) : 0u);
 }
 
 // ---- robot -> hub ----
 
 static void sendHello() {
+  static uint32_t bootId = 0;                                 // random per boot: the hub sees a restart by it
+  if (!bootId) bootId = esp_random() | 1;
   String o;
   o.reserve(360);
   o += "{\"type\":\"hello\",\"role\":\"robot\",\"name\":\"";
@@ -2902,9 +2947,9 @@ static void sendHello() {
   o += "\",\"token\":\"";
   jsonEsc(o, SERVER_TOKEN);
   char b[200];
-  snprintf(b, sizeof(b), "\",\"fw\":\"%s\",\"limits\":{\"nodes\":%d,\"edges\":%d,\"verts\":%d,\"name\":%d,"
+  snprintf(b, sizeof(b), "\",\"fw\":\"%s\",\"boot\":%lu,\"limits\":{\"nodes\":%d,\"edges\":%d,\"verts\":%d,\"name\":%d,"
            "\"route_pts\":%d,\"marks\":%d,\"file\":%d,\"chunk\":%d}}",
-           VERSION, NAV_MAX_NODES, NAV_MAX_EDGES, NAV_MAX_VERTS, NAV_MAX_NAME_BYTES, NAV_MAX_ROUTE_PTS,
+           VERSION, (unsigned long)bootId, NAV_MAX_NODES, NAV_MAX_EDGES, NAV_MAX_VERTS, NAV_MAX_NAME_BYTES, NAV_MAX_ROUTE_PTS,
            MAX_MARKS, LINK_FILE_MAX, LINK_FILE_CHUNK);
   o += b;
   linkSend(o);
@@ -3281,9 +3326,11 @@ static void linkOnBinary(const uint8_t* d, size_t len) {
 static void linkEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:
+      g_wsConnects = g_wsConnects + 1;
       sendHello();
       break;
     case WStype_DISCONNECTED:
+      g_wsDisconnects = g_wsDisconnects + 1;
       if (linkUp) g_linkNote = 2;
       linkUp = false;
       g_tofRec = false;                                        // a recording ends with the connection
@@ -3303,7 +3350,6 @@ static void linkEvent(WStype_t type, uint8_t* payload, size_t length) {
 // ---- Firmware update over WiFi (ArduinoOTA, "pio run -e lolin32_ota -t upload") ----
 // Runs in the link task. ArduinoOTA.handle() blocks while an image is received; the main loop (other core)
 // stops the robot and reports the progress.
-static volatile bool    g_otaActive = false;
 static volatile uint8_t g_otaPct = 0;
 static volatile int     g_otaErr = -1;                // >= 0: ota_error_t of a failed update
 static bool otaStarted = false;
@@ -3313,11 +3359,13 @@ static void otaTick() {
   if (!otaStarted) {
     ArduinoOTA.setHostname(ROBOT_NAME);
     ArduinoOTA.setPassword(OTA_PASSWORD);
-    ArduinoOTA.onStart([]() { g_otaPct = 0; g_otaErr = -1; g_otaActive = true; g_abortReq = true; });  // also ends cal/motorcal
+    ArduinoOTA.onStart([]() {                          // also ends cal/motorcal; sensors off the bus before the restart
+      g_otaPct = 0; g_otaErr = -1; g_otaActive = true; g_abortReq = true; g_i2cQuiet = true;
+    });
     ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
       if (total) g_otaPct = (uint8_t)(100UL * done / total);
     });
-    ArduinoOTA.onError([](ota_error_t e) { g_otaErr = (int)e; g_otaActive = false; });
+    ArduinoOTA.onError([](ota_error_t e) { g_otaErr = (int)e; g_otaActive = false; g_i2cQuiet = false; });
     ArduinoOTA.begin();                                // the ESP32 restarts after a successful update
     otaStarted = true;
   }
@@ -3326,6 +3374,8 @@ static void otaTick() {
 
 // One round of the link task
 static void linkTick() {
+  static uint32_t linkOkMs = 0;                              // last time the link was up (or the client started)
+  g_linkLoops = g_linkLoops + 1;
   if (WiFi.status() == WL_CONNECTED) otaTick();
   if (!wsStarted) {
     if (WiFi.status() != WL_CONNECTED) return;
@@ -3334,8 +3384,17 @@ static void linkTick() {
     ws.setReconnectInterval(3000);
     ws.enableHeartbeat(15000, 4000, 2);                      // notice a hub that vanished
     wsStarted = true;
+    linkOkMs = millis();
   }
   ws.loop();
+  if (linkUp) linkOkMs = millis();
+  else if (millis() - linkOkMs > LINK_RESTART_MS && WiFi.status() == WL_CONNECTED) {
+    // WiFi works but no hub connection for a long time: start the WebSocket client again from scratch
+    ws.disconnect();
+    wsStarted = false;
+    g_wsRestarts = g_wsRestarts + 1;
+    return;
+  }
   if (!linkUp) return;
 
   if (fileBuf && millis() - fileLastMs > LINK_FILE_TIMEOUT_MS) {
@@ -3368,7 +3427,7 @@ static void linkBegin() {
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   emit("{\"wifi\":\"joining\",\"ssid\":\"%s\",\"hub\":\"%s:%d\"}", WIFI_SSID, SERVER_HOST, (int)SERVER_PORT);
-  xTaskCreatePinnedToCore(linkTask, "link", 10240, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(linkTask, "link", 10240, nullptr, 1, &linkTaskHandle, 0);
 }
 
 // ---- main-loop side: execute what the link task queued ----
@@ -3415,6 +3474,7 @@ static void processLinkRequests() {
   if (g_rebootReq && (int32_t)(millis() - g_rebootAt) >= 0) {
     abortAll("reboot");
     motorsStop();
+    g_i2cQuiet = true;                                 // let the sensor task finish its transfer, then stay off
     delay(100);
     ESP.restart();
   }
@@ -3454,6 +3514,7 @@ void setup() {
   pinMode(LPN_PIN, OUTPUT);
   digitalWrite(LPN_PIN, HIGH);
   delay(10);
+  i2cBusRecover();                                    // a sensor may still hold SDA low after a restart
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(I2C_SPEED);
 
@@ -3477,16 +3538,14 @@ void setup() {
   } else {
     imu = MPU6050(MPU_ADDR_SECONDARY);
     imu.initialize();
-    if (imu.testConnection()) imuAvailable = true;
+    if (imu.testConnection()) { imuAvailable = true; imuAddr = MPU_ADDR_SECONDARY; }
   }
   if (imuAvailable) {
     imu.setFullScaleGyroRange(MPU6050_GYRO_FS_500);
     imu.setFullScaleAccelRange(MPU6050_ACCEL_FS_2);
     imu.setDLPFMode(MPU6050_DLPF_BW_42);
     emit("{\"status\":\"imu_calibrating\",\"note\":\"keep the robot still\"}");
-    calibrateGyro();
-    initQuaternionFromAccel();
-    prevYaw = quatYaw();
+    calibrateGyro();                                 // also measures the up direction
     lastImuUs = micros();
     emit("{\"status\":\"imu_ready\"}");
   } else {

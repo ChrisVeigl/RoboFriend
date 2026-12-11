@@ -248,6 +248,7 @@ def route_from_pose(nav, x, y, goal):
 class SimRobot:
 
     def __init__(self, name, token, nav_dir=None, speed=1.0):
+        self.boot = random.getrandbits(31) | 1     # like the firmware: a new number per start
 
         self.name = name
         self.token = token
@@ -670,7 +671,7 @@ class SimRobot:
 
             self.ws = ws
             await self.send({"type": "hello", "role": "robot", "name": self.name, "token": self.token,
-                             "fw": VERSION, "limits": LIMITS})
+                             "fw": VERSION, "boot": self.boot, "limits": LIMITS})
 
             welcome = json.loads(await ws.recv())
             if welcome.get("type") != "welcome":
