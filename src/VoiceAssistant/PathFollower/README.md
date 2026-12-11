@@ -101,6 +101,9 @@ Turn each wheel forward by hand: its count must rise, and one full turn should g
 - Mount the sensor at the front of the robot, at least 60 mm above the floor, **tilted down about 20-25°**. Then the lower rows see the floor between roughly 100 mm and 1 m ahead, and the upper rows see obstacles and walls.
 - Keep the ToF centred left/right and set `TOF_OFFSET_X_MM` to its distance in front of the wheel axle.
 - A sensor that looks horizontally cannot see stairs. The startup message `floor_not_fitted` means the floor was not visible; tilt the sensor down and run `floorcal`.
+- The sensor may be mounted upright or turned by 90° (then its rows run left-right). `floorcal` tries both, and both row orders, and keeps the fit with the most floor zones; a fit that leans more than 15° sideways is rejected (`FLOOR_MAX_ROLL_DEG`). The result line says `transposed` 1 for a turned sensor. On the Robofriend the sensor is turned, about 400 mm above the floor and tilted down about 24°; these are also the values used when no fit is found (`TOF_TRANSPOSED`, `TOF_ROW0_IS_TOP`, `TOF_FALLBACK_*`).
+- Check left/right with a sheet of paper held in front of the robot's right side: `tof` should show it in the zones of the higher azimuth index (columns 5-7 upright, rows 5-7 turned). If it shows up on the other side, set `col0Left` to 0.
+- The sensor runs in continuous mode (emitter on for the whole frame), so the floor ahead, seen at a shallow angle, still returns a usable echo.
 - The robot cannot see behind itself. Reversing with key 2 is **not** protected against edges.
 
 ## Motor output: through the Raspberry Pi (USB)

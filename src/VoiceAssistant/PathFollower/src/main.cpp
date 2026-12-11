@@ -110,10 +110,13 @@
 #define GYRO_BIAS_ALPHA     0.002f     // bias re-estimation rate while the robot stands still
 
 // ---- ToF geometry ----
-#define DEF_TOF_COL0_IS_LEFT       true    // flip if "scan" shows smeared (non-straight) walls
-#define TOF_ROW0_IS_TOP        true    // initial guess; "floorcal" tests both and keeps the better fit
-#define TOF_FALLBACK_HEIGHT_MM 80.0f   // used only if the floor plane cannot be fitted
-#define TOF_FALLBACK_PITCH_DEG -20.0f  // (+ = tilted up)
+#define DEF_TOF_COL0_IS_LEFT       true    // azimuth index 0 (column, or row if turned) is left; flip if "scan" shows smeared walls
+#define TOF_ROW0_IS_TOP        false   // initial guess (Robofriend: column 0 looks lowest); "floorcal" tests both
+#define TOF_TRANSPOSED         true    // initial guess: sensor turned 90 deg (rows run left-right, the columns
+                                       // up-down), as on the Robofriend; "floorcal" tests both
+#define FLOOR_MAX_ROLL_DEG     15.0f   // a floor fit that leans more than this sideways is rejected
+#define TOF_FALLBACK_HEIGHT_MM 400.0f  // used only if the floor plane cannot be fitted (Robofriend, measured
+#define TOF_FALLBACK_PITCH_DEG -24.0f  //   from a ToF frame: 400 mm, 24 deg down; + = tilted up)
 #define DEF_TOF_OFFSET_X_MM        70.0f   // ToF distance in front of the wheel-axle centre
 
 // ---- Obstacles ----
@@ -255,7 +258,8 @@ struct Params {
 
 struct FloorModel {
   bool     fitted;
-  bool     row0Top;
+  bool     row0Top;       // elevation index 0 is the top one
+  bool     transposed;    // sensor turned 90 deg: elevation index = column, azimuth index = row
   float    n[3];          // unit normal of the floor, sensor frame, pointing up
   float    h0;            // sensor height above the floor (mm)
   float    xh[3], yh[3];  // robot-frame axes (forward, left) in the sensor frame
@@ -725,11 +729,16 @@ static void updateImu() {
 // ToF GEOMETRY: zone rays, floor plane, robot frame
 // ============================================================================
 
-// Unit ray of zone (r, c) in the sensor frame: x forward, y left, z up
-static void zoneDir(int r, int c, bool row0Top, float* d) {
+// Zone index (row * 8 + column of the sensor) from the azimuth index (left/right) and the elevation index
+static inline int zoneIndex(int az, int el, bool transposed) { return transposed ? az * 8 + el : el * 8 + az; }
+
+// Unit ray of zone (r, c) (sensor row and column) in the sensor frame: x forward, y left, z up
+static void zoneDir(int r, int c, bool row0Top, float* d, bool transposed = false) {
   const float step = 5.625f * DEG_TO_RAD;
-  float az = (TOF_COL0_IS_LEFT ? (3.5f - c) : (c - 3.5f)) * step;
-  float el = (row0Top ? (3.5f - r) : (r - 3.5f)) * step;
+  int ai = transposed ? r : c;                        // index across (left/right)
+  int ei = transposed ? c : r;                        // index up/down
+  float az = (TOF_COL0_IS_LEFT ? (3.5f - ai) : (ai - 3.5f)) * step;
+  float el = (row0Top ? (3.5f - ei) : (ei - 3.5f)) * step;
   d[0] = cosf(el) * cosf(az);
   d[1] = cosf(el) * sinf(az);
   d[2] = sinf(el);
@@ -760,6 +769,7 @@ static void floorFallback() {
   m.n[0] = sinf(p); m.n[1] = 0; m.n[2] = cosf(p);
   m.h0 = TOF_FALLBACK_HEIGHT_MM;
   m.row0Top = TOF_ROW0_IS_TOP;
+  m.transposed = TOF_TRANSPOSED;
   m.fitted = false;
   m.floorMask = 0;
   floorBasis(m);
@@ -770,7 +780,7 @@ static void floorFallback() {
 static inline void zoneRobot(const FloorModel& m, int r, int c, float d,
                              float& xr, float& yr, float& zr) {
   float dir[3];
-  zoneDir(r, c, m.row0Top, dir);
+  zoneDir(r, c, m.row0Top, dir, m.transposed);
   xr = d * dot3(m.xh, dir);
   yr = d * dot3(m.yh, dir);
   zr = d * dot3(m.n, dir) + m.h0;
@@ -794,15 +804,15 @@ static bool solve3(const double A[3][3], const double b[3], double x[3]) {
   return true;
 }
 
-// RANSAC plane fit to the 3D points of one hypothesis (row0Top true/false). Returns inlier count.
-static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& out) {
+// RANSAC plane fit to the 3D points of one hypothesis (row order, sensor turned or not). Returns inlier count.
+static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& out, bool transposed = false) {
   float pts[64][3];
   int idx[64];
   int n = 0;
   for (int i = 0; i < 64; i++) {
     if (!ok[i]) continue;
     float d[3];
-    zoneDir(i / 8, i % 8, row0Top, d);
+    zoneDir(i / 8, i % 8, row0Top, d, transposed);
     pts[n][0] = md[i] * d[0]; pts[n][1] = md[i] * d[1]; pts[n][2] = md[i] * d[2];
     idx[n] = i;
     n++;
@@ -865,7 +875,7 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
     if (fabsf(dot3(nf, pts[j]) + h0) < tol) {
       cnt++;
       mask |= (1ULL << idx[j]);
-      rows |= (1 << (idx[j] / 8));
+      rows |= (1 << (transposed ? idx[j] % 8 : idx[j] / 8));   // elevation lines covered
     }
   }
   int nrows = 0;
@@ -875,6 +885,7 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
   memset(&out, 0, sizeof(out));
   out.fitted = true;
   out.row0Top = row0Top;
+  out.transposed = transposed;
   out.n[0] = nf[0]; out.n[1] = nf[1]; out.n[2] = nf[2];
   out.h0 = h0;
   out.floorMask = mask;
@@ -923,23 +934,33 @@ static bool floorCalibrate() {
 
   int nOk = 0;
   for (int i = 0; i < 64; i++) if (ok[i]) nOk++;
-  FloorModel a, b;
-  int ia = fitFloor(TOF_ROW0_IS_TOP, md, ok, a);
-  int ib = fitFloor(!TOF_ROW0_IS_TOP, md, ok, b);
-  bool useB = ib > ia + 3;
-  int inl = useB ? ib : ia;
-  if (inl < 12) {
-    // valid = zones with status 5 in at least half of the frames; inliers = zones on one plane (0 = no plane
-    // 15..600 mm below the sensor, tilted less than 60 deg, spanning 3 rows) for row 0 at the top / bottom
-    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers_row0_top\":%d,\"inliers_row0_bottom\":%d}",
-         frames, nOk, TOF_ROW0_IS_TOP ? ia : ib, TOF_ROW0_IS_TOP ? ib : ia);
+  // Four hypotheses: row order top/bottom x sensor upright/turned 90 deg. A turned sensor read as upright
+  // also gives a plane, but one that leans strongly sideways: fits with more roll than FLOOR_MAX_ROLL_DEG are
+  // rejected. The initial guess (first hypothesis) wins ties.
+  FloorModel h[4];
+  int inl[4];
+  int best = -1;
+  for (int k = 0; k < 4; k++) {
+    bool tr = (k < 2) ? TOF_TRANSPOSED : !TOF_TRANSPOSED;
+    bool top = (k % 2 == 0) ? TOF_ROW0_IS_TOP : !TOF_ROW0_IS_TOP;
+    inl[k] = fitFloor(top, md, ok, h[k], tr);
+    if (inl[k] && fabsf(asinf(constrain(h[k].n[1], -1.0f, 1.0f)) * RAD_TO_DEG) > FLOOR_MAX_ROLL_DEG) inl[k] = -inl[k];
+    if (inl[k] >= 12 && (best < 0 || inl[k] > inl[best] + 3)) best = k;
+  }
+  if (best < 0) {
+    // valid = zones with status 5 in at least half of the frames; inliers per hypothesis (0 = no plane 15..600 mm
+    // below the sensor spanning 3 elevation lines; negative = plane found but leaning too far sideways)
+    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers\":{\"%s\":%d,\"%s\":%d,\"%s\":%d,\"%s\":%d}}",
+         frames, nOk,
+         TOF_TRANSPOSED ? "turned_top" : "upright_top", inl[0], TOF_TRANSPOSED ? "turned_bottom" : "upright_bottom", inl[1],
+         TOF_TRANSPOSED ? "upright_top" : "turned_top", inl[2], TOF_TRANSPOSED ? "upright_bottom" : "turned_bottom", inl[3]);
     return false;
   }
-  FloorModel& best = useB ? b : a;
-  floorStore(best);
-  emit("{\"floor\":\"fitted\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"row0_top\":%d}",
-       best.h0, asinf(constrain(best.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
-       asinf(constrain(best.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, inl, best.row0Top ? 1 : 0);
+  FloorModel& m = h[best];
+  floorStore(m);
+  emit("{\"floor\":\"fitted\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"row0_top\":%d,\"transposed\":%d}",
+       m.h0, asinf(constrain(m.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
+       asinf(constrain(m.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, inl[best], m.row0Top ? 1 : 0, m.transposed ? 1 : 0);
   return true;
 }
 
@@ -963,17 +984,18 @@ static void processTof() {
     sSnap[i] = measurementData.target_status[i];
   }
 
-  for (int c = 0; c < 8; c++) {
+  for (int a = 0; a < 8; a++) {                        // across (left/right)
     float lastOkX = 0.0f;                              // forward distance of the last visible floor point
     for (int k = 0; k < 8; k++) {
-      int r = m.row0Top ? (7 - k) : k;                 // steepest (nearest floor) first
-      int idx = r * 8 + c;
+      int e = m.row0Top ? (7 - k) : k;                 // steepest (nearest floor) first
+      int idx = zoneIndex(a, e, m.transposed);
+      int r = idx / 8, c = idx % 8;
       float d = dSnap[idx];
       uint8_t st = sSnap[idx];
       bool valid = (st == 5 || st == 6 || st == 9) && d >= 20.0f;
 
       float dir[3];
-      zoneDir(r, c, m.row0Top, dir);
+      zoneDir(r, c, m.row0Top, dir, m.transposed);
       float ndu = dot3(m.n, dir);
       bool downward = ndu < -0.03f;
       float xe = 0, ye = 0;
@@ -1183,13 +1205,13 @@ static void scanCollectFrame() {
   float sx = pose.x + cs * TOF_OFFSET_X_MM;
   float sy = pose.y + sn * TOF_OFFSET_X_MM;
 
-  for (int c = 0; c < 8; c++) {
+  for (int a = 0; a < 8; a++) {                        // one point per line across (left/right)
     float bestR = 1e9f, bx = 0, by = 0;
-    for (int r = 0; r < 8; r++) {
-      int idx = r * 8 + c;
+    for (int e = 0; e < 8; e++) {
+      int idx = zoneIndex(a, e, fm.transposed);
       if (s[idx] != 5 || d[idx] < 20) continue;
       float xr, yr, zr;
-      zoneRobot(fm, r, c, d[idx], xr, yr, zr);
+      zoneRobot(fm, idx / 8, idx % 8, d[idx], xr, yr, zr);
       if (zr < STRUCT_MIN_Z_MM || zr > STRUCT_MAX_Z_MM) continue;
       float rr = hyp(xr, yr);
       if (rr < STRUCT_MIN_R_MM || rr > STRUCT_MAX_R_MM) continue;
@@ -2395,9 +2417,9 @@ static void printTof() {
     emit("%s", ln);
   }
   emit("{\"floor_model\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"row0_top\":%d,"
-       "\"col0_left\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
+       "\"transposed\":%d,\"col0_left\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
        fm.fitted ? "fitted" : "fallback", fm.h0, asinf(constrain(fm.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
-       asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, cfg.col0Left ? 1 : 0,
+       asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, fm.transposed ? 1 : 0, cfg.col0Left ? 1 : 0,
        dbObst.hist[0], dbCliff.hist[0]);
 }
 
@@ -3438,6 +3460,9 @@ void setup() {
   if (sensor.begin()) {
     sensor.setResolution(64);
     sensor.setRangingFrequency(15);
+    // Continuous mode: the emitter is on for the whole frame (the default, autonomous mode, only for a short
+    // integration time). Needed for the floor ahead: at a shallow angle it returns only a weak echo.
+    sensor.setRangingMode(SF_VL53L5CX_RANGING_MODE::CONTINUOUS);
     sensor.startRanging();
     tofAvailable = true;
     emit("{\"status\":\"tof_ready\"}");
