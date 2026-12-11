@@ -40,6 +40,7 @@
 #include <SparkFun_VL53L5CX_Library.h>
 #include <MPU6050.h>
 #include <WiFi.h>
+#include <ArduinoOTA.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include "nav_limits.h"
@@ -53,6 +54,9 @@
 #endif
 #ifndef ROBOT_NAME
 #define ROBOT_NAME "pathfollower"      // name shown in the voice assistant
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""                // firmware update over WiFi: off without a password (env:lolin32_ota reads it too)
 #endif
 #include "soc/gpio_struct.h"
 
@@ -880,7 +884,7 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
 
 // Averages a few frames, fits the floor plane for both row orders, keeps the better one
 static bool floorCalibrate() {
-  if (!tofAvailable) return false;
+  if (!tofAvailable) { emit("{\"floor\":\"failed\",\"reason\":\"no_tof\"}"); return false; }
   float sum[64];
   int cnt[64];
   memset(sum, 0, sizeof(sum));
@@ -908,7 +912,7 @@ static bool floorCalibrate() {
     }
     delay(10);
   }
-  if (frames < 6) return false;
+  if (frames < 6) { emit("{\"floor\":\"failed\",\"reason\":\"too_few_frames\",\"frames\":%d}", frames); return false; }
 
   float md[64];
   bool ok[64];
@@ -917,12 +921,20 @@ static bool floorCalibrate() {
     md[i] = ok[i] ? sum[i] / cnt[i] : 0;
   }
 
+  int nOk = 0;
+  for (int i = 0; i < 64; i++) if (ok[i]) nOk++;
   FloorModel a, b;
   int ia = fitFloor(TOF_ROW0_IS_TOP, md, ok, a);
   int ib = fitFloor(!TOF_ROW0_IS_TOP, md, ok, b);
   bool useB = ib > ia + 3;
   int inl = useB ? ib : ia;
-  if (inl < 12) return false;
+  if (inl < 12) {
+    // valid = zones with status 5 in at least half of the frames; inliers = zones on one plane (0 = no plane
+    // 15..600 mm below the sensor, tilted less than 60 deg, spanning 3 rows) for row 0 at the top / bottom
+    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers_row0_top\":%d,\"inliers_row0_bottom\":%d}",
+         frames, nOk, TOF_ROW0_IS_TOP ? ia : ib, TOF_ROW0_IS_TOP ? ib : ia);
+    return false;
+  }
   FloorModel& best = useB ? b : a;
   floorStore(best);
   emit("{\"floor\":\"fitted\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"row0_top\":%d}",
@@ -2371,17 +2383,22 @@ static void printTof() {
   portENTER_CRITICAL(&g_mux);
   for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
   portEXIT_CRITICAL(&g_mux);
-  Serial.println(F("ToF 8x8 (mm, row 0 first):"));
+  // One line per sensor row (row 0 first, column 0 first), distance in mm and the VL53L5CX target
+  // status of each zone (5 = valid; 6, 9 = valid with lower confidence; others = no usable echo)
   for (int r = 0; r < 8; r++) {
-    for (int c = 0; c < 8; c++) {
-      Serial.print(d[r * 8 + c]);
-      Serial.print((s[r * 8 + c] == 5 || s[r * 8 + c] == 6 || s[r * 8 + c] == 9) ? "  " : "* ");
-    }
-    Serial.println();
+    char ln[200];
+    int o = snprintf(ln, sizeof(ln), "{\"tof_row\":%d,\"mm\":[", r);
+    for (int c = 0; c < 8; c++) o += snprintf(ln + o, sizeof(ln) - o, c ? ",%u" : "%u", d[r * 8 + c]);
+    o += snprintf(ln + o, sizeof(ln) - o, "],\"st\":[");
+    for (int c = 0; c < 8; c++) o += snprintf(ln + o, sizeof(ln) - o, c ? ",%u" : "%u", s[r * 8 + c]);
+    snprintf(ln + o, sizeof(ln) - o, "]}");
+    emit("%s", ln);
   }
-  Serial.println(F("(* = invalid zone)"));
-  emit("{\"floor_model\":\"%s\",\"height_mm\":%.0f,\"row0_top\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
-       fm.fitted ? "fitted" : "fallback", fm.h0, fm.row0Top ? 1 : 0, dbObst.hist[0], dbCliff.hist[0]);
+  emit("{\"floor_model\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"row0_top\":%d,"
+       "\"col0_left\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
+       fm.fitted ? "fitted" : "fallback", fm.h0, asinf(constrain(fm.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
+       asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, cfg.col0Left ? 1 : 0,
+       dbObst.hist[0], dbCliff.hist[0]);
 }
 
 static void cmdScan() {
@@ -3261,8 +3278,33 @@ static void linkEvent(WStype_t type, uint8_t* payload, size_t length) {
   }
 }
 
+// ---- Firmware update over WiFi (ArduinoOTA, "pio run -e lolin32_ota -t upload") ----
+// Runs in the link task. ArduinoOTA.handle() blocks while an image is received; the main loop (other core)
+// stops the robot and reports the progress.
+static volatile bool    g_otaActive = false;
+static volatile uint8_t g_otaPct = 0;
+static volatile int     g_otaErr = -1;                // >= 0: ota_error_t of a failed update
+static bool otaStarted = false;
+
+static void otaTick() {
+  if (!OTA_PASSWORD[0]) return;                       // never accept an update without a password
+  if (!otaStarted) {
+    ArduinoOTA.setHostname(ROBOT_NAME);
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() { g_otaPct = 0; g_otaErr = -1; g_otaActive = true; g_abortReq = true; });  // also ends cal/motorcal
+    ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+      if (total) g_otaPct = (uint8_t)(100UL * done / total);
+    });
+    ArduinoOTA.onError([](ota_error_t e) { g_otaErr = (int)e; g_otaActive = false; });
+    ArduinoOTA.begin();                                // the ESP32 restarts after a successful update
+    otaStarted = true;
+  }
+  ArduinoOTA.handle();
+}
+
 // One round of the link task
 static void linkTick() {
+  if (WiFi.status() == WL_CONNECTED) otaTick();
   if (!wsStarted) {
     if (WiFi.status() != WL_CONNECTED) return;
     ws.begin(SERVER_HOST, SERVER_PORT, "/");
@@ -3436,6 +3478,8 @@ void setup() {
   }
 
   linkBegin();                                        // WiFi + link to the voice assistant (does not wait)
+  if (!OTA_PASSWORD[0])
+    emit("{\"warning\":\"ota_off\",\"note\":\"set OTA_PASSWORD in robofriend_secrets.h to allow updates over WiFi\"}");
 
   setPose(0, 0, 0);
   navAtFromPose();                                    // the robot starts on the homebase
@@ -3448,6 +3492,26 @@ void setup() {
 }
 
 void loop() {
+  // Firmware update over WiFi in progress: robot stopped, no commands until the restart
+  static bool otaWas = false;
+  static uint8_t otaShown = 0;
+  if (g_otaActive) {
+    if (!otaWas) {
+      otaWas = true;
+      otaShown = 0;
+      abortAll("ota");
+      motorsStop();
+      emit("{\"ota\":\"start\",\"note\":\"robot stopped; it restarts when the update is complete\"}");
+    }
+    uint8_t pct = g_otaPct;
+    if (pct >= otaShown + 25) { otaShown = pct - pct % 25; emit("{\"ota\":\"progress\",\"pct\":%u}", otaShown); }
+    delay(5);
+    return;
+  }
+  if (otaWas) {
+    otaWas = false;
+    emit("{\"ota\":\"failed\",\"error\":%d}", g_otaErr);    // 0 auth, 1 begin, 2 connect, 3 receive, 4 end
+  }
   pollSerial();
   processLinkRequests();
   if (controlStep()) {

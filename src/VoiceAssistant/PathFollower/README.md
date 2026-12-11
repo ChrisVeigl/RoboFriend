@@ -189,6 +189,20 @@ Turning edge detection off removes the stairs protection.
 2. Open the serial monitor at 115200 baud and type `help`.
 3. Edit the constants at the top of `main.cpp`: `WHEEL_DIAMETER_MM`, `TICKS_PER_WHEEL_REV`, `ROBOT_HALF_WIDTH_MM`, `TOF_OFFSET_X_MM`.
 
+### Firmware update over WiFi
+
+Once the robot is on the network, new firmware can be sent without a cable:
+
+```
+pio run -e lolin32_ota -t upload                              # finds the robot as pathfollower.local
+pio run -e lolin32_ota -t upload --upload-port 172.22.0.139   # if .local names do not resolve
+```
+
+- The robot accepts updates only with the password `OTA_PASSWORD` from `../common/robofriend_secrets.h`. Without it, updates over WiFi are off (boot warning `ota_off`). `ota_upload.py` passes the password to the upload, so it is never written into `platformio.ini`.
+- The **first** firmware with update support (or one with a new password) must be flashed by USB (`pio run -e lolin32 -t upload`).
+- When an update starts, the robot stops and aborts what it is doing (`{"ota":"start"}`, progress in steps of 25 %). It restarts with the new firmware when the update is complete. Map, settings and calibration stay.
+- The PC must be on the same network. The robot connects back to the PC for the image, so allow Python through the Windows firewall when asked.
+
 ## First start, in this order
 
 1. **`test`**: both wheels forward for 1 s. If a wheel runs backwards, set `MOTOR_L_INVERT` / `MOTOR_R_INVERT`.
@@ -196,7 +210,7 @@ Turning edge detection off removes the stairs protection.
 3. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's speed gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
-6. **`tof`**: shows the 8x8 frame and the active floor model (`fitted` or `fallback`).
+6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll). If `floorcal` fails it says why: frames, valid zones, and the floor inliers for both row orders.
 7. **`scan`**: the robot sweeps ±90° and prints the wall lines it finds. Stand in front of a straight wall: you should get a sharp line with many points. If walls look smeared or no line is found, flip `TOF_COL0_IS_LEFT`.
 
 ### Motor speed curves (`motorcal`)
