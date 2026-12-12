@@ -5,7 +5,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 **Sensors:** wheel encoders, MPU6050 (gyro heading), VL53L5CX (8x8 ToF).
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
 
-> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware has **not** been run on real hardware. Expect to tune the constants at the top of `src/main.cpp`.
+> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware now runs on the Robofriend (motors through the Raspberry Pi and the Teensy): encoders, motor speed tables (`motorcal`), the floor fit of the turned ToF sensor, the gyro heading, firmware updates over WiFi and the hub link were checked on the robot. Driving over the map on the robot is still being tuned; expect to adjust the constants at the top of `src/main.cpp`.
 
 ## What is new in v0.6.1
 

@@ -166,7 +166,8 @@ int main(int argc, char** argv) {
     check(tags && order && pts == 900 && ws.bin.size() == 3 && lx == 4495 && ly == 4345, "path points arrive in 3 binary frames, in order, in centimetres");
   }
   std::string se = lastOf("settings");
-  check(has(se, "\"vCruise\":{\"v\":150,\"mn\":40,\"mx\":400}") && has(se, "\"cliffOn\":{\"v\":1}") && !has(se, "ssid"),
+  char vc[64]; snprintf(vc, sizeof vc, "\"vCruise\":{\"v\":%d,\"mn\":40,\"mx\":400}", (int)DEF_V_CRUISE_MM_S);
+  check(has(se, vc) && has(se, "\"cliffOn\":{\"v\":1}") && !has(se, "ssid"),
         "settings are sent after the welcome (no WiFi settings any more)");
   check(countOf("scan") == 0, "no scan is sent while there is none");
   flush();
@@ -191,10 +192,15 @@ int main(int argc, char** argv) {
       auto i32 = [&](int o) { return (int32_t)(f[o] | (f[o + 1] << 8) | (f[o + 2] << 16) | ((uint32_t)f[o + 3] << 24)); };
       const uint8_t* z = f + TOFREC_HEAD + (3 * 8 + 3) * 7;
       int zx = (int16_t)(z[1] | (z[2] << 8)), zy = (int16_t)(z[3] | (z[4] << 8));
+      // a 1 m echo near the centre, seen with the fallback pitch (+-6 deg for the zone's own angle)
+      int zMin = (int)(1000.0f * cosf((fabsf(TOF_FALLBACK_PITCH_DEG) + 6.0f) * DEG_TO_RAD)) + (int)cfg.tofOffsetX;
+      int zMax = 1010 + (int)cfg.tofOffsetX;
       check(i32(8) == 1234 && i32(12) == -56 && abs(i16(16) - (int)lroundf(0.5f * RAD_TO_DEG * 100)) <= 2 && f[18] == (uint8_t)state,
             "the frame carries the pose and the state");
-      check(z[0] == 5 && zx > 900 + (int)cfg.tofOffsetX && zx < 1010 + (int)cfg.tofOffsetX && abs(zy) < 120 && f[TOFREC_HEAD] == 255 && i16(TOFREC_HEAD + 1) == 0,
+      check(z[0] == 5 && zx > zMin && zx < zMax && abs(zy) < 120 && f[TOFREC_HEAD] == 255 && i16(TOFREC_HEAD + 1) == 0,
             "a valid zone is a point in the robot frame (sensor offset added); zones without a distance are empty");
+      if (z[0] != 5 || zx <= zMin || zx >= zMax || abs(zy) >= 120)
+        printf("   zone status %d at (%d, %d) mm, expected x %d..%d mm\n", z[0], zx, zy, zMin, zMax);
     }
     check(has(lastOf("status"), "\"rec\":1") || (tick(30), has(lastOf("status"), "\"rec\":1")), "status shows that the recording is on");
     cmd("tofrec off"); flush(); g_tofSeq++; tick(3);
@@ -359,10 +365,12 @@ int main(int argc, char** argv) {
     flush();
 
     // stopped on the way: the next goto starts from where the robot stands
-    cmd("goto home"); drive(250);
+    cmd("goto home"); drive((int)((PI / W_MAX + 450.0f / V_CRUISE_MM_S) * 50.0f));   // turn ~180 deg, then ~450 mm (50 ticks/s)
     ws.text("{\"type\":\"stop\"}"); processLinkRequests();
     float sx = pose.x, sy = pose.y;
     check(state == ST_IDLE && navAt < 0 && hyp(sx - 1000, sy - 1000) > 300 && hyp(sx, sy) > 300, "STOP halts the robot between two locations");
+    if (!(state == ST_IDLE && navAt < 0 && hyp(sx - 1000, sy - 1000) > 300 && hyp(sx, sy) > 300))
+      printf("   state %d, navAt %d, stopped at (%.0f, %.0f): %.0f mm from the start, %.0f mm from home\n", (int)state, navAt, sx, sy, hyp(sx - 1000, sy - 1000), hyp(sx, sy));
     tick(5); check(has(lastOf("path"), "\"src\":\"path\""), "a stopped map route is taken off the hub's map"); flush();
     cmd("goto living room");
     check(state == ST_FOLLOW && has(lastEvent(), "\"from\":\"\"") && routeN > 1 && routeN < 20 &&

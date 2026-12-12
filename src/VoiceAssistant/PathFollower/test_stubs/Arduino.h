@@ -15,12 +15,16 @@
 #define INPUT 0
 #define OUTPUT 1
 #define INPUT_PULLUP 5
+#define OUTPUT_OPEN_DRAIN 0x13
 #define HIGH 1
 #define LOW 0
 #define CHANGE 3
 #define F(x) x
-unsigned long millis(); unsigned long micros(); void delay(unsigned long); long random(long);
-void pinMode(uint8_t,uint8_t); void digitalWrite(uint8_t,uint8_t); int digitalPinToInterrupt(int);
+unsigned long millis(); unsigned long micros(); void delay(unsigned long); void delayMicroseconds(unsigned int); long random(long);
+#include <algorithm>
+using std::min; using std::max;                // the ESP32 core provides min/max as templates too
+uint32_t esp_random();
+void pinMode(uint8_t,uint8_t); void digitalWrite(uint8_t,uint8_t); int digitalRead(uint8_t); int digitalPinToInterrupt(int);
 void attachInterruptArg(uint8_t, void(*)(void*), void*, int);
 void ledcSetup(int,int,int); void ledcAttachPin(int,int); void ledcWrite(int,uint32_t);
 struct portMUX_TYPE { int x; };
@@ -29,6 +33,8 @@ struct portMUX_TYPE { int x; };
 #define portEXIT_CRITICAL(m) ((void)(m))
 void xTaskCreatePinnedToCore(void(*)(void*), const char*, int, void*, int, void*, int);
 void vTaskDelay(int);
+typedef void* TaskHandle_t;
+unsigned uxTaskGetStackHighWaterMark(TaskHandle_t);
 struct SerialClass { void begin(int); int availableForWrite(); size_t write(const uint8_t*, size_t); template<class T> void print(T); void println(); template<class T> void println(T); int available(); int peek(); int read(); };
 extern SerialClass Serial;
 #include <string>
