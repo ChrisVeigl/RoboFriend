@@ -747,7 +747,9 @@ def main():
     p = argparse.ArgumentParser(description="Simulated PathFollower robot")
     p.add_argument("--server", default="127.0.0.1", help="computer that runs voice_assistant.py")
     p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--token", default="", help="REMOTE_TOKEN of the assistant")
+    from robofriend.settings import REMOTE_TOKEN  # SERVER_TOKEN of ../common/robofriend_secrets.h
+    p.add_argument("--token", default=REMOTE_TOKEN or "",
+                   help="REMOTE_TOKEN of the assistant (default: SERVER_TOKEN of the secrets file)")
     p.add_argument("--name", default="pathfollower-sim")
     p.add_argument("--nav", default=None, help="folder with an exported nav.txt (and grid.bin) to start with")
     p.add_argument("--speed", type=float, default=1.0, help="time factor, e.g. 5 = five times faster")

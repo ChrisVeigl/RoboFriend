@@ -99,3 +99,57 @@ class Camera:
 
         finally:
             cap.release()
+
+
+class RobotCamera:
+    """
+    Pictures from the real robot's camera (robot_pi.RobotPi, mjpg-streamer)
+    while the robot is online, otherwise from the webcam (Camera or None).
+    Used by the assistant like a Camera.
+    """
+
+    def __init__(self, pi, webcam=None, snapshot_path=None):
+
+        self.pi = pi
+        self.webcam = webcam
+        self.snapshot_path = snapshot_path
+        self.use_robot = True             # False: always the webcam (window)
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def index(self):
+        return self.webcam.index if self.webcam is not None else None
+
+    @property
+    def source(self):
+        """'robot', 'webcam' or None: where the next picture comes from."""
+
+        if self.use_robot and self.pi.online:
+            return "robot"
+        return "webcam" if self.webcam is not None else None
+
+    def describe(self):
+        robot = f"robot camera ({self.pi.host})"
+        webcam = f"webcam {self.webcam.index}" if self.webcam is not None else None
+        return " / ".join(x for x in (robot, webcam) if x) if self.use_robot else (webcam or "-")
+
+    def capture(self):
+
+        if self.source == "robot":
+            data = self.pi.snapshot()
+            if data is not None:
+                print(f"[CAMERA] Picture from the robot: {len(data) / 1024:.0f} KB")
+                if self.snapshot_path:
+                    try:
+                        with open(self.snapshot_path, "wb") as f:
+                            f.write(data)
+                    except OSError as error:
+                        print("[CAMERA] Could not save snapshot:", error)
+                return data
+            print("[CAMERA] The robot camera did not deliver a picture"
+                  + (", taking one with the webcam." if self.webcam is not None else "."))
+
+        return self.webcam.capture() if self.webcam is not None else None

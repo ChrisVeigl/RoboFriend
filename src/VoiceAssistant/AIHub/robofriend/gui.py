@@ -5,7 +5,9 @@ Graphical user interface (Tkinter, part of Python).
             skills, remote devices (changes apply immediately)
     right:  tabs - Conversation (chat, typed input, push-to-talk button),
             Memory (entries with facts, conversations and photos),
-            Robot (robot_tab.py: live map, driving, map upload), Log
+            Robot (robot_tab.py: live map, driving, map upload),
+            Live view (live_tab.py: the real robot's camera, face, ears,
+            sounds; only while its Raspberry Pi answers), Log
 
 The assistant runs its input loop in a background thread and reports what
 happens through Assistant.events; the GUI picks the events up from a queue.
@@ -173,6 +175,10 @@ class AssistantGui:
         if assistant.robot is not None:
             from .robot_tab import RobotTab
             self.robot_tab = RobotTab(self.tabs, self.root, assistant.robot, S.ROBOT_FLOORPLAN_DIR)
+        self.live_tab = None
+        if assistant.pi is not None:
+            from .live_tab import LiveTab
+            self.live_tab = LiveTab(self.tabs, self.root, assistant, assistant.pi, assistant.robot)
         self._build_log_tab()
 
         assistant.events = lambda kind, data: self.events.put((kind, data))
@@ -375,8 +381,13 @@ class AssistantGui:
         # ---- camera and skills ----
         f = self._section(parent, "Camera and skills")
         self.camera_var = tk.BooleanVar(value=a.camera_enabled)
-        cam = ttk.Checkbutton(f, text="Camera" + (f" (webcam {a.camera.index})" if a.camera else
-                                                  " (not available)"),
+        if a.camera is None:
+            cam_text = " (not available)"
+        elif a.camera.index is None:
+            cam_text = " (robot only)"
+        else:
+            cam_text = f" (webcam {a.camera.index})"
+        cam = ttk.Checkbutton(f, text="Camera" + cam_text,
                               variable=self.camera_var,
                               command=lambda: a.set_camera_enabled(self.camera_var.get()))
         cam.grid(row=0, column=0, columnspan=2, sticky="w")
@@ -395,6 +406,26 @@ class AssistantGui:
         self._update_devices_label()
         ttk.Button(f, text="Reload skills.yaml", command=self._reload_skills).grid(
             row=3, column=0, columnspan=2, sticky="w")
+
+        row = 5
+        if a.pi is not None:
+            self.pi_host_var = tk.StringVar(value=a.pi.host)
+            host = ttk.Entry(f, textvariable=self.pi_host_var, width=16)
+            host.bind("<Return>", lambda e: a.pi.set_host(self.pi_host_var.get()))
+            host.bind("<FocusOut>", lambda e: a.pi.set_host(self.pi_host_var.get()))
+            self._row(f, row, "Robot address", host)
+            self.pi_label = ttk.Label(f, text="", foreground="#555")
+            self.pi_label.grid(row=row + 1, column=0, columnspan=2, sticky="w")
+            row += 2
+            if hasattr(a.camera, "use_robot"):
+                self.robot_cam_var = tk.BooleanVar(value=a.camera.use_robot)
+                ttk.Checkbutton(f, text="Pictures from the robot camera (when online)",
+                                variable=self.robot_cam_var,
+                                command=lambda: setattr(a.camera, "use_robot", self.robot_cam_var.get())).grid(
+                    row=row, column=0, columnspan=2, sticky="w")
+                row += 1
+        else:
+            self.pi_label = None
 
         self.drive_var = tk.BooleanVar(value=a.robot_skill is not None and a.robot_skill.enabled)
         dr = ttk.Checkbutton(f, text="Driving by voice (robot)", variable=self.drive_var,
@@ -1393,6 +1424,11 @@ class AssistantGui:
         self.root.after(100, self._poll_events)
 
     def _poll_slow(self):
+
+        if self.pi_label is not None:
+            pi = self.assistant.pi
+            self.pi_label.configure(text=f"Robot (Raspberry Pi): {'online' if pi.online else 'offline'}",
+                                    foreground="#2e7d32" if pi.online else "#777")
 
         if self.clients_list is not None:
             clients = [f"{name} ({role})" for name, role in self.assistant.remote.clients()]

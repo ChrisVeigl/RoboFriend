@@ -12,7 +12,7 @@ def setNeutral():
     faceModule.setEyes(0, 0)
     faceModule.setSmile(20)
     soundModule.playSoundFile('data/mood/neutral.wav')
-    ioWarriorModule.setEarColor(255,255,255)
+    ioWarriorModule.setEarColor255(255,255,255)
 
 def setHappy():
     faceModule.setEyes(9, -47)
@@ -30,10 +30,10 @@ def setSad():
     faceModule.setEyes(-1, -44)
     faceModule.setSmile(-70)
     soundModule.playSoundFile('data/mood/sad.wav')
-    ioWarriorModule.setEarColor(0,0,255)
+    ioWarriorModule.setEarColor255(0,0,255)
 
 def setTired():
     faceModule.setEyes(23, 21)
     faceModule.setSmile(-10)
     soundModule.playSoundFile('data/mood/tired.wav')
-    ioWarriorModule.setEarColor(0,0,0)
+    ioWarriorModule.setEarColor255(0,0,0)

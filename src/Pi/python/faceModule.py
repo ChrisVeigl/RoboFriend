@@ -40,6 +40,12 @@ def decreaseSmile():
     smilePercent = utils.restrictRange(smilePercent - 10, -100, 100)
     drawFace()
 
+# eyes and mouth at once (one redraw)
+def setFace(xPercent, yPercent, smile):
+    global smilePercent
+    smilePercent = utils.restrictRange(smile, -100, 100)
+    setEyes(xPercent, yPercent)
+
 def setEyes(xPercent, yPercent):
     global eyex, eyey
     if xPercent < -100:

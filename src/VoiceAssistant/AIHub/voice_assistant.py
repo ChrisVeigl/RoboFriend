@@ -6,6 +6,7 @@ Robofriend voice assistant - start script.
     python voice_assistant.py --remote        + ESP32 push-to-talk devices
     python voice_assistant.py --remote-only   only remote devices
     python voice_assistant.py --no-robot      do not accept the PathFollower robot
+    python voice_assistant.py --pi-host IP    the robot's Raspberry Pi (face, ears, sounds, live camera)
     python voice_assistant.py --text          type instead of speaking
     python voice_assistant.py --no-gui        console only, no window
 
@@ -51,6 +52,10 @@ def parse_args():
                    help="no local microphone, only remote devices (implies --remote)")
     p.add_argument("--no-robot", action="store_true",
                    help="do not accept the PathFollower robot (it uses the remote port)")
+    p.add_argument("--pi-host", default=None,
+                   help=f"address of the robot's Raspberry Pi (default {S.ROBOT_PI_HOST})")
+    p.add_argument("--no-robot-pi", action="store_true",
+                   help="do not use the robot's Raspberry Pi (face, ears, sounds, live camera)")
 
     return p.parse_args()
 
@@ -130,6 +135,17 @@ def main():
     memory = MemoryStore(S.MEMORY_DIR)
     skills = None if args.no_skills else SkillManager(S.SKILLS_FILE)
 
+    # ---- the robot's Raspberry Pi (face, ears, sounds, live camera) ----
+    pi = None
+
+    if S.ROBOT_PI_ENABLED and not args.no_robot_pi:
+
+        from robofriend.robot_pi import RobotPi
+
+        pi = RobotPi(args.pi_host or S.ROBOT_PI_HOST, S.ROBOT_PI_API_PORT, S.ROBOT_PI_STREAM_PORT)
+        pi.mood = personality.mood
+        pi.start()
+
     # ---- camera ----
     camera = None
 
@@ -150,6 +166,10 @@ def main():
             print("[CAMERA] WARNING: test picture failed. Try --list-cams and --cam N.")
         else:
             print("[CAMERA] Webcam OK.")
+
+    if pi is not None and S.ROBOT_PI_CAMERA and S.CAMERA_ENABLED and not args.no_camera:
+        from robofriend.camera import RobotCamera
+        camera = RobotCamera(pi, camera, S.CAMERA_SAVE_SNAPSHOT)
 
     # ---- remote devices and the robot (one WebSocket server) ----
     remote = None
@@ -197,7 +217,7 @@ def main():
         robot_skill = RobotSkill(robot, S.ROBOT_FLOORPLAN_DIR, S.ROBOT_SKILL_MOODS)
 
     assistant = Assistant(brain, personality, memory, skills, tts, stt, camera, remote,
-                          mute=args.mute, robot=robot, robot_skill=robot_skill)
+                          mute=args.mute, robot=robot, robot_skill=robot_skill, pi=pi)
 
     use_gui = S.GUI_ENABLED and not args.no_gui
     vad = args.vad or not S.PUSH_TO_TALK
@@ -220,7 +240,10 @@ def main():
     print("Mood:    ", personality.mood)
     print("Memory:  ", f"{len(memory.entries)} entries in {S.MEMORY_DIR}")
     print("Skills:  ", ", ".join(skills.devices) if skills else "disabled")
-    print("Camera:  ", f"webcam {camera.index} (on request)" if camera else "disabled")
+    print("Camera:  ", (camera.describe() if hasattr(camera, "describe") else f"webcam {camera.index}")
+          + " (on request)" if camera else "disabled")
+    print("Robot Pi:", f"http://{pi.host}:{S.ROBOT_PI_API_PORT} (face, ears, sounds, live view)"
+          if pi else "disabled")
     print("Remote:  ", f"port {args.remote_port}, local playback: {S.REMOTE_LOCAL_PLAYBACK}"
           if remote_enabled else "disabled")
     print("Robot:   ", (f"waiting for the PathFollower on port {args.remote_port}"

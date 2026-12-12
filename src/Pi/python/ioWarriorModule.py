@@ -7,6 +7,8 @@ import random
 runFlag = False
 RandomThread = None
 refreshIntervalMs = 300
+CAMERA_MIN = 10
+CAMERA_MAX = 150
 cameraPos = 140
 earColorR = 0
 earColorG = 10
@@ -24,9 +26,11 @@ def sendToIOWarrior(earColorR, earColorG, earColorB, cameraPos = None):
     os.system(cmd)
 
 def changeCameraPos(diff):
+    # a step past the end goes to the end (it used to be ignored, so "look up" did nothing near the top)
     global earColorR, earColorG, earColorB, cameraPos
-    if 10 <= cameraPos + diff <= 150:
-        cameraPos = cameraPos + diff
+    newPos = max(CAMERA_MIN, min(CAMERA_MAX, cameraPos + diff))
+    if newPos != cameraPos:
+        cameraPos = newPos
         sendToIOWarrior(earColorR, earColorG, earColorB, cameraPos)
 
 def setEarColor(r, g, b):
@@ -37,11 +41,15 @@ def setEarColor(r, g, b):
     earColorB = b
     sendToIOWarrior(r, g, b)
 
+def setEarColor255(r, g, b):
+    # 0..255 per colour (the LEDs take 0..15)
+    setEarColor(r * 15 / 255.0, g * 15 / 255.0, b * 15 / 255.0)
+
 def setEarColorSeries(seriesRGB, repeatNum=1, waitTimeMs=500):
     global earColorR, earColorG, earColorB
     for x in range(repeatNum):
         for rgb in seriesRGB:
-            setEarColor(rgb[0], rgb[1], rgb[2])
+            setEarColor255(rgb[0], rgb[1], rgb[2])
             time.sleep(waitTimeMs / 1000.0)
 
 def startRandomEarColor():

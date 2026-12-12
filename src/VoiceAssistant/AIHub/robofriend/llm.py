@@ -219,12 +219,13 @@ class Brain:
             actions=actions,
         )
 
-    def ask(self, text, lang, speaker=None, image=None, reference_photos=None):
+    def ask(self, text, lang, speaker=None, image=None, reference_photos=None, note=None):
         """
         One user message -> Answer (user tone, actions, reply), or None on error.
         image: live JPEG from the camera. reference_photos: [(name, jpeg)] of
         known persons, sent along for "who is this?" questions.
-        Pictures are not kept in the history.
+        note: a system note added to this message only (e.g. "you just tilted your camera up").
+        Pictures and notes are not kept in the history.
         """
 
         language = self._language(lang)
@@ -245,6 +246,9 @@ class Brain:
                         "is clearly in picture 1, say who it is and send a set_speaker action. "
                         "If you are not sure, say so. "
                         f"Answer in {language}.)")
+
+        if note:                                  # what the assistant did already (e.g. tilted the camera)
+            hint = f"{note}\n{hint}"
 
         user_message = {"role": "user", "content": f"{text}\n\n{hint}"}
         if images:

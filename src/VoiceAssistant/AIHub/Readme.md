@@ -66,13 +66,15 @@ src\VoiceAssistant\AIHub\
 │   ├── inputs.py             push-to-talk, voice detection, remote-only and text loops
 │   ├── stt.py / tts.py       speech recognition / speech output
 │   ├── audio_effects.py      robot voice effect
-│   ├── camera.py             webcam
+│   ├── camera.py             webcam, or the robot's camera while the robot is online
 │   ├── remote_audio.py       WebSocket server for remote devices and the robot
 │   ├── robot_link.py         link to the PathFollower robot (status, commands, map upload)
 │   ├── robot_map.py          floor plan and exported navigation files of the robot
 │   ├── robot_tab.py          Robot tab of the window: live map, driving, upload, settings
 │   ├── robot_skill.py        driving by voice ("go to the kitchen")
 │   ├── robot_recording.py    recordings of the robot's distance sensor
+│   ├── robot_pi.py           the robot's Raspberry Pi: face, ears, sounds, camera tilt, live camera
+│   ├── live_tab.py           Live view tab of the window: robot camera, mood, ears, sounds, driving
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
@@ -83,6 +85,7 @@ src\VoiceAssistant\AIHub\
 ├── robot_link_test.py        test of the robot link against the simulated robot
 ├── robot_skill_test.py       test of driving by voice against the simulated robot
 ├── robot_recording_test.py   test of the sensor recording against the simulated robot
+├── robot_pi_test.py          test of face, ears, sounds, look up/down and Live view against a fake Pi
 ├── requirements.txt
 ├── venv\                     Python virtual environment (created below, not in git)
 ├── voices\                   Piper voice files (downloaded, not in git)
@@ -248,7 +251,7 @@ python voice_assistant.py --mic 1
 
 Omit `--mic` to use the Windows default input device.
 
-A window opens (section 4.7). Wait for `Microphone ready.` in its Log tab or the console, then **hold the "Hold to talk" button, or SPACE while the window has the focus, while speaking**, and release it when you are done. Close the window (or press **Ctrl+C** in the console) to quit; the open conversation is then saved to memory.
+A window opens (section 4.8). Wait for `Microphone ready.` in its Log tab or the console, then **hold the "Hold to talk" button, or SPACE while the window has the focus, while speaking**, and release it when you are done. Close the window (or press **Ctrl+C** in the console) to quit; the open conversation is then saved to memory.
 
 With `--no-gui` the assistant runs in the console only, as before: hold SPACE anywhere while speaking.
 
@@ -271,6 +274,8 @@ Command line options:
 | `--remote-only` | Remote devices only, no local microphone |
 | `--remote-port N` | WebSocket port (default `REMOTE_PORT`, 8765) |
 | `--no-robot` | Do not accept the PathFollower robot (section 4.5) |
+| `--pi-host IP` | Address of the robot's Raspberry Pi (default `ROBOT_PI_HOST` of `../common/robofriend_secrets.h`, section 4.6) |
+| `--no-robot-pi` | Do not use the robot's Raspberry Pi (face, ears, sounds, live camera) |
 
 Example session:
 
@@ -300,6 +305,7 @@ When the transcribed question contains one of the phrases in `CAMERA_TRIGGERS` o
 - If the camera fails, the robot says so (`CAMERA_ERROR_MESSAGES`) instead of guessing.
 - Phrases in `CAMERA_MEMORY_TRIGGERS` ("remember me", "remember this place") and `RECOGNITION_TRIGGERS` ("who is this?", "do you know me?") also take a picture, see section 5.
 - At startup a test picture is taken. If it fails you get a warning; try `--list-cams` and `--cam N`.
+- While the real robot is online (section 4.6), the picture comes from the **robot's camera** instead of the webcam (`ROBOT_PI_CAMERA`; switch in the window: *Camera and skills → Pictures from the robot camera*). If the robot does not deliver a picture, the webcam is used.
 
 ### 4.4 Remote devices (ESP32-S3-BOX, listeners)
 
@@ -333,7 +339,7 @@ The protocol is described in `robofriend/remote_audio.py` and in the S3BoxPTT Re
 The driving robot (`../PathFollower`) connects to the same WebSocket server as the remote audio devices and reports its position, events, route and scans. The assistant sends it commands, movement keys, settings and the map drawn in the floor-plan editor.
 
 - The robot is accepted **by default**, also without `--remote`. The server then listens on port 8765 for the robot only; audio devices still need `--remote`. `--no-robot` or `ROBOT_ENABLED = False` switches it off.
-- The robot gets the address of this computer, the port and the token from `../common/robofriend_secrets.h`, the same file the push-to-talk firmware uses. Set `REMOTE_TOKEN` if other people use your network: without it, any device there can connect as the robot.
+- The robot gets the address of this computer, the port and the token from `../common/robofriend_secrets.h`, the same file the push-to-talk firmware uses. The assistant reads its token (`SERVER_TOKEN`) from there too, so it is set in one place. Set one if other people use your network: without it, any device there can connect as the robot.
 - A connected robot appears in the "Remote devices" list of the window as `pathfollower (robot)` and in the log as `[REMOTE] pathfollower connected as robot`.
 - The floor plan and the map come from `ROBOT_FLOORPLAN_DIR` (default `../PathFollower/floorplan`): the picture `floorplan_map.png`, and `nav/nav.txt` and `nav/grid.bin` as exported by the navigation editor there.
 - The link itself is in `robofriend/robot_link.py`; its docstring lists all messages.
@@ -416,7 +422,30 @@ python robot_sim.py --server <PC-IP> --nav ..\PathFollower\floorplan\nav --speed
 python robot_link_test.py
 ```
 
-### 4.6 Desktop shortcut
+### 4.6 The real robot: face, ears, sounds and live camera
+
+The robot's Raspberry Pi (`src/Pi/robofriend.py`) has a small web server (port 8765) for its face on the screen, the LED ears, sounds and the camera tilt servo, and mjpg-streamer sends its camera picture (port 8080). The assistant talks to it over HTTP; set its address as `ROBOT_PI_HOST` in `../common/robofriend_secrets.h` (next to the WiFi and token settings), with `--pi-host`, or in the window (*Camera and skills → Robot address*). It asks the Pi for its status every 2 seconds; the robot counts as **online** while it answers. Nothing changes while it is offline. It needs the Pi software from this branch (endpoints `/face/set/...` and `/sound/play/data/...`).
+
+While the robot is online:
+
+- **Mood.** The robot's face and ear colour follow the assistant's mood: grumpy = angry face, red ears; neutral = neutral face, cyan ears; happy = smiling face, orange ears (`ROBOT_PI_MOODS`). When the robot comes online it shows the current mood.
+- **Sounds** (`ROBOT_PI_SOUNDS`, files below `src/Pi/data`):
+  - a kind message while the robot is happy (or makes it happy): a giggle (`mood/happy.wav`);
+  - a rude message while it is grumpy (or makes it grumpy): a burp or a fart (`random/burp.wav`, `random/fart.wav`);
+  - the PathFollower stops in front of an obstacle (its events `waiting`, `manual_blocked`, ...; not at edges): the horn (`random/horn.wav`), at most once in `ROBOT_PI_OBSTACLE_SOUND_SECONDS`.
+  
+  A mood set by hand in the window plays the giggle or burp too.
+- **"Look up" / "look down"** (also "tilt your camera up", "lower your head", "schau nach oben", "guck runter", ...: `ROBOT_LOOK_UP_PATTERNS`, `ROBOT_LOOK_DOWN_PATTERNS`) tilt the camera by `ROBOT_PI_TILT_STEP` before the language model is asked; the model is told that the camera moved (or that it is already at the end) and confirms it in its own words. "Look up the weather" is not a tilt. "Look down and tell me what you see" tilts first, then takes the picture.
+- **Camera pictures** for questions come from the robot (section 4.3).
+- The window has a **Live view tab** (section 4.8).
+
+`robot_pi_test.py` tests all of this against a fake Pi (web server and MJPEG stream in the script), without hardware, speech models or Ollama; the Live view tab is tried when a display is available:
+
+```powershell
+python robot_pi_test.py
+```
+
+### 4.7 Desktop shortcut
 
 Create a shortcut (right-click Desktop → New → Shortcut) with this target, replacing the path:
 
@@ -426,7 +455,7 @@ powershell.exe -NoExit -ExecutionPolicy Bypass -Command "Set-Location 'D:\work\G
 
 Set **Start in** to the same folder.
 
-### 4.7 The window
+### 4.8 The window
 
 The status bar on top shows what the assistant is doing (ready, listening, thinking, speaking), its mood and who it is talking to.
 
@@ -438,7 +467,7 @@ The status bar on top shows what the assistant is doing (ready, listening, think
 | Speaker | Who the robot is talking to: set a name or switch to "unknown" |
 | Language model | Model, temperature, maximum answer length, history length, pause until a new conversation starts |
 | Speech | Input mode and microphone, recognition language (auto / en / de), language of typed messages, robot voice preset, mute, VAD voice level |
-| Camera and skills | Switch the camera, the skills and driving by voice on and off, device list, *Reload skills.yaml* |
+| Camera and skills | Switch the camera, the skills and driving by voice on and off, device list, *Reload skills.yaml*; the robot's address and whether it is online, pictures from the robot camera on/off (section 4.6) |
 | Remote devices | Port, where replies are played on the PC, connected devices |
 
 **Conversation tab.** Your messages are green, the robot's replies are shown in the colour of its mood (cyan = grumpy, blue = neutral, pink = happy). Mood changes, actions (memory, skills) and camera pictures appear in between. The view scrolls with the conversation unless you have scrolled up to read older messages. At the bottom: the *Hold to talk* button and a text field for typed messages (also with a microphone).
@@ -452,6 +481,8 @@ The status bar on top shows what the assistant is doing (ready, listening, think
 *Open folder* opens `memory/`. *Purge all...* (red): after a confirmation it deletes all memory entries, all stored photos, the last camera snapshot and the current conversation history, and resets the mood. The open conversation is discarded, not summarized. Optionally the conversation view is cleared too.
 
 **Robot tab.** The PathFollower robot on the floor plan; see section 4.5. It is missing when the assistant was started with `--no-robot`.
+
+**Live view tab.** Only there while the real robot is online (section 4.6). The robot's live camera picture (the stream runs only while the tab is shown) with *Look up* / *Look down*; the mood (sets the assistant's mood, so face, ears and answers agree), the ear colour (*Choose...*, *Mood colour* goes back), sounds (horn, giggle, burp / fart, and every file in the Pi's `data/random`), driving by hand (hold a button, or click the picture and use the arrow keys; Esc stops), STOP, battery and IR sensors. Driving goes through the PathFollower while it is connected (it stops in front of obstacles), otherwise straight to the Teensy through the Pi.
 
 **Log tab.** Everything the assistant prints to the console (requests, timings, mood ratings, REST calls). The shell opens in the project folder with the venv active and stays open. To start the assistant right away, append `; python voice_assistant.py` to the command.
 
@@ -611,7 +642,7 @@ Disable the demo skill (`enabled: false`) when you switch. Note that Home Assist
 
 Technical settings are in `robofriend/settings.py`, the character in `config/personality.yaml` (section 6), the skills in `config/skills.yaml` (section 7).
 
-Most of the values below can also be changed in the window while the assistant runs (section 4.7). `GUI_ENABLED` (default `True`) decides whether the window opens; `--no-gui` overrides it.
+Most of the values below can also be changed in the window while the assistant runs (section 4.8). `GUI_ENABLED` (default `True`) decides whether the window opens; `--no-gui` overrides it.
 
 **Language model and speech recognition**
 
@@ -673,12 +704,18 @@ Most of the values below can also be changed in the window while the assistant r
 | `REMOTE_ENABLED` | `True` = always start the server (same as `--remote`) |
 | `REMOTE_HOST`, `REMOTE_PORT` | Network interface and port, default all interfaces, 8765 |
 | `REMOTE_SAMPLE_RATE` | Audio format on the network: 16-bit mono PCM at 16000 Hz. Must match the ESP32 firmware |
-| `REMOTE_TOKEN` | Optional shared secret that devices and the robot must send (`SERVER_TOKEN` in `../common/robofriend_secrets.h`) |
+| `REMOTE_TOKEN` | Optional shared secret that devices and the robot must send; taken from `SERVER_TOKEN` in `../common/robofriend_secrets.h` if that file exists |
 | `ROBOT_ENABLED` | `True` (default) = accept the PathFollower robot on the remote port, also without `--remote`. `--no-robot` switches it off |
 | `ROBOT_FLOORPLAN_DIR` | Folder with the robot's floor plan and navigation project (`../PathFollower/floorplan`) |
 | `ROBOT_SKILL_ENABLED` | `True` (default) = driving by voice, see section 4.5 |
 | `ROBOT_SKILL_MOODS` | Moods in which the robot is willing to drive (`["neutral", "happy"]`); `None` = always |
 | `ROBOT_MESSAGES` | What the robot says by itself during a drive started by voice (arrived, blocked, edge, stuck, lost, failed), per language |
+| `ROBOT_PI_ENABLED`, `ROBOT_PI_HOST` | Use the robot's Raspberry Pi (section 4.6) and its address (taken from `ROBOT_PI_HOST` in `../common/robofriend_secrets.h` if set there); `--no-robot-pi`, `--pi-host` |
+| `ROBOT_PI_API_PORT`, `ROBOT_PI_STREAM_PORT` | Its web server (8765) and mjpg-streamer (8080) |
+| `ROBOT_PI_CAMERA` | `True` = pictures for questions from the robot's camera while it is online |
+| `ROBOT_PI_MOODS` | Face (eyes x, y, mouth) and ear colour (r, g, b) per mood |
+| `ROBOT_PI_SOUNDS`, `ROBOT_PI_OBSTACLE_SOUND_SECONDS` | Sounds for obstacle, happy and grumpy (paths below `src/Pi/data`); time between two horns |
+| `ROBOT_PI_TILT_STEP`, `ROBOT_LOOK_UP_PATTERNS`, `ROBOT_LOOK_DOWN_PATTERNS` | Camera tilt per "look up" / "look down" and the phrases for it |
 | `REMOTE_LOCAL_PLAYBACK` | Where replies are played on the PC: `"local_input"` (only replies to the local microphone, default), `"always"` or `"never"` |
 | `REMOTE_AUDIO_LEAD_SECONDS` | Reply audio is streamed at real-time pace, at most this far ahead |
 

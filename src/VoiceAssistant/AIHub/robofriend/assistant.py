@@ -41,7 +41,7 @@ class Assistant:
 
     def __init__(self, brain, personality, memory, skills, tts, stt=None, camera=None,
                  remote=None, mute=False, local_playback=S.REMOTE_LOCAL_PLAYBACK, robot=None,
-                 robot_skill=None):
+                 robot_skill=None, pi=None):
 
         self.brain = brain
         self.personality = personality
@@ -53,6 +53,9 @@ class Assistant:
         self.remote = remote
         self.robot = robot                  # robot_link.RobotLink or None
         self.robot_skill = robot_skill      # robot_skill.RobotSkill or None: driving by voice
+        self.pi = pi                        # robot_pi.RobotPi or None: face, ears, sounds, camera tilt
+        self._obstacle_seq = robot.last_event_seq() if robot is not None else -1
+        self._horn_time = 0.0
         brain.robot_skill = robot_skill
         self.mute = mute
         self.local_playback = local_playback
@@ -75,6 +78,9 @@ class Assistant:
 
         if remote is not None:
             remote.mood = personality.mood
+
+        if pi is not None:
+            pi.show_mood(personality.mood)
 
     # --------------------------------------------------------
     # Events for observers (GUI)
@@ -329,6 +335,8 @@ class Assistant:
                     finally:
                         self._end()
 
+        self._obstacle_horn()
+
         if (self.brain.history or self.speaker or self.personality.mood != self.personality.initial_mood) \
                 and time.time() - self.last_activity > S.CONVERSATION_TIMEOUT_SECONDS:
             with self.lock:
@@ -409,7 +417,72 @@ class Assistant:
         if self.remote is not None:
             self.remote.broadcast_mood(self.personality.mood)
 
+        if self.pi is not None:
+            self.pi.show_mood(self.personality.mood)
+            if reason == "manual":                       # set in the window: the robot reacts too
+                self._mood_sound({"happy": "kind", "grumpy": "rude"}.get(self.personality.mood))
+
         self.emit("mood", old=old, mood=self.personality.mood, reason=reason)
+
+    # --------------------------------------------------------
+    # The real robot (Raspberry Pi): sounds and camera tilt
+    # --------------------------------------------------------
+
+    def _mood_sound(self, tone):
+        """Giggle at a kind message while happy, burp or fart at a rude one while grumpy."""
+
+        if self.pi is None:
+            return
+        mood = self.personality.mood
+        if mood == "happy" and tone == "kind":
+            self.pi.play_event("happy")
+        elif mood == "grumpy" and tone == "rude":
+            self.pi.play_event("grumpy")
+
+    def _obstacle_horn(self):
+        """Horn when the PathFollower stops in front of an obstacle (its events)."""
+
+        if self.robot is None:
+            return
+        events = self.robot.events_after(self._obstacle_seq)
+        if not events:
+            return
+        self._obstacle_seq = events[-1][0]
+        if self.pi is None:
+            return
+        for _, data, _ in events:
+            if data is None:
+                continue
+            event = str(data.get("event", ""))
+            if (event == "waiting" or event.endswith("_blocked")) and data.get("reason") != "cliff" \
+                    and time.monotonic() - self._horn_time > S.ROBOT_PI_OBSTACLE_SOUND_SECONDS:
+                self._horn_time = time.monotonic()
+                self.pi.play_event("obstacle")
+
+    def look(self, direction):
+        """
+        Tilt the robot's camera: direction "up" or "down".
+        Returns (moved, note for the language model about what happened).
+        """
+
+        if self.pi is None or not self.pi.online:
+            return False, f"(System note: the user asked you to look {direction}, but your camera head " \
+                   "is not connected, so you could not move it. Say so briefly.)"
+
+        step = abs(S.ROBOT_PI_TILT_STEP) * (1 if direction == "up" else -1)
+        sent, old, new = self.pi.tilt(step)
+        if not sent:
+            return False, f"(System note: you could not tilt your camera {direction}, the robot did not take " \
+                   "the command.)"
+        if old is not None and old == new:
+            print(f"[ROBOT PI] Camera already all the way {direction}.")
+            self.emit("action", text=f"Camera already all the way {direction}")
+            return False, f"(System note: the user asked you to look {direction}, but your camera is already " \
+                   f"tilted all the way {direction}. Say so briefly.)"
+        print(f"[ROBOT PI] Camera tilted {direction}: {old} -> {new}")
+        self.emit("action", text=f"Camera tilted {direction}")
+        return True, f"(System note: you have just tilted your camera {direction}, as the user asked. " \
+               "Confirm it briefly.)"
 
     # --------------------------------------------------------
     # One message
@@ -442,6 +515,16 @@ class Assistant:
         self.last_activity = time.time()
         self.emit("user", text=text, lang=lang, source=source, speaker=self.speaker)
 
+        # ---- camera tilt ("look up", "look down") --------------------
+        moved, note = False, None
+        if self.pi is not None:
+            if matches_pattern(text, S.ROBOT_LOOK_UP_PATTERNS):
+                moved, note = self.look("up")
+            elif matches_pattern(text, S.ROBOT_LOOK_DOWN_PATTERNS):
+                moved, note = self.look("down")
+            if moved and self.camera_enabled:
+                time.sleep(0.8)                         # a picture asked for now must show the new view
+
         # ---- camera -------------------------------------------------
         look = (contains_phrase(text, S.CAMERA_TRIGGERS)
                 or matches_pattern(text, S.CAMERA_TRIGGER_PATTERNS))
@@ -470,7 +553,7 @@ class Assistant:
         # ---- language model -----------------------------------------
         print("\n[Thinking...]")
 
-        answer = self.brain.ask(text, lang, self.speaker, image, reference_photos)
+        answer = self.brain.ask(text, lang, self.speaker, image, reference_photos, note=note)
 
         if answer is None:
             return
@@ -481,6 +564,7 @@ class Assistant:
               f"phrases: {self.personality.phrase_tone(text) or 'mixed'})")
         self.emit("tone", tone=tone)
         self._set_mood(tone)
+        self._mood_sound(tone)
 
         # ---- actions ------------------------------------------------
         results = self._run_actions(answer.actions, image, memorize, lang, reply_to)

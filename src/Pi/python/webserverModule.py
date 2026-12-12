@@ -84,6 +84,12 @@ def moveEyesXY(xPercent, yPercent):
     faceModule.setEyes(int(xPercent), int(yPercent))
     return getResponse("OK")
 
+@app.route('/face/set/<xPercent>/<yPercent>/<smilePercent>', methods=['POST'])
+def setFace(xPercent, yPercent, smilePercent):
+    # eyes -100..100 (x: left..right, y: up..down), smile -100 (sad) .. 100 (happy); used by the AI hub
+    faceModule.setFace(int(xPercent), int(yPercent), int(smilePercent))
+    return getResponse("OK")
+
 @app.route('/mouth/smile/<action>', methods=['POST'])
 def changeSmile(action):
     methods = {'increase': faceModule.increaseSmile,
@@ -148,11 +154,27 @@ def moveStop():
 
 @app.route('/get/status', methods=['GET'])
 def getStatus():
-    return getResponse(json.dumps(statusModule.getStatus()))
+    status = dict(statusModule.getStatus())
+    status['cameraPos'] = ioWarriorModule.cameraPos          # 10 .. 150
+    status['cameraMin'] = ioWarriorModule.CAMERA_MIN
+    status['cameraMax'] = ioWarriorModule.CAMERA_MAX
+    status['earColor'] = [ioWarriorModule.earColorR, ioWarriorModule.earColorG, ioWarriorModule.earColorB]  # 0 .. 15
+    return getResponse(json.dumps(status))
 
 @app.route('/sound/play/file/<filename>', methods=['POST'])
 def playSound(filename):
     soundModule.playSoundFile('data/random/' + filename)
+    return getResponse("OK")
+
+@app.route('/sound/play/data/<path:relPath>', methods=['POST'])
+def playDataSound(relPath):
+    # any .wav below data/, e.g. mood/happy.wav or random/horn.wav (used by the AI hub)
+    parts = relPath.replace('\\', '/').split('/')
+    if '..' in parts or relPath.startswith('/') or not relPath.lower().endswith('.wav'):
+        return getResponse("BAD PATH")
+    if not os.path.isfile('data/' + relPath):
+        return getResponse("NOT FOUND")
+    soundModule.playSoundFile('data/' + relPath)
     return getResponse("OK")
 
 @app.route('/sound/play/random', methods=['POST'])

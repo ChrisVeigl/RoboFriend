@@ -32,3 +32,14 @@ The PathFollower module navigates the robot through the rooms. It does not drive
 - `logDriveCommands = True` in `pathFollowerModule.py` prints every command passed on to the Teensy.
 
 `test_pathfollower_bridge.py` tests the bridge without hardware (Linux, Python 3 with pyserial): `python3 test_pathfollower_bridge.py`
+
+## AI hub (voice assistant)
+
+The AI hub (`../VoiceAssistant/AIHub`, section 4.6 of its Readme) uses the web server and the camera stream: it shows its mood on the face and ears, plays sounds, tilts the camera ("look up" / "look down"), shows the live camera in its Live view tab and takes pictures for questions from `http://<pi>:8080/?action=snapshot`. Endpoints added for it:
+
+- `POST /face/set/<eyeX>/<eyeY>/<smile>`: eyes -100..100, mouth -100 (sad) .. 100 (happy), drawn at once
+- `POST /sound/play/data/<path>`: any `.wav` below `data/`, e.g. `mood/happy.wav` (paths with `..` are refused)
+- `GET /get/status` also holds `cameraPos` (`cameraMin` .. `cameraMax`, 10..150) and `earColor` (0..15 per LED)
+
+A camera step past the end of the servo range now goes to the end (it used to be ignored). The mood buttons of the web page (`/mood/set/...`) scale their ear colours to the LEDs' 0..15 range (they sent 0..255 before).
+

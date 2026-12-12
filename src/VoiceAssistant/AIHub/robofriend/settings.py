@@ -7,12 +7,35 @@ so the assistant can be started from any folder.
 """
 
 import os
+import re
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _path(*parts):
     return os.path.join(BASE_DIR, *parts)
+
+
+# Addresses and credentials shared with the ESP32 firmwares. If the file
+# exists, its SERVER_TOKEN and ROBOT_PI_HOST are used below.
+SECRETS_FILE = os.path.normpath(_path("..", "common", "robofriend_secrets.h"))
+
+
+def _read_secrets(path):
+    """String #defines of a C header: {"NAME": "value"}; {} without the file."""
+    defs = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r'\s*#define\s+(\w+)\s+"([^"]*)"', line)
+                if m:
+                    defs[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return defs
+
+
+SECRETS = _read_secrets(SECRETS_FILE)
 
 
 # ============================================================
@@ -256,10 +279,12 @@ REMOTE_PORT = 8765                # --remote-port N
 # 16 bit mono PCM in both directions; must match the ESP32 firmware.
 REMOTE_SAMPLE_RATE = 16000
 
-# Optional shared secret (SERVER_TOKEN in ../common/robofriend_secrets.h).
+# Optional shared secret that devices and the robot must send. Set it as
+# SERVER_TOKEN in ../common/robofriend_secrets.h (the firmwares read it
+# there too); the value here is used only without that file or define.
 # Set one if other people use your network: without it, any device there
 # can connect as a push-to-talk device or as the robot.
-REMOTE_TOKEN = None
+REMOTE_TOKEN = SECRETS.get("SERVER_TOKEN", "") or None
 
 # Local speaker playback: "local_input" (only replies to the local
 # microphone), "always" or "never".
@@ -305,3 +330,68 @@ ROBOT_MESSAGES = {
     "failed":  {"en": "I had to stop. I did not get to {name}.",
                 "de": "Ich musste anhalten. Ich bin nicht bei {name} angekommen."},
 }
+
+
+# ============================================================
+# ROBOT (Raspberry Pi: face, ears, sounds, camera)
+# ============================================================
+
+# The real robot's Raspberry Pi (src/Pi/robofriend.py): its web server
+# shows the mood on the robot's face and ears, plays sounds and tilts the
+# camera; mjpg-streamer sends the live camera picture. While the Pi
+# answers, the window has a "Live view" tab and pictures for questions
+# are taken with the robot's camera instead of the webcam.
+# --no-robot-pi switches it off, --pi-host sets another address (also in
+# the window: Camera and skills -> Robot address).
+ROBOT_PI_ENABLED = True
+# IP address or host name of the Pi: ROBOT_PI_HOST in
+# ../common/robofriend_secrets.h, else the value here.
+ROBOT_PI_HOST = SECRETS.get("ROBOT_PI_HOST") or "192.168.1.137"
+ROBOT_PI_API_PORT = 8765          # Flask (webserverModule.py)
+ROBOT_PI_STREAM_PORT = 8080       # mjpg-streamer (start_robofriend.sh)
+
+# True = camera pictures for questions come from the robot while it is
+# online (the webcam is used when it is not).
+ROBOT_PI_CAMERA = True
+
+# Face (eyes x, eyes y: -100..100, mouth -100 sad .. 100 happy) and ear
+# colour (r, g, b: 0..255) for each mood.
+ROBOT_PI_MOODS = {
+    "grumpy":  {"face": (-46, -40, -10), "ears": (255, 0, 0)},      # red
+    "neutral": {"face": (0, 0, 20),      "ears": (0, 255, 255)},    # cyan
+    "happy":   {"face": (9, -47, 80),    "ears": (255, 110, 0)},    # orange
+}
+
+# Sounds played on the robot (paths below src/Pi/data; one is picked at
+# random). Empty list = no sound.
+#   obstacle: the PathFollower stops in front of an obstacle
+#   happy:    a kind message while the robot is happy (giggle)
+#   grumpy:   a rude message while the robot is grumpy
+ROBOT_PI_SOUNDS = {
+    "obstacle": ["random/horn.wav"],
+    "happy":    ["mood/happy.wav"],
+    "grumpy":   ["random/burp.wav", "random/fart.wav"],
+}
+
+# At most one obstacle horn in this many seconds.
+ROBOT_PI_OBSTACLE_SOUND_SECONDS = 8
+
+# "look up" / "look down": servo steps per command (range 10..150, + = up).
+ROBOT_PI_TILT_STEP = 30
+
+# Phrases that tilt the camera (regular expressions on the lower-case text
+# without punctuation). "look up the weather" is not a tilt.
+ROBOT_LOOK_UP_PATTERNS = [
+    r"\blook(ing)? up(wards?)?\b(?! (the|a|an|what|how|who|where|when|why|which|this|that|it|some|for|on|in|to|information)\b)",
+    r"\b(tilt|turn|move|raise|lift) (your |the )?(camera|head|eyes?) up(wards?)?\b",
+    r"\b(raise|lift) (your |the )?(camera|head|eyes?)\b",
+    r"\b(schau|schaue|guck|gucke|sieh|blick|blicke)( mal| bitte)* (nach )?(oben|hoch|rauf)\b",
+    r"\b(kamera|kopf|blick)( mal| bitte)* (nach )?(oben|hoch)\b",
+]
+ROBOT_LOOK_DOWN_PATTERNS = [
+    r"\blook(ing)? down(wards?)?\b(?! (on|upon) )",
+    r"\b(tilt|turn|move|lower) (your |the )?(camera|head|eyes?) down(wards?)?\b",
+    r"\blower (your |the )?(camera|head|eyes?)\b",
+    r"\b(schau|schaue|guck|gucke|sieh|blick|blicke)( mal| bitte)* (nach )?(unten|runter|herunter)\b",
+    r"\b(kamera|kopf|blick)( mal| bitte)* (nach )?(unten|runter)\b",
+]
