@@ -277,7 +277,7 @@ class SimRobot:
         self.tof_frames = []                     # frames waiting to be sent
 
         self.settings = {
-            "vCruise": {"v": 150, "mn": 40, "mx": 400}, "vTeleop": {"v": 120, "mn": 30, "mx": 300},
+            "vCruise": {"v": 100, "mn": 40, "mx": 400}, "vTeleop": {"v": 120, "mn": 30, "mx": 300},
             "wTeleop": {"v": 1.0, "mn": 0.3, "mx": 2.0}, "lookahead": {"v": 150, "mn": 80, "mx": 350},
             "resumeMs": {"v": 3000, "mn": 0, "mx": 30000}, "obstStop": {"v": 250, "mn": 100, "mx": 800},
             "halfWidth": {"v": 100, "mn": 40, "mx": 300}, "cliffOn": {"v": 1},

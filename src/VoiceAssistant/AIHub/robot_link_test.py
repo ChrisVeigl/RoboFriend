@@ -138,7 +138,7 @@ def main():
     snap = link.snapshot()
     check(snap["name"] == "sim" and snap["firmware"] == "0.6.1-sim" and snap["limits"]["nodes"] == 32
           and snap["limits"]["edges"] == 50, "name, firmware version and limits are known")
-    check(wait_for(lambda: link.settings.get("vCruise", {}).get("v") == 150), "settings arrive after the connection")
+    check(wait_for(lambda: link.settings.get("vCruise", {}).get("v") == 100), "settings arrive after the connection")
     check(wait_for(lambda: any(d and d.get("link") == "up" for _, d, _ in link.events_after(0))),
           "events of the robot are collected")
     check(link.pose() == (0, 0, 0.0) and link.status["s"] == "IDLE" and not link.status["nav"]["ok"],

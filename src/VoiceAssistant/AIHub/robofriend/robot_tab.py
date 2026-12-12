@@ -223,6 +223,7 @@ class RobotTab:
         self.trail = deque(maxlen=4000)      # (x, y) in map metres
         self.setting_vars = {}               # key -> (tk variable, is_bool)
         self.settings_dirty = False
+        self.speed_held = False              # the speed slider is being dragged: robot answers do not move it
         self.drive_key = None
         self.drive_job = None
         self.key_stop_job = None
@@ -340,6 +341,23 @@ class RobotTab:
             row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Label(f, text="Or click a location on the map.", foreground="#777").grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        # ---- driving speed (the robot's setting "vCruise") ----
+        f = ttk.LabelFrame(page, text="Driving speed", padding=6)
+        f.pack(fill="x", pady=(8, 0))
+        f.columnconfigure(0, weight=1)
+        self.speed_var = tk.DoubleVar(value=100)
+        self.speed_scale = ttk.Scale(f, from_=40, to=400, variable=self.speed_var, command=self._speed_moved,
+                                     state="disabled")
+        self.speed_scale.grid(row=0, column=0, sticky="ew")
+        self.speed_label = ttk.Label(f, text="", width=9, anchor="e")
+        self.speed_label.grid(row=0, column=1, padx=(4, 0))
+        self.speed_scale.bind("<ButtonPress-1>", lambda e: setattr(self, "speed_held", True))
+        self.speed_scale.bind("<ButtonRelease-1>", lambda e: self._speed_send())
+        self.speed_scale.bind("<KeyRelease>", lambda e: self._speed_send())
+        ttk.Label(f, text="Speed on the way to a location. The robot stores it (also under Settings).",
+                  foreground="#777", wraplength=self.wrap, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         # ---- manual driving ----
         f = ttk.LabelFrame(page, text="Drive by hand", padding=6)
@@ -1152,6 +1170,51 @@ class RobotTab:
         self.link.set_settings(values)
         self.log_add("Settings sent", "own")
 
+    # ---- driving speed slider ----
+
+    SPEED_STEP = 10
+
+    def _speed_moved(self, _value=None):
+        """While dragging: snap to the step and show the value."""
+
+        entry = self.link.settings.get("vCruise", {})
+        lo, hi = entry.get("mn", 40), entry.get("mx", 400)
+        v = min(hi, max(lo, round(self.speed_var.get() / self.SPEED_STEP) * self.SPEED_STEP))
+        if v != self.speed_var.get():
+            self.speed_var.set(v)
+        self.speed_label.configure(text=f"{v:g} mm/s")
+
+    def _speed_send(self):
+
+        self.speed_held = False
+        if self.speed_scale.instate(["disabled"]):
+            return
+        self._speed_moved()
+        v = self.speed_var.get()
+        if v == self.link.settings.get("vCruise", {}).get("v"):
+            return
+        if not self._need_robot():
+            self._speed_sync(self.link.connected)
+            return
+        if "vCruise" in self.setting_vars:                  # keep the Settings form in step
+            self.setting_vars["vCruise"][0].set(f"{v:g}")
+        self.link.set_settings({"vCruise": v})              # the robot answers with the value it uses
+        self.log_add(f"Driving speed {v:g} mm/s sent", "own")
+
+    def _speed_sync(self, connected):
+        """Show the robot's value; usable only while the robot is connected and has the setting."""
+
+        entry = self.link.settings.get("vCruise")
+        if not connected or not entry or "mn" not in entry:
+            self.speed_scale.state(["disabled"])
+            self.speed_label.configure(text="" if not entry else f"{entry.get('v', 0):g} mm/s")
+            return
+        self.speed_scale.state(["!disabled"])
+        self.speed_scale.configure(from_=entry["mn"], to=entry["mx"])
+        if not self.speed_held:
+            self.speed_var.set(entry.get("v", 0))
+            self.speed_label.configure(text=f"{entry.get('v', 0):g} mm/s")
+
     def _reread_settings(self):
         self.settings_dirty = False
         if self._need_robot():
@@ -1210,6 +1273,8 @@ class RobotTab:
 
         if rev["settings"] != old.get("settings") and not self.settings_dirty:
             self._rebuild_settings()
+        if rev["settings"] != old.get("settings") or rev["link"] != old.get("link"):
+            self._speed_sync(snap["connected"])
 
         status_changed = rev["status"] != old.get("status")
         pose = link.pose()
