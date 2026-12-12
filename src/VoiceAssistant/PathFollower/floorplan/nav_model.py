@@ -87,6 +87,31 @@ class NavMap:
         rid = int(self.rooms_img[r, c])
         return self.rooms.get(rid, {}).get('name') if rid else None
 
+    AXIS_DIRS = {'left': (-1, 0), 'right': (1, 0), 'below': (0, -1), 'above': (0, 1)}
+
+    def obstacle_face(self, x, y, direction):
+        """Looks from (x, y) straight along a plan axis ('left', 'right', 'below', 'above') and returns the
+        coordinate of the first face of a wall or piece of furniture (x for left/right, y for below/above),
+        i.e. the edge of the first grid cell that is not free floor.  None if (x, y) is not on free floor
+        or nothing is in that direction.  Accurate to one grid cell (2 cm)."""
+        dc, dy = self.AXIS_DIRS[direction]
+        dr = -dy                                     # row 0 is the top of the grid
+        c, r = self.cell(x, y)
+        if not self.inside(c, r) or self.occupancy[r, c] != 254:
+            return None
+        while True:
+            c += dc; r += dr
+            if not self.inside(c, r):
+                return None
+            if self.occupancy[r, c] != 254:
+                if direction == 'left':
+                    return (c + 1) * self.res
+                if direction == 'right':
+                    return c * self.res
+                if direction == 'above':
+                    return (self.H - 1 - r) * self.res
+                return (self.H - r) * self.res
+
     def segment_ok(self, p, q, mask=None):
         """True if the straight line p-q stays on the mask (default: drivable)."""
         mask = self.drivable if mask is None else mask

@@ -125,6 +125,7 @@ class Editor:
         self.node_list.bind('<Double-Button-1>', lambda e: self.rename_node())
         bf = ttk.Frame(lf); bf.pack(fill='x')
         ttk.Button(bf, text='Rename', command=self.rename_node).pack(side='left')
+        ttk.Button(bf, text='Position…', command=self.set_position_dialog).pack(side='left')
         ttk.Button(bf, text='Heading…', command=self.set_heading_dialog).pack(side='left')
         ttk.Button(bf, text='Delete', command=self.delete_selected).pack(side='left')
 
@@ -628,11 +629,13 @@ class Editor:
         hp = self.hit_path(e.x, e.y)
         if v:
             self.sel = ('vertex', v[0], v[1])
+            m.add_command(label='Set position…', command=self.set_position_dialog)
             m.add_command(label='Delete point', command=self.delete_selected)
         elif n is not None:
             self.sel = ('node', n)
             if n != 0:
                 m.add_command(label='Rename…', command=self.rename_node)
+            m.add_command(label='Set position…', command=self.set_position_dialog)
             m.add_command(label='Set heading…', command=self.set_heading_dialog)
             if n != 0 and self.proj.node(n).get('th_deg') is not None:
                 m.add_command(label='Remove heading', command=self.clear_heading)
@@ -746,6 +749,121 @@ class Editor:
         else:
             n['th_deg'] = val
         self.changed()
+
+    def selected_point(self):
+        """(label, (x, y), setter) of the selected location, homebase or path point, else None."""
+        s = self.sel
+        if s and s[0] == 'node':
+            n = self.proj.node(s[1])
+            target = self.proj.home if s[1] == 0 else n
+            return f'"{n["name"]}"', (n['x'], n['y']), lambda x, y: target.update(x=x, y=y)
+        if s and s[0] == 'vertex':
+            p = self.get_path(s[1])
+            v = p['via'][s[2]]
+            return (f'point {s[2] + 1} of {self.proj.path_label(p)}', tuple(v),
+                    lambda x, y: v.__setitem__(slice(None), [x, y]))
+        return None
+
+    def set_position_dialog(self):
+        """Places the selected location or path point by typed map coordinates, or by distances to walls
+        and furniture measured with a tape measure in the room."""
+        sp = self.selected_point()
+        if not sp:
+            messagebox.showinfo('Set position', 'Select a location, the homebase or a path point first.',
+                                parent=self.root)
+            return
+        label, (x0, y0), setter = sp
+        faces = {d: self.map.obstacle_face(x0, y0, d) for d in nm.NavMap.AXIS_DIRS}
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Set position')
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        f = ttk.Frame(dlg, padding=12); f.pack(fill='both', expand=True)
+        f.columnconfigure(1, minsize=70)
+        wrap = int(f.winfo_fpixels('11c'))                # wrap long help texts at 11 cm on screen
+        ttk.Label(f, text=f'Set position of {label}', font='TkHeadingFont').grid(row=0, column=0, columnspan=3,
+                                                                                 sticky='w')
+        ttk.Label(f, text='Map coordinates (x to the right, y up in the plan)').grid(
+            row=1, column=0, columnspan=3, sticky='w', pady=(10, 2))
+        xv, yv = tk.StringVar(value=f'{x0:.3f}'), tk.StringVar(value=f'{y0:.3f}')
+        ttk.Label(f, text='x (m)').grid(row=2, column=0, sticky='e')
+        ex = ttk.Entry(f, textvariable=xv, width=9); ex.grid(row=2, column=2, sticky='w', padx=6, pady=1)
+        ttk.Label(f, text='y (m)').grid(row=3, column=0, sticky='e')
+        ttk.Entry(f, textvariable=yv, width=9).grid(row=3, column=2, sticky='w', padx=6, pady=1)
+
+        ttk.Label(f, text='or: distance to the nearest wall or furniture (cm)').grid(
+            row=4, column=0, columnspan=3, sticky='w', pady=(12, 2))
+        ttk.Label(f, text='plan now', foreground='#666').grid(row=5, column=1, sticky='e', padx=6)
+        ttk.Label(f, text='measured', foreground='#666').grid(row=5, column=2, sticky='w', padx=6)
+        dist = {}
+        for i, d in enumerate(('left', 'right', 'below', 'above')):
+            ttk.Label(f, text={'left': 'to the left', 'right': 'to the right', 'below': 'below (in the plan)',
+                               'above': 'above (in the plan)'}[d]).grid(row=6 + i, column=0, sticky='e')
+            fc = faces[d]
+            now = '–' if fc is None else f'{abs((x0 if d in ("left", "right") else y0) - fc) * 100:.0f}'
+            ttk.Label(f, text=now).grid(row=6 + i, column=1, sticky='e', padx=6)
+            dist[d] = tk.StringVar()
+            ttk.Entry(f, textvariable=dist[d], width=9, state='normal' if fc is not None else 'disabled').grid(
+                row=6 + i, column=2, sticky='w', padx=6, pady=1)
+        msg = ttk.Label(f, text='', foreground='#c62828', wraplength=wrap)
+        msg.grid(row=10, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        ttk.Label(f, foreground='#555', wraplength=wrap, justify='left',
+                  text='Fill at most one of left/right and one of below/above; x and y follow. The distance is '
+                       'taken straight along the plan axes from the current position, so drag the point near '
+                       'its place first. The plan must show the wall or furniture where it really is.').grid(
+            row=11, column=0, columnspan=3, sticky='w', pady=(6, 0))
+
+        dist_err = []
+
+        def from_distances(*_):
+            err = dist_err; err.clear()
+            for axis, (lo, hi), var, cur in (('x', ('left', 'right'), xv, x0), ('y', ('below', 'above'), yv, y0)):
+                given = {}
+                for d in (lo, hi):
+                    t = dist[d].get().strip().replace(',', '.')
+                    if t:
+                        try:
+                            given[d] = float(t) / 100
+                        except ValueError:
+                            err.append(f'"{t}" is not a number.')
+                if len(given) == 2:
+                    err.append(f'Fill only one of {lo} and {hi}.')
+                elif given:
+                    d, v = next(iter(given.items()))
+                    var.set(f'{faces[d] + v if d == lo else faces[d] - v:.3f}')
+                else:
+                    var.set(f'{cur:.3f}')
+            msg.config(text=' '.join(err))
+        for v in dist.values():
+            v.trace_add('write', from_distances)
+
+        def apply(*_):
+            try:
+                x = float(xv.get().replace(',', '.')); y = float(yv.get().replace(',', '.'))
+            except ValueError:
+                msg.config(text='x and y must be numbers.'); return
+            if dist_err:
+                msg.config(text=' '.join(dist_err)); return
+            if not self.map.is_drivable(x, y) and not messagebox.askyesno(
+                    'Set position', 'The robot centre cannot be there (too close to a wall or furniture, '
+                    'or outside the drivable area). Place it anyway?', parent=dlg):
+                return
+            self.push_undo()
+            setter(x, y)
+            dlg.destroy()
+            self.changed()
+            self.set_status(f'{label} moved to x {x:.3f} m, y {y:.3f} m '
+                            f'({math.hypot(x - x0, y - y0) * 100:.0f} cm).')
+
+        bf = ttk.Frame(f); bf.grid(row=12, column=0, columnspan=3, sticky='e', pady=(10, 0))
+        ttk.Button(bf, text='Apply', command=apply).pack(side='left', padx=4)
+        ttk.Button(bf, text='Cancel', command=dlg.destroy).pack(side='left')
+        dlg.bind('<Return>', apply)
+        dlg.bind('<Escape>', lambda e: dlg.destroy())
+        ex.focus_set(); ex.select_range(0, 'end')
+        self._pos_dialog = dlg
+        dlg.wait_visibility(); dlg.grab_set()
 
     def clear_heading(self):
         if self.sel and self.sel[0] == 'node' and self.sel[1] != 0:

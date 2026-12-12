@@ -97,6 +97,7 @@ Path lines never switch the tool in Add location or Set homebase, so you can sti
 
 Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, 0 fits the map to the window, + and − zoom. Ctrl+S saves, Ctrl+E exports.
 
+- **Exact positions:** right-click a location, the homebase or a path point → *Set position…*, or use the *Position…* button under the location list. Either type map coordinates (metres), or type the distance you measured in the room with a tape measure from the point to the nearest wall or furniture: to the left or right, and below or above in the plan. Fill at most one per axis; for example, 120 cm to the left wall and 80 cm to the wall below. The *plan now* column shows the current distances in the plan, which is useful for checking a spot without moving it. The distance is measured straight along the plan axes from where the point is now, so drag it roughly into place first, and correct the floor plan first if the wall or furniture you measure from is drawn in the wrong place. Undo works as usual.
 - **Colours:** path segments that leave the drivable area are red and dashed. The **Check** panel lists all problems, and **Test a route** shows the route the robot would take between two locations, with its length.
 - **Status bar:** shows the cursor position in map metres and in the homebase frame (mm), plus the room under the cursor.
 
