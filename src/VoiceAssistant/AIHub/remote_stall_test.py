@@ -12,6 +12,7 @@ import json
 import sys
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from robofriend.remote_audio import RemoteAudioServer
 from robot_link_test import free_port
@@ -32,13 +33,15 @@ def check(ok, what):
 async def next_json(ws, kind, timeout=5.0):
     """The next text message of this type, or None."""
 
+    async def read():
+        while True:
+            message = await ws.recv()
+            if isinstance(message, str) and json.loads(message).get("type") == kind:
+                return json.loads(message)
+
     try:
-        async with asyncio.timeout(timeout):
-            while True:
-                message = await ws.recv()
-                if isinstance(message, str) and json.loads(message).get("type") == kind:
-                    return json.loads(message)
-    except (TimeoutError, Exception):  # noqa: BLE001
+        return await asyncio.wait_for(read(), timeout)      # asyncio.timeout() needs Python 3.11
+    except (asyncio.TimeoutError, ConnectionClosed):
         return None
 
 

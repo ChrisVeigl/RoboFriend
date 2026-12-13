@@ -126,7 +126,6 @@ class DeviceViews:
             from .robot_pi import MjpegReader
             self._reader = MjpegReader(lambda: pi.stream_url)
         self._camera_cache = (None, None)    # ((frame count, w, h), jpeg)
-        self._camera_seen = (-1, 0.0)        # (frame count, time it arrived)
 
         self._map = None
         self._map_checked = 0.0
@@ -269,10 +268,7 @@ class DeviceViews:
 
         count, frame = self._reader.latest()
 
-        if count != self._camera_seen[0]:
-            self._camera_seen = (count, now)
-
-        if frame is None or now - self._camera_seen[1] > STALE_SECONDS:
+        if frame is None or now - self._reader.frame_time > STALE_SECONDS:
             if not self.pi.online:
                 self._info(ws, viewer, "robot camera offline")
             elif self._reader.error:

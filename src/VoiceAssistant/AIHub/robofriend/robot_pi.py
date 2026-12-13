@@ -289,7 +289,8 @@ class MjpegReader:
 
         self.url_func = url_func          # returns the stream URL (the address may change)
         self.timeout = timeout
-        self.frame = None                 # JPEG bytes
+        self.frame = None                 # JPEG bytes, None until the first one after start()
+        self.frame_time = 0.0             # time.monotonic() when it arrived
         self.count = 0                    # frames received (the window compares it)
         self.error = None
         self._generation = 0              # a stopped reader thread ends even if a new one was started meanwhile
@@ -300,6 +301,8 @@ class MjpegReader:
             return
         self._run = True
         self._generation += 1
+        self.frame = None                 # an old picture must not look like a live one
+        self.error = None
         threading.Thread(target=self._loop, args=(self._generation,), name="robot-pi-stream",
                          daemon=True).start()
 
@@ -338,6 +341,7 @@ class MjpegReader:
                             if not alive():
                                 return
                             self.frame = buffer[start:end + 2]
+                            self.frame_time = time.monotonic()
                             self.count += 1
                             buffer = buffer[end + 2:]
                         if len(buffer) > 2_000_000:          # garbage: start again

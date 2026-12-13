@@ -249,6 +249,14 @@ async def run(port, views, stream, link):
         await asyncio.sleep(1.0)
         check(len(box.frames) == n + 2, "eyes shown again: no pictures")
 
+        # ---- camera watched for a moment, so that frames arrive which the box never gets ----
+        await box.send({"type": "view", "screen": "camera", "w": 320, "h": 240})
+        await box.wait_frames(n + 3)
+        await asyncio.sleep(0.5)
+        await box.send({"type": "view", "screen": "none"})
+        await asyncio.sleep(0.5)
+        n = len(box.frames)
+
         # ---- camera offline ----
         views.pi.online = False
         stream.server.shutdown()
@@ -257,6 +265,7 @@ async def run(port, views, stream, link):
         await asyncio.sleep(1.0)
         check(any(i["text"] == "robot camera offline" for i in box.infos),
               f"camera offline: the box is told why ({[i['text'] for i in box.infos]})")
+        check(len(box.frames) == n, "camera offline: no old picture is shown as if it were live")
 
 
 def main():
