@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+"""
+Offline test of a pose correction WHILE DRIVING, against marked "guide" surfaces of the floor plan.
+
+The navigation editor (nav_editor.py) does all of this in its window (suggest, switch on / off, draw,
+"Test with recordings"); this script is for more detailed numbers, or without the editor:
+
+    python3 guide_replay.py --suggest            # propose guide surfaces -> guides.json, map/guides.png
+    python3 guide_replay.py                      # replay all recordings in recordings/ with these guides
+    python3 guide_replay.py recordings/tof_20261207_101500.jsonl ...
+
+Idea: only well-known, stable surfaces (walls, fixed furniture with a flat face) are used as references.
+Everything else the distance sensor sees (chairs, table legs, bins, people) is thrown away:
+
+1. Points at wall height (10 to 60 cm above the floor, up to 2.5 m away) of the last 0.6 m of driving
+   are collected. Over that short distance the odometry is good, so they keep their shape.
+2. Straight lines are searched in them (RANSAC, at least 12 points, 0.4 m long, no gap over 25 cm).
+   Chair and table legs rarely form such lines.
+3. Each line is matched to a guide: similar direction, seen from the room side, lying along the guide,
+   and near the place where the guide should be: 15 cm right after a correction, growing by 4 cm per
+   metre driven without one (up to 60 cm), because the odometry drifts meanwhile. The line is turned
+   parallel to the guide before its distance is measured, so a heading error is not taken for a shift.
+   Lines without a guide, or with two possible guides, are dropped. This step removes what remains:
+   a sofa or a shelf is not a guide.
+4. The matched lines give a correction of x, y and heading (least squares), of which half is applied,
+   at most 4 cm and 1.5 degrees per step while tracking (more after a long stretch without guides).
+   One wall corrects heading and the distance to that wall; the position along it needs a second,
+   crossing surface (corner, door jamb, wall ahead).
+
+Nothing here runs on the robot: this is to see, with real recordings, whether the 8 x 8 sensor finds
+enough clean lines along the guides before the method is written into the firmware.
+
+Files:
+    guides.json           the guide surfaces, map frame (metres), each with "use": true / false.
+                          --suggest writes it from the wall faces of the plan (straight, at least 1 m
+                          long, not hidden behind drawn furniture, near the drivable area). Furniture
+                          faces are listed too, switched off. Edit "use" to pick; add your own entries
+                          (x1 y1 x2 y2 on the visible face, n = unit normal pointing into the room).
+    map/guides.png        the guides with their ids on the plan (blue = used, orange = not used)
+    map/guide_replay.png  per recording: raw track (grey), corrected track (green), the points of the
+                          matched lines (magenta), the guides (blue)
+    map/guide_report.json the numbers (also printed)
+
+Needs numpy and Pillow; the map (generate_map.py) and the navigation export (nav/nav.txt) must exist.
+"""
+
+import argparse
+import glob
+import json
+import math
+import os
+import sys
+from collections import deque
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+import generate_map as gm
+import nav_model as nm
+import scan_overlay as so
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAP_DIR = os.path.join(HERE, 'map')
+GUIDES_FILE = os.path.join(HERE, 'guides.json')
+GUIDES_PNG = os.path.join(MAP_DIR, 'guides.png')
+REPLAY_PNG = os.path.join(MAP_DIR, 'guide_replay.png')
+REPORT = os.path.join(MAP_DIR, 'guide_report.json')
+
+# ---- guide suggestion ----
+MIN_GUIDE_M = 1.0            # shorter faces give few points
+SEE_FROM_M = 2.5             # a drivable place must be this near straight in front of the face
+FRONT_FLOOR_M = 0.3           # in front of a face there must be floor ...
+FRONT_FLOOR_SHARE = 0.7       # ... over this share of that strip (not a sliver between facade lines)
+MERGE_CELLS = 2              # faces of one wall that step by a cell or two are one guide
+
+# ---- replay ----
+Z_MIN_MM, Z_MAX_MM = 100, 600    # wall band (above skirting boards and low clutter)
+RANGE_MM = 2500                  # farther points are too sparse and too noisy
+WINDOW_M = 0.6                   # points of the last 0.6 m of driving ...
+WINDOW_FRAMES = 45               # ... or 3 s (standing / turning)
+UPDATE_EVERY = 5                 # frames between two corrections (15 frames per second)
+LINE_TOL_M = 0.03
+LINE_MIN_PTS = 12
+LINE_MIN_LEN_M = 0.4
+LINE_MAX_GAP_M = 0.25
+MAX_LINES = 4
+RANSAC_ITERS = 60
+MATCH_ANGLE_DEG = 8.0            # lines and guides must be this parallel ...
+GATE_M = 0.15                    # ... and this near, right after a correction. The odometry drifts while
+GATE_GROWTH = 0.04               # no guide is seen: per metre driven since the last correction the gate grows by
+ANGLE_GROWTH_DEG = 0.4           # this much, up to
+GATE_MAX_M = 0.6                 # (a wrong match becomes likely beyond that)
+ANGLE_MAX_DEG = 15.0             # (after a correction the gate keeps twice the part of it not applied yet)
+OVERLAP_MARGIN_M = 0.15
+OVERLAP_MIN = 0.7
+AMBIGUOUS_M = 0.10               # two guides whose distances differ less than this: drop the line
+GAIN = 0.5
+MAX_STEP_M = 0.04
+MAX_STEP_DEG = 1.5
+FIT_MAX_RMS_M = 0.04
+PRIOR = 1e-4                     # keeps unobserved directions (along a single wall) at zero
+
+COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
+       'corr': (0, 160, 60), 'match': (216, 0, 200), 'start': (0, 0, 0)}
+
+
+# ================================================================ guide suggestion ==================
+def plan_masks():
+    """Walls, furniture, floor and drivable area of the plan on the map grid (row 0 at the top)."""
+    with open(os.path.join(MAP_DIR, 'map.json'), encoding='utf-8') as f:
+        meta = json.load(f)
+    res = meta['grid']['resolution_m']
+    g = gm.Grid(res)
+    E = gm.load_elements(gm.SVG_IN)
+    masks = {}
+    for cls in ('wall', 'furniture'):
+        im = g.blank()
+        d = ImageDraw.Draw(im)
+        for e in E:
+            if gm.classify(e) != cls:
+                continue
+            P = g.u2px(e['pts'])
+            if len(P) > 1:
+                d.line(P, fill=255, width=max(1, int(round(e['sw'] / g.upp))))
+            if e['fill'] not in (None, 'none') and e['closed'] and len(P) > 2:
+                d.polygon(P, fill=255)
+        masks[cls] = np.array(im) > 0
+    im = g.blank()
+    ImageDraw.Draw(im).polygon(g.u2px(gm.ENVELOPE), fill=255)
+    inside = np.array(im) > 0
+    im = g.blank()
+    d = ImageDraw.Draw(im)
+    for k in gm.KEEPOUT:
+        d.polygon(g.u2px(k['poly']), fill=255)
+    keepout = np.array(im) > 0
+    drivable = np.array(Image.open(os.path.join(MAP_DIR, 'drivable.png'))) > 127
+    if drivable.shape != masks['wall'].shape:
+        raise SystemExit('map/drivable.png does not fit the grid: run generate_map.py again')
+    # A keep-out zone drawn over a wall (the staircase) hides that wall's face: count it as wall there.
+    wall = masks['wall'] | (keepout & gm.dilate(masks['wall'], 2))
+    # Floor = the floor the robot can reach. Walls are drawn as two thin lines; the space between them
+    # is enclosed and drops out here.
+    floor = inside & ~wall & ~keepout
+    room = drivable & floor
+    while True:
+        grown = gm.dilate(room, 1) & floor
+        if (grown == room).all():
+            break
+        room = grown
+    return meta, res, wall, masks['furniture'], room, drivable
+
+
+def _runs(line, max_gap):
+    """(start, end) inclusive of the True runs of a 1-D mask, joining gaps up to max_gap cells."""
+    idx = np.flatnonzero(line)
+    if not len(idx):
+        return []
+    out, a, b = [], idx[0], idx[0]
+    for i in idx[1:]:
+        if i - b - 1 <= max_gap:
+            b = i
+        else:
+            out.append((a, b))
+            a = b = i
+    out.append((a, b))
+    return out
+
+
+def faces(solid, open_, res, min_len_m, kind):
+    """
+    Straight axis-parallel faces of `solid` that border `open_` -> guides
+    {x1, y1, x2, y2, nx, ny} in map metres, the normal pointing into the open side.
+    Slanted walls are not found (the plan is nearly rectilinear).
+    """
+    H, W = solid.shape
+    min_cells = int(round(min_len_m / res))
+    raw = []                                    # (normal, offset in cells, start, end) along the face
+    f = np.zeros_like(solid)
+    f[1:] = solid[1:] & open_[:-1]              # open above (image) = +y in the map
+    for r in range(H):
+        for a, b in _runs(f[r], 1):
+            raw.append(((0, 1), H - r, a, b + 1))
+    f = np.zeros_like(solid)
+    f[:-1] = solid[:-1] & open_[1:]
+    for r in range(H):
+        for a, b in _runs(f[r], 1):
+            raw.append(((0, -1), H - r - 1, a, b + 1))
+    f = np.zeros_like(solid)
+    f[:, :-1] = solid[:, :-1] & open_[:, 1:]
+    for c in range(W):
+        for a, b in _runs(f[:, c], 1):
+            raw.append(((1, 0), c + 1, H - b - 1, H - a))
+    f = np.zeros_like(solid)
+    f[:, 1:] = solid[:, 1:] & open_[:, :-1]
+    for c in range(W):
+        for a, b in _runs(f[:, c], 1):
+            raw.append(((-1, 0), c, H - b - 1, H - a))
+
+    # Join the pieces of one face: a slightly slanted wall is drawn as a staircase of short runs
+    # that step by a cell. Pieces are joined while one straight line still fits them all.
+    def fit(pcs):
+        t = np.array([v for _, a, b in pcs for v in (a, b)], float)
+        o = np.array([off for off, _, _ in pcs for _ in (0, 1)], float)
+        w = np.array([b - a for _, a, b in pcs for _ in (0, 1)], float) + 1
+        A = np.column_stack([np.ones_like(t), t]) * np.sqrt(w)[:, None]
+        coef = np.linalg.lstsq(A, o * np.sqrt(w), rcond=None)[0]
+        return coef, float(np.abs(o - (coef[0] + coef[1] * t)).max())
+
+    raw.sort(key=lambda t: (t[0], t[2], t[1]))
+    groups = []                                 # [normal, [(offset, a, b), ...]]
+    for n, off, a, b in raw:
+        for gr in groups:
+            if gr[0] != n:
+                continue
+            last_off, _, last_b = gr[1][-1]
+            if a <= last_b + MERGE_CELLS and a >= last_b - MERGE_CELLS and abs(off - last_off) <= MERGE_CELLS \
+                    and fit(gr[1] + [(off, a, b)])[1] <= 1.5:
+                gr[1].append((off, a, b))
+                break
+        else:
+            groups.append([n, [(off, a, b)]])
+
+    out = []
+    for n, pcs in groups:
+        a, b = min(p[1] for p in pcs), max(p[2] for p in pcs)
+        if b - a < min_cells:
+            continue
+        (c0, c1), _ = fit(pcs)
+        o1, o2 = (c0 + c1 * a) * res, (c0 + c1 * b) * res
+        if n[1]:                                # horizontal face: y = offset(x)
+            x1, x2, y1, y2 = a * res, b * res, o1, o2
+        else:                                   # vertical face: x = offset(y)
+            x1, x2, y1, y2 = o1, o2, a * res, b * res
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy)
+        nx, ny = -dy / L, dx / L                # normal of the fitted line, on the side of the axis normal
+        if nx * n[0] + ny * n[1] < 0:
+            nx, ny = -nx, -ny
+        out.append(dict(kind=kind, x1=round(x1, 3), y1=round(y1, 3), x2=round(x2, 3), y2=round(y2, 3),
+                        nx=round(nx, 4), ny=round(ny, 4)))
+    return out
+
+
+def _strip(mask, res, gd, depth):
+    """
+    `mask` sampled in front of guide gd: array (positions along the face, steps along its normal up to
+    `depth` metres), one sample per grid cell, starting half a cell in front of the face.
+    """
+    H, W = mask.shape
+    L = math.hypot(gd['x2'] - gd['x1'], gd['y2'] - gd['y1'])
+    t = (np.arange(int(L / res)) + 0.5) * res / max(L, 1e-9)
+    e = (np.arange(int(depth / res)) + 0.5) * res
+    if not len(t) or not len(e):
+        return np.zeros((0, 0), bool)
+    x = gd['x1'] + (gd['x2'] - gd['x1']) * t[:, None] + gd['nx'] * e[None, :]
+    y = gd['y1'] + (gd['y2'] - gd['y1']) * t[:, None] + gd['ny'] * e[None, :]
+    col, row = np.floor(x / res).astype(int), H - 1 - np.floor(y / res).astype(int)
+    ok = (col >= 0) & (col < W) & (row >= 0) & (row < H)
+    out = np.zeros(x.shape, bool)
+    out[ok] = mask[row[ok], col[ok]]
+    return out
+
+
+def suggest():
+    """Candidate guides of the plan (list of dicts with id and use)."""
+    meta, res, wall, furn, floor, drivable = plan_masks()
+    out = []
+    for kind, solid, open_ in (('wall', wall, floor), ('furniture', furn & ~wall, floor & ~furn)):
+        for gd in faces(solid, open_, res, MIN_GUIDE_M, kind):
+            room = _strip(open_, res, gd, FRONT_FLOOR_M)
+            if not room.size or room.mean() < FRONT_FLOOR_SHARE:
+                continue                         # a sliver between facade lines, not a room
+            along = _strip(wall, res, gd, FRONT_FLOOR_M).any(axis=1)
+            if along.size and along.mean() > 0.5:
+                continue                         # another wall line runs right in front of this face
+            # Look straight out of the face into the room: up to the first drivable cell there must be
+            # neither furniture nor another wall (0 = visible, 1 = hidden, 2 = no drivable place in front).
+            drv = _strip(drivable, res, gd, SEE_FROM_M)
+            other = _strip(furn, res, gd, SEE_FROM_M) if kind == 'wall' else np.zeros_like(drv)
+            other |= _strip(wall, res, gd, SEE_FROM_M)
+            first = np.where(drv.any(axis=1), drv.argmax(axis=1), -1)
+            state = np.full(len(first), 2)
+            for i, f in enumerate(first):
+                if f >= 0:
+                    state[i] = 1 if other[i, :f].any() else 0
+            hidden = np.convolve(state == 1, np.ones(5), 'same') > 0            # 4 cm margin at each side
+            state[hidden] = 1
+            cuts = np.flatnonzero(np.diff(state)) + 1
+            n = len(state)
+            for part in np.split(np.arange(n), cuts):
+                st = state[part[0]] if len(part) else 2
+                if st == 2 or (kind == 'furniture' and st == 1):
+                    continue
+                if len(part) * res < MIN_GUIDE_M * (0.5 if st == 1 else 1.0):
+                    continue
+                t0, t1 = part[0] / n, (part[-1] + 1) / n
+                piece = dict(gd)
+                for k, t in (('1', t0), ('2', t1)):
+                    piece['x' + k] = round(gd['x1'] + (gd['x2'] - gd['x1']) * t, 3)
+                    piece['y' + k] = round(gd['y1'] + (gd['y2'] - gd['y1']) * t, 3)
+                piece['blocked'] = float(st == 1)
+                piece['use'] = bool(kind == 'wall' and st == 0)
+                out.append(piece)
+    for i, gd in enumerate(out):
+        gd['id'] = i
+    order = ('id', 'use', 'kind', 'x1', 'y1', 'x2', 'y2', 'nx', 'ny', 'blocked')
+    return [{key: gd[key] for key in order} for gd in out]
+
+
+def save_guides(guides, path):
+    nm.save_guides_file(guides, path, nm.plan_stamp())
+
+
+def load_guides(path):
+    with open(path, encoding='utf-8') as f:
+        data = json.load(f)
+    return data['guides']
+
+
+class Guides:
+    """The used guides as arrays (map frame, metres)."""
+
+    def __init__(self, items):
+        items = [g for g in items if g.get('use')]
+        self.ids = [g['id'] for g in items]
+        self.a = np.array([[g['x1'], g['y1']] for g in items], float).reshape(-1, 2)
+        b = np.array([[g['x2'], g['y2']] for g in items], float).reshape(-1, 2)
+        v = b - self.a
+        self.L = np.hypot(v[:, 0], v[:, 1])
+        self.u = v / np.maximum(self.L, 1e-9)[:, None]
+        n = np.array([[g['nx'], g['ny']] for g in items], float).reshape(-1, 2)
+        n = n - (n * self.u).sum(1)[:, None] * self.u          # exactly perpendicular, unit
+        self.n = n / np.maximum(np.hypot(n[:, 0], n[:, 1]), 1e-9)[:, None]
+        self.d = (self.n * self.a).sum(1)
+
+    def __len__(self):
+        return len(self.ids)
+
+
+# ================================================================ replay ============================
+def read_frames(path):
+    """Recording -> header, list of (x mm, y mm, th deg, points (k, 3) mm in the robot frame, valid only)."""
+    frames = []
+    with open(path, encoding='utf-8') as f:
+        try:
+            head = json.loads(f.readline())
+        except ValueError:
+            head = None
+        if not isinstance(head, dict) or head.get('type') != 'tofrec':
+            raise ValueError('not a sensor recording')
+        for line in f:
+            try:
+                fr = json.loads(line)
+                z = np.array([p[2:5] for p in fr['z'] if p[1] == so.VALID], float).reshape(-1, 3)
+                frames.append((float(fr['x']), float(fr['y']), float(fr['th']), z))
+            except (ValueError, KeyError, TypeError, IndexError):
+                continue
+    return head, frames
+
+
+def _T(x, y, th):
+    c, s = math.cos(th), math.sin(th)
+    return np.array([[c, -s, x], [s, c, y], [0, 0, 1.0]])
+
+
+def _apply(T, P):
+    return P @ T[:2, :2].T + T[:2, 2]
+
+
+def _pose(T):
+    return T[0, 2], T[1, 2], math.atan2(T[1, 0], T[0, 0])
+
+
+def extract_lines(P, rng):
+    """Straight lines in the points P (n, 2) -> [indices into P] (largest first)."""
+    lines = []
+    remaining = np.arange(len(P))
+    for _ in range(MAX_LINES):
+        if len(remaining) < LINE_MIN_PTS:
+            break
+        Q = P[remaining]
+        best_cnt, best = 0, None
+        for _ in range(RANSAC_ITERS):
+            i, j = rng.choice(len(Q), 2, replace=False)
+            v = Q[j] - Q[i]
+            L = math.hypot(v[0], v[1])
+            if L < 0.15:
+                continue
+            inl = np.abs((Q - Q[i]) @ np.array([-v[1], v[0]]) / L) < LINE_TOL_M
+            cnt = int(inl.sum())
+            if cnt > best_cnt:
+                best_cnt, best = cnt, inl
+        if best is None or best_cnt < LINE_MIN_PTS:
+            break
+        inl = best
+        for _ in range(2):                                  # refine with the principal axis
+            S = Q[inl]
+            c = S.mean(0)
+            w, V = np.linalg.eigh(np.cov((S - c).T))
+            inl = np.abs((Q - c) @ V[:, 0]) < LINE_TOL_M
+            if inl.sum() < 3:
+                break
+        idx = np.flatnonzero(inl)
+        if len(idx) >= LINE_MIN_PTS:
+            # the largest piece without a gap (a door opening splits a wall)
+            t = (Q[idx] - c) @ V[:, 1]
+            o = np.argsort(t)
+            cuts = np.flatnonzero(np.diff(t[o]) > LINE_MAX_GAP_M) + 1
+            pieces = np.split(o, cuts)
+            piece = max(pieces, key=len)
+            if len(piece) >= LINE_MIN_PTS and t[piece].max() - t[piece].min() >= LINE_MIN_LEN_M:
+                lines.append(remaining[idx[piece]])
+        remaining = remaining[~inl]
+    return lines
+
+
+def match_line(S, guides, robot, gate=GATE_M, angle_deg=MATCH_ANGLE_DEG):
+    """
+    Guide index for the line points S, or a reason why there is none. The line is first turned about
+    the robot until it is parallel to the guide: a heading error moves far points a lot, and it must
+    not count as a distance (the angle has its own limit).
+    """
+    c = S.mean(0)
+    w, V = np.linalg.eigh(np.cov((S - c).T))
+    u = V[:, 1]
+    sin_max = math.sin(math.radians(angle_deg))
+    cands = []
+    for k in range(len(guides)):
+        gu = guides.u[k]
+        cross, dot = u[0] * gu[1] - u[1] * gu[0], u[0] * gu[0] + u[1] * gu[1]
+        if abs(cross) > sin_max:
+            continue
+        if robot @ guides.n[k] - guides.d[k] < 0.05:
+            continue                                         # seen from behind
+        dth = math.atan2(cross, dot)                         # turn u onto +-gu (|dth| < 90 deg)
+        if dth > math.pi / 2:
+            dth -= math.pi
+        elif dth < -math.pi / 2:
+            dth += math.pi
+        cs, sn = math.cos(dth), math.sin(dth)
+        R = S - robot
+        T = np.column_stack([cs * R[:, 0] - sn * R[:, 1], sn * R[:, 0] + cs * R[:, 1]]) + robot
+        s = float((T @ guides.n[k]).mean() - guides.d[k])
+        if abs(s) > gate:
+            continue
+        t = (T - guides.a[k]) @ gu
+        if ((t > -OVERLAP_MARGIN_M) & (t < guides.L[k] + OVERLAP_MARGIN_M)).mean() < OVERLAP_MIN:
+            continue
+        cands.append((abs(s), k))
+    if not cands:
+        return 'no_guide'
+    cands.sort()
+    if len(cands) > 1 and cands[1][0] - cands[0][0] < AMBIGUOUS_M:
+        return 'ambiguous'
+    return cands[0][1]
+
+
+def solve(matches, robot):
+    """Least-squares correction (dx, dy, dth) about the robot position for [(points, guide n, guide d)]."""
+    A, b, w = [], [], []
+    for S, n, d in matches:
+        rel = S - robot
+        lever = n[0] * -rel[:, 1] + n[1] * rel[:, 0]        # n . J(p - r), J = rotation by +90 deg
+        A.append(np.column_stack([np.full(len(S), n[0]), np.full(len(S), n[1]), lever]))
+        b.append(-(S @ n - d))
+        w.append(np.full(len(S), 1.0 / len(S)))
+    A, b, w = np.vstack(A), np.concatenate(b), np.concatenate(w)
+    Hm = (A * w[:, None]).T @ A + PRIOR * np.eye(3)
+    q = np.linalg.solve(Hm, (A * w[:, None]).T @ b)
+    # residual of every line after the fit
+    rms, i = [], 0
+    for S, n, d in matches:
+        r = b[i:i + len(S)] - A[i:i + len(S)] @ q
+        rms.append(float(np.sqrt((r * r).mean())))
+        i += len(S)
+    return q, rms
+
+
+def replay(frames, guides, mappose, seed=1):
+    """
+    Replays one recording. mappose = homebase in the map frame (m, m, rad).
+    Returns raw and corrected poses (map frame, m, rad), the metres driven since the last match per frame,
+    the points of the matched lines and counters.
+    """
+    rng = np.random.default_rng(seed)
+    M = _T(*mappose)
+    C = np.eye(3)                                            # correction: corrected = C * raw
+    win = deque()                                            # (driven m, points (k, 2) raw map frame)
+    raw, corr, matched_pts, blinds = [], [], [], []
+    stats = dict(frames=len(frames), driven_m=0.0, updates=0, applied=0, lines=0, matched=0,
+                 no_line=0, no_guide=0, ambiguous=0, bad_fit=0, too_few_points=0)
+    driven, last_match, blind_max = 0.0, 0.0, 0.0
+    unc_m, unc_deg, unc_at = 0.0, 0.0, 0.0       # pose uncertainty left after the last correction
+    max_step = (MAX_STEP_M, math.radians(MAX_STEP_DEG))
+    for k, (x, y, th, z) in enumerate(frames):
+        R = M @ _T(x / 1000.0, y / 1000.0, math.radians(th))
+        if raw:
+            driven += math.hypot(R[0, 2] - raw[-1][0], R[1, 2] - raw[-1][1])
+        rng_mm = np.hypot(z[:, 0] - so.SENSOR_X_MM, z[:, 1]) if len(z) else np.zeros(0)
+        keep = (z[:, 2] >= Z_MIN_MM) & (z[:, 2] <= Z_MAX_MM) & (rng_mm <= RANGE_MM) if len(z) else np.zeros(0, bool)
+        win.append((driven, _apply(R, z[keep, :2] / 1000.0)))
+        while len(win) > 1 and (win[0][0] < driven - WINDOW_M or len(win) > WINDOW_FRAMES):
+            win.popleft()
+
+        if k % UPDATE_EVERY == 0:
+            stats['updates'] += 1
+            P = _apply(C, np.vstack([p for _, p in win]))
+            robot = _apply(C, R[:2, 2][None])[0]
+            if len(P) < LINE_MIN_PTS:
+                stats['too_few_points'] += 1
+            else:
+                lines = extract_lines(P, rng)
+                stats['lines'] += len(lines)
+                if not lines:
+                    stats['no_line'] += 1
+                # uncertainty: what was left over at the last correction, plus the drift since then
+                grown = driven - unc_at
+                gate = min(GATE_MAX_M, GATE_M + unc_m + GATE_GROWTH * grown)
+                angle = min(ANGLE_MAX_DEG, MATCH_ANGLE_DEG + unc_deg + ANGLE_GROWTH_DEG * grown)
+                matches = []
+                for idx in lines:
+                    g = match_line(P[idx], guides, robot, gate, angle)
+                    if isinstance(g, str):
+                        stats[g] += 1
+                    else:
+                        matches.append((P[idx], guides.n[g], guides.d[g]))
+                if matches:
+                    q, rms = solve(matches, robot)
+                    if max(rms) > FIT_MAX_RMS_M:
+                        stats['bad_fit'] += 1
+                    else:
+                        stats['matched'] += len(matches)
+                        stats['applied'] += 1
+                        blind_max = max(blind_max, driven - last_match)
+                        last_match = driven
+                        # small steps while tracking; after a long stretch without guides the whole
+                        # error may be taken (up to half the gate in one step)
+                        full = q.copy()
+                        q = q * GAIN
+                        step_m = max(max_step[0], gate / 2)
+                        step_th = max(max_step[1], math.radians(angle / 2))
+                        t = math.hypot(q[0], q[1])
+                        if t > step_m:
+                            q[:2] *= step_m / t
+                        q[2] = max(-step_th, min(step_th, q[2]))
+                        # The part not applied yet may still be there: keep the gate open for it.
+                        unc_m = 2 * math.hypot(full[0] - q[0], full[1] - q[1])
+                        unc_deg = 2 * math.degrees(abs(full[2] - q[2]))
+                        unc_at = driven
+                        rot = _T(0, 0, q[2])
+                        T = _T(robot[0] + q[0], robot[1] + q[1], 0) @ rot @ _T(-robot[0], -robot[1], 0)
+                        C = T @ C
+                        for S, _, _ in matches:
+                            matched_pts.append(_apply(T, S))
+        raw.append(_pose(R))
+        corr.append(_pose(C @ R))
+        blinds.append(driven - last_match)
+    blind_max = max(blind_max, driven - last_match)
+    stats['driven_m'] = round(driven, 2)
+    stats['longest_without_match_m'] = round(blind_max, 2)
+    cx, cy, cth = _pose(C)
+    stats['final_correction'] = dict(dx_m=round(corr[-1][0] - raw[-1][0], 3) if raw else 0,
+                                     dy_m=round(corr[-1][1] - raw[-1][1], 3) if raw else 0,
+                                     dth_deg=round(math.degrees(cth), 2))
+    pts = np.vstack(matched_pts) if matched_pts else np.zeros((0, 2))
+    return dict(raw=np.array(raw).reshape(-1, 3), corr=np.array(corr).reshape(-1, 3), matched=pts,
+                blind=np.array(blinds), stats=stats)
+
+
+def guide_fit(frames, poses, guides, every=3):
+    """
+    How well the wall-height points lie on the guides with the given poses (map frame):
+    median distance (m) of the points within 20 cm of a guide, and how many lie within 3 cm.
+    No ground truth is needed: a better pose puts the walls where they are drawn.
+    """
+    if not len(guides):
+        return None
+    P = []
+    for k in range(0, len(frames), every):
+        x, y, th, z = frames[k]
+        if not len(z):
+            continue
+        rng_mm = np.hypot(z[:, 0] - so.SENSOR_X_MM, z[:, 1])
+        keep = (z[:, 2] >= Z_MIN_MM) & (z[:, 2] <= Z_MAX_MM) & (rng_mm <= RANGE_MM)
+        P.append(_apply(_T(*poses[k]), z[keep, :2] / 1000.0))
+    if not P:
+        return None
+    P = np.vstack(P)
+    best = np.full(len(P), np.inf)
+    for k in range(len(guides)):
+        s = np.abs(P @ guides.n[k] - guides.d[k])
+        t = (P - guides.a[k]) @ guides.u[k]
+        on = (t > -0.05) & (t < guides.L[k] + 0.05)
+        best = np.where(on & (s < best), s, best)
+    near = best[best < 0.20]
+    if not len(near):
+        return dict(points=0)
+    return dict(points=int(len(near)), median_m=round(float(np.median(near)), 4),
+                within_3cm=round(float((near < 0.03).mean()), 3))
+
+
+# ================================================================ pictures =========================
+class Plan:
+    """floorplan_map.png with a map-frame (metres) -> pixel transform."""
+
+    def __init__(self):
+        with open(os.path.join(MAP_DIR, 'map.json'), encoding='utf-8') as f:
+            meta = json.load(f)
+        pre = meta['preview_png']
+        self.img = Image.open(os.path.join(HERE, pre['file'])).convert('RGB')
+        self.left, self.bottom, self.right, self.top = pre['extent_m']
+        self.kx = self.img.width / (self.right - self.left)
+        self.ky = self.img.height / (self.top - self.bottom)
+
+    def px(self, X, Y):
+        return (X - self.left) * self.kx, (self.top - Y) * self.ky
+
+    def draw_guides(self, d, items, labels=True):
+        for g in items:
+            col = COL['used'] if g.get('use') else (COL['blocked'] if g.get('blocked', 0) else COL['unused'])
+            a, b = self.px(g['x1'], g['y1']), self.px(g['x2'], g['y2'])
+            d.line([a, b], fill=col, width=5 if g.get('use') else 3)
+            m = self.px((g['x1'] + g['x2']) / 2 + g['nx'] * 0.25, (g['y1'] + g['y2']) / 2 + g['ny'] * 0.25)
+            if labels:
+                d.text((m[0] - 6, m[1] - 6), str(g['id']), fill=col)
+
+
+def guides_picture(items, path):
+    plan = Plan()
+    img = plan.img.copy()
+    plan.draw_guides(ImageDraw.Draw(img), items)
+    img.save(path)
+
+
+def replay_picture(items, results, path):
+    plan = Plan()
+    img = plan.img.copy()
+    d = ImageDraw.Draw(img)
+    plan.draw_guides(d, [g for g in items if g.get('use')], labels=False)
+    xs, ys = [], []
+    for r in results:
+        for P in (r['matched'][::2],):
+            for X, Y in P:
+                px, py = plan.px(X, Y)
+                d.rectangle([px - 1, py - 1, px + 1, py + 1], fill=COL['match'])
+        for key, width in (('raw', 2), ('corr', 3)):
+            T = r[key]
+            if len(T) > 1:
+                d.line([plan.px(X, Y) for X, Y, _ in T], fill=COL[key], width=width)
+        if len(r['raw']):
+            px, py = plan.px(*r['raw'][0][:2])
+            d.ellipse([px - 6, py - 6, px + 6, py + 6], outline=COL['start'], width=2)
+            xs += [r['raw'][:, 0].min(), r['raw'][:, 0].max(), r['corr'][:, 0].min(), r['corr'][:, 0].max()]
+            ys += [r['raw'][:, 1].min(), r['raw'][:, 1].max(), r['corr'][:, 1].min(), r['corr'][:, 1].max()]
+    if xs:                                                   # crop to the drives
+        a = plan.px(min(xs) - 1.5, max(ys) + 1.5)
+        b = plan.px(max(xs) + 1.5, min(ys) - 1.5)
+        box = (max(0, int(a[0])), max(0, int(a[1])), min(img.width, int(b[0])), min(img.height, int(b[1])))
+        if box[2] > box[0] and box[3] > box[1]:
+            img = img.crop(box)
+    img.save(path)
+
+
+# ================================================================ main =============================
+def replay_all(files, items, force=False):
+    """
+    Replays the recordings with the guides `items` (the used ones count). Returns (results, stats per
+    recording, skipped [{file, why}]). Also used by nav_editor.py ("Test with recordings").
+    """
+    guides = Guides(items)
+    mx, my, mth, crc = so.read_mappose()
+    out, results, skipped = [], [], []
+    for path in files:
+        name = os.path.basename(path)
+        try:
+            head, frames = read_frames(path)
+        except (OSError, ValueError) as error:
+            skipped.append(dict(file=name, why=str(error)))
+            continue
+        if head.get('nav_crc') and head['nav_crc'] != crc and not force:
+            skipped.append(dict(file=name, why='recorded with another map on the robot; use --force to take it anyway'))
+            continue
+        if not frames:
+            skipped.append(dict(file=name, why='no frames'))
+            continue
+        r = replay(frames, guides, (mx, my, mth))
+        r['stats']['fit_raw'] = guide_fit(frames, r["raw"], guides)
+        r['stats']['fit_corrected'] = guide_fit(frames, r["corr"], guides)
+        r['file'] = name
+        results.append(r)
+        out.append(dict(file=name, **r['stats']))
+    return results, out, skipped
+
+
+def run(files, guides_path=GUIDES_FILE, force=False, quiet=False, picture=REPLAY_PNG, report=REPORT):
+    say = (lambda *a: None) if quiet else print
+    if os.path.exists(guides_path):
+        items = load_guides(guides_path)
+    else:
+        say(f'{os.path.relpath(guides_path, HERE)} not found: using the suggested guides (see --suggest).')
+        items = suggest()
+    guides = Guides(items)
+    results, out, skipped = replay_all(files, items, force)
+    rep = dict(guides_used=len(guides), recordings=out, skipped=skipped)
+    with open(report, 'w', encoding='utf-8') as f:
+        json.dump(rep, f, indent=1)
+    if picture:
+        replay_picture(items, results, picture)
+
+    say(f'{len(guides)} guides in use.')
+    for s in out:
+        upd = max(1, s['updates'])
+        say(f'\n{s["file"]}: {s["driven_m"]} m, {s["frames"]} frames, {s["updates"]} correction attempts')
+        say(f'  lines found {s["lines"]}, matched to a guide {s["matched"]}, without guide {s["no_guide"]}, '
+            f'ambiguous {s["ambiguous"]}')
+        say(f'  corrections applied {s["applied"]} ({100 * s["applied"] / upd:.0f} % of the attempts), '
+            f'no line {s["no_line"]}, too few points {s["too_few_points"]}, rejected fit {s["bad_fit"]}')
+        say(f'  longest stretch without a match: {s["longest_without_match_m"]} m')
+        fc = s['final_correction']
+        say(f'  correction at the end: dx {fc["dx_m"]:+.3f} m, dy {fc["dy_m"]:+.3f} m, heading {fc["dth_deg"]:+.2f} deg')
+        fr, fc2 = s['fit_raw'], s['fit_corrected']
+        if fr and fr.get('points') and fc2 and fc2.get('points'):
+            say(f'  points on the guides: median {fr["median_m"] * 100:.1f} cm -> {fc2["median_m"] * 100:.1f} cm, '
+                f'within 3 cm {fr["within_3cm"] * 100:.0f} % -> {fc2["within_3cm"] * 100:.0f} %')
+    for s in skipped:
+        say(f'skipped {s["file"]}: {s["why"]}')
+    if picture:
+        say(f'\nWritten: {os.path.relpath(picture, HERE)}, {os.path.relpath(report, HERE)}')
+    return rep, results
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('files', nargs='*', help='recordings (default: all in recordings/)')
+    ap.add_argument('--suggest', action='store_true', help='propose guides from the plan and stop')
+    ap.add_argument('--overwrite', action='store_true', help='with --suggest: replace an existing guides.json')
+    ap.add_argument('--show', action='store_true', help='draw guides.json (after editing it) into map/guides.png and stop')
+    ap.add_argument('--guides', default=GUIDES_FILE, help='guides file (default: guides.json)')
+    ap.add_argument('--force', action='store_true', help='also use recordings made with another map on the robot')
+    ap.add_argument('--range', type=float, default=RANGE_MM / 1000, metavar='M',
+                    help='use sensor points up to this distance (default %(default)s m)')
+    args = ap.parse_args()
+    globals()['RANGE_MM'] = args.range * 1000
+
+    if args.suggest:
+        items = suggest()
+        target = args.guides
+        if os.path.exists(target) and not args.overwrite:
+            target = os.path.join(HERE, 'guides_suggested.json')
+            print(f'{os.path.relpath(args.guides, HERE)} exists and is kept (--overwrite replaces it).')
+        save_guides(items, target)
+        guides_picture(items, GUIDES_PNG)
+        used = sum(1 for g in items if g['use'])
+        print(f'{len(items)} candidate surfaces, {used} switched on (walls), '
+              f'{sum(1 for g in items if g["kind"] == "wall" and not g["use"])} walls hidden by furniture, '
+              f'{sum(1 for g in items if g["kind"] == "furniture")} furniture faces (off).')
+        print(f'Written: {os.path.relpath(target, HERE)}, {os.path.relpath(GUIDES_PNG, HERE)}')
+        return 0
+
+    if args.show:
+        items = load_guides(args.guides)
+        guides_picture(items, GUIDES_PNG)
+        print(f'{sum(1 for g in items if g["use"])} of {len(items)} surfaces switched on. '
+              f'Written: {os.path.relpath(GUIDES_PNG, HERE)}')
+        return 0
+
+    files = args.files or sorted(glob.glob(os.path.join(so.REC_DIR, '*.jsonl')))
+    if not files:
+        print(f'No recordings in {os.path.relpath(so.REC_DIR, HERE)}/. Make one in the Robot tab ("Start recording").')
+        return 0
+    run(files, args.guides, args.force)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

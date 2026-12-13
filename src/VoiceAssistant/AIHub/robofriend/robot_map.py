@@ -35,12 +35,14 @@ def parse_nav(text):
     """
     nav.txt -> {"mappose": (x mm, y mm, heading deg) or None,
                 "nodes": [{"name", "x", "y", "th" (deg or None)}],
-                "edges": [{"a", "b", "pts": [(x, y), ...], "len"}]}
+                "edges": [{"a", "b", "pts": [(x, y), ...], "len"}],
+                "guides": [((x1, y1), (x2, y2))]}       (guide surfaces, version 2)
     in the homebase frame (mm). Raises ValueError for a broken file.
     """
 
-    nodes, edges = [], []
+    nodes, edges, guides = [], [], []
     mappose = None
+    version = 0
     started = ended = False
     need = 0
 
@@ -60,11 +62,17 @@ def parse_nav(text):
                 edges[-1]["pts"].append((float(parts[1]), float(parts[2])))
                 need -= 1
             elif kw == "NAV":
-                if parts[1] != "1":
+                if parts[1] not in ("1", "2"):
                     raise ValueError("unknown version")
+                version = int(parts[1])
                 started = True
             elif not started:
                 raise ValueError("NAV header missing")
+            elif kw == "GUIDE" and version >= 2:
+                v = [float(p) for p in parts[1:7]]
+                if len(v) != 6:
+                    raise ValueError("bad guide")
+                guides.append(((v[0], v[1]), (v[2], v[3])))
             elif kw == "MAPPOSE":
                 mappose = (float(parts[1]), float(parts[2]), float(parts[3]))
             elif kw == "GRID":
@@ -93,7 +101,7 @@ def parse_nav(text):
     for e in edges:
         e["len"] = sum(math.dist(p, q) for p, q in zip(e["pts"], e["pts"][1:]))
 
-    return {"mappose": mappose, "nodes": nodes, "edges": edges}
+    return {"mappose": mappose, "nodes": nodes, "edges": edges, "guides": guides}
 
 
 class RobotMap:
@@ -263,6 +271,12 @@ class RobotMap:
             problems.append(f"{len(edges)} paths, the robot holds {limits['edges']}")
         if verts > limits["verts"]:
             problems.append(f"{verts} path points, the robot holds {limits['verts']}")
+
+        guides = len(self.nav.get("guides", []))
+        if guides and "guides" not in limits:
+            problems.append(f"{guides} guide surfaces, but the robot's firmware does not know them yet (update it)")
+        elif guides > limits.get("guides", 0):
+            problems.append(f"{guides} guide surfaces, the robot holds {limits['guides']}")
 
         long_names = [n["name"] for n in nodes if len(n["name"].encode("utf-8")) > limits["name"]]
         if long_names:

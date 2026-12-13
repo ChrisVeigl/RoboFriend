@@ -1,29 +1,37 @@
-# Indoor Navigation Robot (ESP32) v0.6.1
+# Indoor Navigation Robot (ESP32) v0.7.0
 
-A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and can correct its pose at each location using wall features seen by the ToF sensor (off by default).
+A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its position while it drives against walls marked in the floor plan ("guide walls") that the ToF sensor sees.
 
 **Sensors:** wheel encoders, MPU6050 (gyro heading), VL53L5CX (8x8 ToF).
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
 
-> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware now runs on the Robofriend (motors through the Raspberry Pi and the Teensy): encoders, motor speed tables (`motorcal`), the floor fit of the turned ToF sensor, the gyro heading, firmware updates over WiFi and the hub link were checked on the robot. Driving over the map on the robot is still being tuned; expect to adjust the constants at the top of `src/main.cpp`.
+> Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The position correction at the guide walls was checked offline on simulated drives (`floorplan/guide_replay_test.py`, and the firmware code gives the same results as the Python prototype there); it has not driven on the real robot yet. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware now runs on the Robofriend (motors through the Raspberry Pi and the Teensy): encoders, motor speed tables (`motorcal`), the floor fit of the turned ToF sensor, the gyro heading, firmware updates over WiFi and the hub link were checked on the robot. Driving over the map on the robot is still being tuned; expect to adjust the constants at the top of `src/main.cpp`.
+
+## What is new in v0.7
+
+- **Position correction while driving, against guide walls.** Walls (and fixed furniture with a flat face) are marked in the floor plan as *guide walls*. While the robot drives, it looks for straight walls at wall height in the distance sensor data, matches them to the guide walls, and corrects x, y and heading a little at a time. Chairs, table legs, bins and people are ignored. See "Guide walls" below; how to mark them is in "Marking the guide walls".
+- **The wall sweeps are gone**: no 12-second turns at locations any more. The commands `scan` and `navscan`, the stored wall scans (`/navscan.bin`, deleted at the first start) and the two sweep settings were removed. A taught route and the settings of v0.6 are converted at the first start (`path_converted`, `settings_converted`); the position correction is switched on.
+- `nav.txt` has **version 2**: it can hold `GUIDE` lines (written by the navigation editor). Version 1 files are still read. Comment lines may now be of any length.
+- `guide` prints what the correction did so far. Events: `guide_found` (first correction after 2 m or more without one); `arrived` tells how many corrections there were and how long ago the last one was.
+- *On arrival assume the exact location* (`snap`) now only applies to maps without guide walls: with guide walls, the corrected position is kept.
 
 ## What is new in v0.6.1
 
-- **Wall sweeps are off by default.** The sweeps for the scan-based pose correction take about 12 seconds per arrival and need clean walls, which a furnished room rarely offers. They can be switched on again in the settings (*Learn the walls at new locations*, *Correct the position on arrival*). Settings stored by v0.6.0 are kept, with the two sweeps switched off once.
+- **Wall sweeps are off by default** (removed in v0.7). The sweeps took about 12 seconds per arrival and needed clean walls, which a furnished room rarely offers.
 - **Sensor recording.** `tofrec on` sends every frame of the distance sensor to the hub, which stores it and draws the points on the floor plan. This is to see what the sensor delivers along walls and through doors, as a basis for a pose correction while driving. See "Sensor recording".
 
 ## What is new in v0.6
 
 - **Driving by the map.** `goto kitchen` finds the shortest way over the paths drawn in the floor-plan editor. No teaching is needed. See "Driving by the map".
 - **Start anywhere near a path.** The route starts at the point of the paths nearest to the robot, so a robot that was stopped on the way can be sent somewhere else at once.
-- **Wall scans for map locations.** The first time the robot arrives at a location it stores the walls it sees there; on later arrivals it corrects its position with them. The scans are kept in `/navscan.bin`. Off by default since v0.6.1.
-- **`at <location> @<degrees>`** tells the robot where it stands and which way it faces. `navscan` stores the walls again, `navscan clear` forgets them.
+- **Wall scans for map locations.** The first time the robot arrives at a location it stores the walls it sees there; on later arrivals it corrects its position with them. Off by default since v0.6.1, removed in v0.7 (replaced by the guide walls).
+- **`at <location> @<degrees>`** tells the robot where it stands and which way it faces.
 - The **Robot tab** of the voice assistant shows the robot on the floor plan and does all of this with the mouse, and the assistant drives the robot **by voice** ("go to the kitchen", "come back home", "stop", "where are you?"). See `../AIHub/Readme.md`, section 4.5.
 - A taught route still works. It is used for names the map does not know, and when no map is loaded.
 
 ## What is new in v0.5
 
-- **Hub link instead of the web interface.** The robot joins your WiFi and connects to the Robofriend voice assistant (`../AIHub`), like the push-to-talk devices do. It reports its position, events, route and scans there and takes commands, keys, settings and the navigation files. The built-in web page, the access point and the captive portal are gone. See "Hub link" below.
+- **Hub link instead of the web interface.** The robot joins your WiFi and connects to the Robofriend voice assistant (`../AIHub`), like the push-to-talk devices do. It reports its position, events and route there and takes commands, keys, settings and the navigation files. The built-in web page, the access point and the captive portal are gone. See "Hub link" below.
 - **One secrets file** for WiFi, hub address and token, shared with the push-to-talk firmware: `../common/robofriend_secrets.h`.
 - **32 marks** instead of 16. The limits of the map (locations, paths, vertices) and of a taught route are defined once in `src/nav_limits.h`; the floor-plan editor reads the same file.
 - **Map upload.** `nav.txt` and `grid.bin` from the floor-plan editor (`floorplan/README.md`) are sent through the hub link, checked completely and then stored.
@@ -39,7 +47,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 1. **Manual override with rejoin.** While the robot drives a route, the numpad keys take over. Afterwards it finds its way back to the path.
 2. **Stairs / edge detection.** The ToF sensor measures the floor plane at start-up. Rays that miss the floor stop the robot.
-3. **Scan-based pose correction.** At each mark the robot sweeps ±90°, extracts wall lines with RANSAC, and stores them. On arrival it compares the live lines with the stored ones and corrects x, y and heading.
+3. **Scan-based pose correction** (removed in v0.7). At each mark the robot swept ±90°, extracted wall lines and compared them on arrival.
 
 > The path file format changed. An older path is ignored at boot; teach the route again.
 
@@ -52,7 +60,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 - **ToF floor model.** At boot, RANSAC fits a plane through the 8x8 range points. That gives sensor height and tilt, so every zone can be turned into a point in the robot frame (forward, left, height above floor). It also decides which row order the sensor uses.
 - **Obstacles:** points between 30 mm and 400 mm above the floor inside the robot corridor. Stop and wait, resume when clear.
 - **Drop-offs:** a floor ray that lands more than 45 mm below floor level, or returns no echo where the floor was seen at start-up, is a drop-off. The robot stops while the last visible floor point is still at least 200 mm away.
-- **Scan correction:** see below.
+- **Position correction:** while driving, straight walls in the sensor data are matched to the guide walls of the map and correct the pose; see "Guide walls".
 
 ## Wiring
 
@@ -160,10 +168,10 @@ To change the WiFi or the hub address, edit the secrets file and upload the firm
 |---|---|
 | Live position | The robot sends its status 10 times a second while it does something, twice a second when idle: state, pose, goal, the map location it stands on, obstacle and edge distances, sensor flags, signal strength, free memory (`mem`: free heap, largest free block, lowest free heap since start, in bytes), whether the sensor recording is on (`rec`), and which map it holds. |
 | Events | Every line the robot prints on the console (`goto`, `waiting`, `cliff`, `arrived`, errors, ...) is sent as an event. |
-| Route and scans | Sent when they change: the map route the robot is driving, otherwise the taught route with its marks or the route being recorded, and the points of the last scan sweep. |
+| Route and guide walls | Sent when they change: the map route the robot is driving, otherwise the taught route with its marks or the route being recorded; and (at most once a second) the wall points it matched to guide walls lately. The status tells how many guide walls the map has and how many corrections were made (`gf`). |
 | Commands | Any console command (`goto kitchen`, `teach`, `mark`, `cal`, ...). |
 | Manual driving | The movement keys. **Dead-man control:** the hub repeats a held key; if the repeats stop (WiFi drop, closed window), the robot stops after 0.7 s. |
-| STOP | Always accepted, also while the robot calibrates or scans. Other commands are refused then. |
+| STOP | Always accepted, also while the robot calibrates. Other commands are refused then. |
 | Settings | Read and change the values in the table below. The robot limits each value to its range and answers with the values it uses. |
 | Map upload | `nav.txt` and `grid.bin` from the floor-plan editor. Each file is checked (size, CRC-32, complete parse) before it replaces the stored one, and only while the robot is idle. |
 | Reboot | |
@@ -176,7 +184,7 @@ The window for all this is the **Robot tab** of the voice assistant: the robot o
 |---|---|
 | Driving | cruise speed, manual speed, manual turn rate, look-ahead, auto-rejoin delay (0 = off) |
 | Safety | obstacle stop distance, robot half width, edge detection on/off, edge stop distance |
-| Pose correction | scan at marks, scan and correct on arrival, snap to mark as fallback |
+| Pose correction | correction at the guide walls on/off (`guideOn`, on), assume the exact location on arrival (`snap`; only for maps without guide walls) |
 | Hardware | ToF distance in front of the axle, ToF column order, invert left / right motor |
 
 Turning edge detection off removes the stairs protection.
@@ -184,7 +192,7 @@ Turning edge detection off removes the stairs protection.
 ### How it works
 
 - The link runs in **its own task**. It reads the robot state and queues requests (keys, commands, abort, settings). Only the main control loop executes them, so a slow network can never delay the motor control or the obstacle and edge checks.
-- The robot is a WebSocket **client** with the role `robot` on the same server as the push-to-talk devices. Messages are JSON; route and scan points and file contents travel in binary frames. The message list is at the top of `../AIHub/robofriend/robot_link.py`.
+- The robot is a WebSocket **client** with the role `robot` on the same server as the push-to-talk devices. Messages are JSON; route points, matched wall points and file contents travel in binary frames. The message list is at the top of `../AIHub/robofriend/robot_link.py`.
 - Uploaded files are written to a temporary file first and then renamed, so a failed upload never damages the stored map.
 
 ## Setup
@@ -215,7 +223,7 @@ pio run -e lolin32_ota -t upload --upload-port 172.22.0.139   # if .local names 
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
 6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll). If `floorcal` fails it says why: frames, valid zones, and the floor inliers for both row orders.
-7. **`scan`**: the robot sweeps ±90° and prints the wall lines it finds. Stand in front of a straight wall: you should get a sharp line with many points. If walls look smeared or no line is found, flip `TOF_COL0_IS_LEFT`.
+7. **Column order**: hold a sheet of paper in front of the left half of the sensor and look at `tof`: the zones it covers must be those of the left side (column 0 is left with `TOF_COL0_IS_LEFT`). If left and right are swapped, change the setting *Distance sensor: column 0 is left*. Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
 
 ### Motor speed curves (`motorcal`)
 
@@ -253,13 +261,13 @@ How a route is made:
 
 **Map and taught route together.** A name is first looked up in the map, then in the taught route. Both use the same frame (the homebase), so they can be mixed; after a map route the robot rejoins the taught route at its nearest point.
 
-**The frame is only as good as the homebase.** The map coordinates assume that the robot really starts where the homebase was drawn, facing that way. An error of 2 degrees there is 35 cm after 10 m. The wall scans (below) reduce the error at the locations; between them the usual odometry drift remains.
+**The frame is only as good as the homebase.** The map coordinates assume that the robot really starts where the homebase was drawn, facing that way. An error of 2 degrees there is 35 cm after 10 m. The guide walls (below) correct the position wherever the robot sees one; between them the usual odometry drift remains.
 
 ## Teaching a route
 
 A taught route needs no floor plan: you drive the way once and mark the locations.
 
-1. Put the robot on the homebase and type `teach`. The pose is reset to (0, 0, 0), the `home` mark is created and a **scan** is made (about 12 s; the robot rotates, keep the area clear).
+1. Put the robot on the homebase and type `teach`. The pose is reset to (0, 0, 0), and the `home` mark is created.
 2. Move the robot by hand or with single keypresses (no Enter needed):
 
    | Key | Action |
@@ -270,17 +278,17 @@ A taught route needs no floor plan: you drive the way once and mark the location
    | 5 or space | stop |
 
    Prefer arcs over spinning on the spot at corners; a spin does not change the stored positions.
-3. At each location: `mark kitchen`. The robot stops and makes a scan sweep, stores the wall lines, and prints `scan_stored` with the number of lines found.
+3. At each location: `mark kitchen`. The robot stops and stores the location (`mark_set`).
 4. `save`.
 
-`retrain` adds another run that is averaged into the stored path. Place the **same number of marks in the same order**; names are filled in automatically. Existing scans are kept (a scan is only made for marks that have none).
+`retrain` adds another run that is averaged into the stored path. Place the **same number of marks in the same order**; names are filled in automatically.
 
-A mark with `scan_lines: 0` (see `list`) has no wall features. That happens in open space or with only round objects. Arrival there falls back to the plain pose snap.
+The guide walls work on a taught route as well, if a map with guide walls is loaded: both use the homebase frame.
 
 ## Driving to locations
 
 - `goto kitchen` or `goto 2`. The robot assumes it starts at the homebase after power-up. A map route starts wherever the robot stands near a path; on a **taught** route, use `at <mark>` after an interrupted trip.
-- Events appear as JSON lines: `goto`, `waiting`, `resumed`, `override`, `rejoin`, `back_on_path`, `cliff`, `relocalized`, `refine_approach`, `arrived`, `aborted`.
+- Events appear as JSON lines: `goto`, `waiting`, `resumed`, `override`, `rejoin`, `back_on_path`, `cliff`, `guide_found`, `arrived`, `aborted`.
 - `!` stops everything immediately.
 
 ### Steering away and rejoining
@@ -297,27 +305,58 @@ A mark with `scan_lines: 0` (see `list`) has no wall features. That happens in o
 - In teach mode and in manual mode, forward motion into an edge is blocked (`teach_blocked` / `override_blocked`).
 - A step *up* or a low object is treated as an obstacle (the robot waits), a step *down* as a drop-off.
 
-## Scan-based pose correction
+## Guide walls: correcting the position while driving
 
-> Off by default since v0.6.1 (settings *Learn the walls at new locations* and *Correct the position on arrival*). A sweep takes about 12 seconds, and chair and table legs or other clutter around a location give few clean wall lines.
+Dead reckoning drifts (roughly 1-3 % of the distance, plus a heading error that grows with every turn). Walls do not. But the distance sensor also sees chairs, table legs, bins and people, and a correction against those would make things worse. So the robot only uses **guide walls**: wall faces (and fixed furniture with a flat face) that you marked in the floor plan as known and stable. The firmware code is in `src/guide_fix.h`; the same algorithm, with the same constants, can be replayed on recordings in the navigation editor (*Test with recordings*, see below), which uses `floorplan/guide_replay.py`.
 
-Dead reckoning drifts. The ToF sensor can see walls, which do not drift.
+**What the robot does** while it drives (route, turning, manual driving), every third of a second:
 
-1. **Teaching:** at each mark the robot sweeps ±90° at 0.4 rad/s using the gyro heading, so the 45° ToF field of view covers about 225°. For each ToF column it keeps the nearest wall-like point (above the floor), converts it to world coordinates with the current pose, and gets a 2D point cloud.
-2. **Features:** sequential RANSAC finds straight lines (walls) with at least 20 points and 0.5 m length. Each line is stored as normal angle and distance relative to the scan centre. Up to 6 lines per mark.
-3. **Replay:** after arriving and aligning, the robot repeats the sweep and extracts the live lines. Each live line is matched to a stored line (similar angle and distance). The heading correction is the weighted mean angle difference; the translation comes from a least-squares fit on the line distances.
-4. **Observability:** two non-parallel walls fix x, y and heading. One wall (or two parallel walls, as in a corridor) fixes heading and only the position component across the wall; the along-wall component stays unchanged.
-5. **Checks:** the correction is rejected (and the pose is simply snapped to the mark) if it is larger than 15° or 300 mm, or if the fit residual exceeds 40 mm.
-6. **Refinement:** if the correction shows the robot is more than 60 mm from the mark, it drives to the mark again (`refine_approach`) and re-aligns before reporting `arrived`.
+1. It keeps the sensor points at wall height (10 to 60 cm above the floor, up to 2.5 m away) of the last 0.6 m of driving. Over that distance the odometry is good, so a wall keeps its shape. Table tops and the floor are outside the height band.
+2. It searches straight lines in them (RANSAC: at least 12 points and 0.4 m long, no gap over 25 cm, at most 4 lines). Chair legs and bins rarely form such lines.
+3. Each line is matched to a guide wall: almost parallel, seen from the room side, lying along the wall, and near where the wall should be. Before the distance is measured the line is turned about the robot until it is parallel, so a heading error is not taken for a shift. The allowed distance starts at 15 cm right after a correction and grows by 4 cm per metre driven without one (at most 60 cm), because the odometry drifts meanwhile. A line without a guide wall, or with two possible ones, is dropped.
+4. The matched lines give a least-squares correction of x, y and heading about the robot. Half of it is applied, at most 4 cm and 1.5° per step while it keeps seeing walls (more after a long stretch without any). It is applied by moving the pose, so the route is followed from the corrected position.
 
-### Map locations
+**What one wall can and cannot do.** A wall beside the robot fixes the heading and the distance to that wall; it cannot tell how far along the wall the robot is. That comes from crossing surfaces: corners, door jambs, a wall ahead. The sensor looks forward with a 45° field of view, so a wall 1 m to the side only comes into view about 2.4 m ahead. In open rooms there may be no guide wall in view for 10 m and more; there the odometry alone carries the position.
 
-Locations of the map are not taught, so their walls are learned on the way:
+**What the simulation shows** (`floorplan/guide_replay_test.py`; drives of about 55 m through the plan with chair legs, bins and a moved sideboard, odometry drifting 1.5 to 2.5 m): the mean position error drops from 0.8 to 0.9 m to about 0.12 m, the heading error at the end from 6 to 13° to 0.3 to 2.5°. Up to 1.5 m after a correction the error across the way is about 3 cm, along the way 4 to 9 cm.
 
-- **First arrival:** if *scan at marks* is on, the robot sweeps and stores the walls for this location (`scan_stored`). Its position at that moment becomes the reference, so let the first visits happen soon after a start from the homebase, when the odometry is still good.
-- **Later arrivals:** if *scan on arrival* is on, the robot sweeps, matches the walls and corrects its pose, as at a taught mark.
-- `navscan` stores the walls again for the location the robot stands on (for example after furniture was moved); `navscan clear` forgets all of them. `list` shows the number of walls per location (`-1` = none stored yet).
-- The scans are stored in `/navscan.bin` with the name and position of their location. After a new map is uploaded, scans of locations that were moved or renamed are dropped; the others stay.
+**Settings and commands.** *Correct the position at the guide walls while driving* (`guideOn`, on) switches it; without `GUIDE` lines in the map it does nothing. `guide` prints the counters: checks, corrections, lines seen, lines without a guide wall, ambiguous lines, rejected fits, the distance since the last correction and the longest computing time of one check (`max_us`; it runs in the main loop and should stay well below 20 ms). `at <location>` and `teach` start over: the points seen before belong to the old position. The Robot tab draws the guide walls (teal) and the wall points the robot matched to them lately.
+
+**What to watch on the robot.** Drive along a corridor with `guide` before and after: `fixes` should grow, `ambiguous` and `bad_fit` stay small. Many `no_surface` lines near a guide wall mean the wall is not where the plan says (or the homebase is off): check it with a sensor recording (navigation editor, *Recordings*). If the robot jumps sideways near a wall, switch that guide wall off.
+
+## Marking the guide walls
+
+Everything happens in the **navigation editor**; no command-line options are needed:
+
+```bash
+cd floorplan
+python3 nav_editor.py
+```
+
+(or *Open editor* in the Robot tab of the AI hub, page *Drive*). The guide walls are kept in `floorplan/guides.json` (map frame, metres) and saved together with the project (*File, Save*, Ctrl+S). *Export for robot* copies the switched-on ones into `nav.txt`, and the map upload brings them to the robot.
+
+1. **After changing the floor plan in Inkscape**, just start the editor (or switch back to it, if it is open). It sees that `floorplan.svg` has changed and offers to make the map again (`generate_map.py`, about 10 seconds; also *File, Make the map again from floorplan.svg*). Then it suggests the guide walls again and **keeps your choices**: a face that is still in the plan (even moved by a few centimetres) stays on or off as you set it, guide walls you drew yourself are kept, new faces are marked *NEW* in the list and in violet on the map, and the status line says how many faces are new or gone. On the very first start it makes the suggestion from scratch.
+
+2. **Look at the suggestion.** On the map (toolbar button *Guide walls*), **teal** lines are switched on, with an arrow to the room side and their number; **orange dashed** lines are switched off (faces of furniture); **grey dashed** lines are walls hidden behind drawn furniture. Zoom in to see the arrows and numbers of the switched-off ones too. Every straight wall face of at least 1 m that faces a drivable room is suggested and switched on. The list *Guide walls* on the right shows the switched-on ones first, with their length and room; clicking an entry shows it on the map. *View, Guide walls: also the switched-off ones* hides the orange and grey ones.
+
+3. **Switch guide walls on or off**: double-click the line on the map or the entry in the list, press Space, or right-click it. Undo (Ctrl+Z) works.
+   - Switch **off** walls that are glass or have glass parts at 10 to 60 cm, walls with radiators, shelves, boxes or pictures standing out, walls that are usually hidden behind things not in the plan (sofas, plants, stacked chairs), and walls the plan does not show where they really are.
+   - Switch **on** fixed furniture whose face reaches down into the band of 10 to 60 cm above the floor: kitchen plinths, built-in cabinets, a counter with a closed front. Tables and chairs never: the sensor sees legs.
+   - Two guide walls closer than 10 cm side by side (both faces of a thin wall, a plinth just in front of a wall) make a line ambiguous; keep one.
+   - At most 64 can be switched on (`NAV_MAX_GUIDES`, `src/nav_limits.h`); the counter under the list and the *Check* box show how many are.
+
+4. **Draw a guide wall yourself** where the plan has none (a plinth under a worktop, a cabinet that is not drawn as one face): tool *Draw guide wall* (G), zoom in, press on one end of the **visible face** (the face the robot sees at 10 to 60 cm, for a kitchen run the plinth, not the worktop edge) and drag to the other end. The arrow points to the side with more drivable floor; if it points into the wall, right-click the line and choose *Flip the room side*. Make it at least 0.5 m long; the robot needs 0.4 m of it in view. Drawn guide walls can be deleted (Del); suggested ones can only be switched off, because the next suggestion would bring them back.
+
+5. **Check with real drives (recommended).** Record a few drives along corridors and walls (Robot tab, *Service*, *Start recording*); the hub saves them in `floorplan/recordings/`.
+   - The toolbar button *Recordings* lays what the sensor saw over the plan: red = seen at wall height, orange = low objects, magenta = something the plan does not show, blue = the sensor looked through something drawn, grey = the way of the robot. A guide wall should have a red line right on it. Red lines beside a wall mean the plan (or the homebase) is off there.
+   - *Test with recordings* (under the list) replays the recordings with the guide walls switched on now, as the robot would. The map then shows the measured way (grey dashed), the corrected way (black) and the sensor points matched to a guide wall (cyan); a message lists per recording how often the position was corrected, the longest stretch without a guide wall, and how far the wall points lie from the guide walls without and with the correction (no ground truth needed: a better position puts the walls where they are drawn). Switch off a guide wall that pulls the track away from where the robot really drove; switch on more walls, or draw some, where the stretches without a guide wall are long. *View, Clear the test result* removes it.
+   - Only recordings made with the map that is on the robot now are used: if the homebase was moved since, they no longer fit. *View, Recordings: also those made with another map* takes them anyway.
+
+6. **Export and upload.** *Export for robot* (Ctrl+E) saves the guide walls and writes `nav.txt` with one `GUIDE` line per switched-on guide wall, converted to the homebase frame; the export message says how many. Then *Upload map to robot* in the Robot tab (page *Drive*); the robot reports `Map loaded: ... guide walls`.
+
+After a change of the guide walls, export and upload again. Moving or renaming locations does not affect them.
+
+The scripts behind these steps can still be run on their own (`floorplan/guide_replay.py` prints the replay in more detail and writes `map/guide_replay.png`; `floorplan/scan_overlay.py` writes the overlay for Inkscape), see `floorplan/README.md`.
 
 ## Sensor recording
 
@@ -326,7 +365,8 @@ To judge what the distance sensor can contribute to the position while the robot
 - `tofrec on` / `tofrec off` (or *Start recording* in the Robot tab, page *Service*). The recording also ends when the hub connection is lost.
 - While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 468 bytes each (about 7 KB per second). Driving is not affected.
 - A frame holds the time, the pose (x, y, heading at the time of the frame), the state, and for each of the 64 zones the status and the measured point in the robot frame: x forward from the axle centre, y to the left, z above the floor, in mm. The floor fit and the sensor offset are already applied, so these are the same points the obstacle and wall detection use.
-- The recordings are also the basis for correcting the floor plan: `floorplan/scan_overlay.py` lays them over the drawing (`floorplan/README.md`, "Correcting the plan with the robot's sensor").
+- The recordings are also the basis for correcting the floor plan: the navigation editor (*Recordings*) and `floorplan/scan_overlay.py` lay them over the drawing (`floorplan/README.md`, "Correcting the plan with the robot's sensor").
+- The navigation editor replays them with the position correction at the guide walls (*Test with recordings*, see "Marking the guide walls", step 5).
 - The hub writes the frames to `floorplan/recordings/tof_<date>_<time>.jsonl` and draws them on the floor plan; see `../AIHub/Readme.md`, section 4.5. The exact layout of the frame and the file is described in `../AIHub/robofriend/robot_recording.py`.
 - The status message shows `"rec":1` while the recording is on.
 
@@ -336,18 +376,18 @@ To judge what the distance sensor can contribute to the position while the robot
 |---|---|
 | `help`, `status`, `list`, `tof`, `imu`, `wifi`, `motors` | information (`imu`: up direction in the gyro frame, gyro bias, current yaw rate, heading, standing still) |
 | `test`, `motorcal`, `cal`, `dist`, `scale <mm>` | motor test, motor speed curves (stored on the Teensy) and calibration |
-| `floorcal`, `scan` | ToF floor plane fit, test sweep |
+| `floorcal` | ToF floor plane fit |
 | `tofrec on` / `off` | send every distance sensor frame to the hub (sensor recording) |
 | `teach`, `retrain`, `mark [name]`, `save`, `cancel` | training |
 | `goto <name or id>`, `resume` | drive to a location of the map or of the taught route; rejoin after manual driving |
 | `at <name or id> [@deg]` | the robot stands on this location (optional heading) |
-| `navscan`, `navscan clear` | store the walls of the map location the robot stands on; forget all |
+| `guide` | counters of the position correction at the guide walls |
 | `clear` | delete the taught route |
 | `!` | emergency stop |
 
 ## Tuning
 
-The speeds, safety distances, scan options and orientation flags listed under "Hub link" can be changed at runtime through the hub; their values in `main.cpp` (`DEF_*`) are only the factory defaults.
+The speeds, safety distances, the guide wall switch and orientation flags listed under "Hub link" can be changed at runtime through the hub; their values in `main.cpp` (`DEF_*`) are only the factory defaults.
 
 | Constant | Effect |
 |---|---|
@@ -356,17 +396,21 @@ The speeds, safety distances, scan options and orientation flags listed under "H
 | `OBST_STOP_MM`, `OBST_MIN_Z_MM`, `OBST_MAX_Z_MM` | obstacle distance and height band |
 | `CLIFF_DROP_MM`, `CLIFF_STOP_MM`, `CLIFF_MIN_ZONES` | edge detection sensitivity |
 | `OVERRIDE_RESUME_MS`, `REJOIN_*`, `FOLLOW_MAX_DEVIATION_MM` | manual override and rejoin |
-| `SCAN_HALF_RAD`, `SCAN_W` | sweep width and speed |
-| `LINE_TOL_MM`, `LINE_MIN_LEN_MM`, `MATCH_*`, `CORR_MAX_*` | line extraction, matching and acceptance limits |
-| `DEF_SCAN_AT_MARKS`, `DEF_SCAN_AT_ARRIVAL` | defaults of the two sweep settings (both off) |
+| `GF_Z_MIN_MM`, `GF_Z_MAX_MM`, `GF_DEF_RANGE_MM` (`src/guide_fix.h`) | height band and range of the wall points |
+| `GF_LINE_*`, `GF_WINDOW_MM` | line extraction: tolerance, minimum points and length, largest gap; driving distance of the point window |
+| `GF_MATCH_ANGLE_DEG`, `GF_GATE_MM`, `GF_GATE_GROWTH`, `GF_GATE_MAX_MM`, `GF_AMBIGUOUS_MM` | matching a line to a guide wall |
+| `GF_GAIN`, `GF_MAX_STEP_MM`, `GF_MAX_STEP_DEG`, `GF_FIT_MAX_RMS_MM` | how much of a correction is applied per step, and when a fit is rejected |
+| `DEF_GUIDE_ON`, `GUIDE_FOUND_MM` (`src/main.cpp`) | default of the switch; distance without correction after which `guide_found` is reported |
+
+Change a `GF_*` constant in `src/guide_fix.h` and the matching one at the top of `floorplan/guide_replay.py` together, so the offline replay keeps showing what the robot does.
 
 ## Limitations
 
 - **Edge detection needs a downward-tilted sensor.** Edges closer than the steepest floor ray (about 100 mm ahead) are not visible. The robot reacts at 200 mm, which leaves a margin. Very dark or glossy floors can give no echo and may cause false drop-off alarms; the check needs at least 2 zones and only counts zones that saw the floor at start-up.
 - **Thin obstacles** (chair legs, cables) can slip between the 8x8 zones. Glass and mirrors are not seen.
-- **Scan correction needs walls.** In open space, hallways of featureless shape, or with moving objects around the mark, no correction is made and the plain snap is used. People walking through the sweep can create false lines; the residual check rejects most of them.
-- **Sweeps cost time** (about 12 s per mark at teaching and at arrival), which is why they are off by default.
-- **No absolute reference.** Without a magnetometer, beacons or a map, the pose is relative to the homebase. Between marks the usual odometry drift remains (roughly 1-3 % of distance).
+- **The correction needs guide walls in view.** In open rooms, or where furniture hides the walls, nothing is corrected and the odometry drifts as before. A side wall does not correct the position along it. A wrongly drawn or wrongly marked guide wall pulls the robot off; the gate, the ambiguity check and the fit check catch most of that, not all.
+- **Not tried on the real robot yet.** Whether the real sensor gives clean enough wall lines at flat angles and 2 to 2.5 m is what recordings and `guide` will show.
+- **No absolute reference beyond the plan.** The pose is relative to the homebase; the guide walls only help if the homebase and the plan are right.
 - **IMU gaps:** reading a ToF frame blocks the I2C bus for about 25 ms. A second I2C bus (`Wire1`) for the MPU6050 would remove this.
 - **The wheel base and the gyro scale** are calibrated against each other. Gyro scale error (a few percent) is not corrected.
 
@@ -380,8 +424,8 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ algotest.cpp -o algotest && 
 g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ linktest.cpp -o linktest && ./linktest
 ```
 
-- **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), RANSAC wall extraction, and the pose correction (a known 5° / (-60, 40) mm error is recovered).
-- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route and scan frames, that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while scanning, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4. It also **drives over the map** with a simple model of the robot (it moves as commanded, nothing in the way): route and arrival, the final turn, STOP halfway and a new goal from there, refusing far from the paths, `at` with and without a heading, the fallback to the taught route, storing, keeping and dropping wall scans, and location names that need escaping. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`. It also checks that the wall sweeps are off by default and switched off in settings stored by v0.6.0, and the sensor recording frames (`tofrec`).
+- **`algotest`** checks the floor fit (height, pitch, row order), obstacle and drop-off detection (flat floor, obstacle at 300 mm, edge at 450 mm, deep drop without echo, edge at 150 mm), and the position correction at the guide walls (`src/guide_fix.h`): a map with `GUIDE` lines is read, a side wall corrects a 120 mm / 3° error across the way and the heading but not along it, a wall ahead then corrects along the way, and clutter, a table top and a wall seen from its back give no correction.
+- **`linktest`** plays the hub: it checks the hello message (role, token, limits), status rate and content, events, route frames and the matched wall points (at most once a second), that keys, commands and STOP are only queued by the link task and executed by the main loop, the dead-man stop, that commands are refused while calibrating, settings limits, the file upload (pieces, CRC, invalid and cut-off maps, wrong size, upload while driving, timeout, failed write), reconnecting, and the conversion of `settings.bin` and `path.bin` written by v0.4 and v0.6. It also **drives over the map** with a simple model of the robot (it moves as commanded, nothing in the way): route and arrival, the final turn, STOP halfway and a new goal from there, refusing far from the paths, `at` with and without a heading, the fallback to the taught route, a map with guide walls (status, arrival without snapping, `guide`, `at` forgets the old points, `GUIDE` lines refused in a version 1 file), and location names that need escaping. With a folder as argument it writes every message the robot sent to `messages.jsonl`; a second argument is an exported `grid.bin` to upload: `./linktest /tmp floorplan/nav/grid.bin`. It also checks that the guide correction is on by default and in settings converted from v0.6, and the sensor recording frames (`tofrec`).
 - **`usbmotortest`** checks the drive lines written to the USB serial port: field order (left, then right), each on a line of its own, value limits, motor inversion, the 40 ms rate limit with an immediate stop, keep-alives, no blocking on a full buffer, the path from the wheel controller, and the traffic (about 300 bytes for a command that changes 50 times a second). Run it with and without a duration:
 
 ```
@@ -389,7 +433,7 @@ g++ -std=gnu++17 -O1 -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotor
 g++ -std=gnu++17 -O1 -DUSB_MOTOR_DURATION_MS=500 -I test_stubs -I src $J -x c++ usbmotortest.cpp -o usbmotortest500 && ./usbmotortest500
 ```
 
-- **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"), including routes that start somewhere on a path. Give it an export folder to test real files as well:
+- **`navtest`** checks `src/nav_map.h`, the loader and router for the navigation graph drawn with the floor-plan editor (see `floorplan/README.md`, "Navigation editor"), including routes that start somewhere on a path and `GUIDE` lines (version 2, limits, normals). Give it an export folder to test real files as well (it also checks the length and normal of every exported guide wall):
 
 ```
 g++ -std=gnu++17 -O1 -Wall -I src navtest.cpp -o navtest && ./navtest floorplan/nav

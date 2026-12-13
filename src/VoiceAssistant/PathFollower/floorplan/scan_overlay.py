@@ -319,9 +319,8 @@ def uninstall(svg_file):
 
 
 # ---------------------------------------------------------------- main ------------------------------
-def build(files, max_drive=0.0, tolerance=TOLERANCE_M, force=False, quiet=False):
-    """Combine the recordings and write the pictures and the report. Returns the report (dict)."""
-    say = (lambda *a: None) if quiet else print
+def combine(files, max_drive=0.0, force=False, say=lambda *a: None):
+    """The recordings in one Overlay. Returns (overlay, skipped [{file, why}]). Also used by nav_editor.py."""
     ov = Overlay()
     skipped = []
     for path in files:
@@ -338,6 +337,13 @@ def build(files, max_drive=0.0, tolerance=TOLERANCE_M, force=False, quiet=False)
             continue
         ov.add(name, track, pts)
         say(f'  {name}: {len(track)} frames, {len(pts)} points')
+    return ov, skipped
+
+
+def build(files, max_drive=0.0, tolerance=TOLERANCE_M, force=False, quiet=False):
+    """Combine the recordings and write the pictures and the report. Returns the report (dict)."""
+    say = (lambda *a: None) if quiet else print
+    ov, skipped = combine(files, max_drive, force, say)
 
     unknown, through, unknown_list, through_list = ov.differences(tolerance)
     overlay = ov.render(unknown, through)

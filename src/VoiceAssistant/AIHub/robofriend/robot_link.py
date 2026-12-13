@@ -10,21 +10,23 @@ Protocol (JSON text frames with a "type", see ../PathFollower/README.md)
 -----------------------------------------------------------------------
 robot -> hub
   hello      role, name, token, fw, boot (random per robot start), limits {nodes, edges, verts, name,
-             route_pts, marks, file, chunk}
+             route_pts, marks, file, chunk, guides}
   status     s (state), x, y (mm), th (deg), v, w, idx, tgt (goal), at
              (map location the robot stands on), obst, cliff, blk, clf,
              fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
-             nav {ok, crc, nodes, edges, grid, scans}, mem {free, blk, min}, rec, up  (2 - 10 per second)
+             nav {ok, crc, nodes, edges, grid, guides}, gf {on, n, blind}, mem {free, blk, min}, rec, up
+             (2 - 10 per second; gf: position correction at the guide walls - on, corrections, mm since the last)
   event      seq, line (one JSON line of the robot's console). seq counts from 1 at every robot start;
              on a new connection the robot sends its recent events again. The link drops those it has
              already (same boot, seq not higher) and numbers the rest itself, so events_after() keeps
              working across robot restarts.
   path       v, src (path = taught route, rec = recording, nav = the map
-             route the robot is driving), n, nb, marks [{n, x, y, th, idx, l}]
+             route the robot is driving), n, nb, marks [{n, x, y, th, idx}]
              followed by binary frames "PATH" + uint16 first point +
              int16 x, y per point (cm): n route points, then nb points of
              the stored route while a new one is recorded
-  scan       v, n, followed by binary frames "SCAN" (same layout)
+  scan       v, n, followed by binary frames "SCAN" (same layout): the wall points the robot matched to
+             guide walls lately (at most once a second)
   binary frames "TOFR": the distance sensor while recording (robot_recording.py)
   settings   values {key: {v, mn, mx}}  (switches have only v)
   ack        id, ok, err      answer to a cmd with an id

@@ -14,7 +14,7 @@ along the map's paths, starting wherever it stands near a path; manual
 driving with the keys (stops 0.7 s after the last key), STOP, "at
 <location> [@degrees]", settings, map upload with the same checks as the
 firmware (size, CRC, content). It has no sensors: no obstacles, no
-scans, no teaching.
+position correction at the guide walls (it never drifts), no teaching.
 
     pip install websockets
 """
@@ -35,9 +35,9 @@ from websockets.asyncio.client import connect
 
 from robofriend.robot_recording import pack_frame
 
-VERSION = "0.6.1-sim"
+VERSION = "0.7.0-sim"
 LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15, "route_pts": 1500,
-          "marks": 32, "file": 32768, "chunk": 4096}
+          "marks": 32, "file": 32768, "chunk": 4096, "guides": 64}
 SPACING_MM = 50.0
 SNAP_MM = 800.0              # a goto works while the robot is this close to a path
 AT_MM = 200.0                # the robot counts as standing on a location within this distance
@@ -48,7 +48,8 @@ TICK = 0.02
 def parse_nav(text):
     """nav.txt -> {"nodes": [...], "edges": [...]}; raises ValueError like the firmware refuses."""
 
-    nodes, edges = [], []
+    nodes, edges, guides = [], [], []
+    version = 0
     started = ended = False
     need = 0
 
@@ -65,13 +66,18 @@ def parse_nav(text):
 
         try:
             if kw == "NAV":
-                if parts[1] != "1":
+                if parts[1] not in ("1", "2"):
                     raise ValueError("bad_version")
+                version = int(parts[1])
                 started = True
             elif not started:
                 raise ValueError("no_header")
             elif kw in ("MAPPOSE", "GRID"):
                 pass
+            elif kw == "GUIDE" and version >= 2 and not need:
+                if len(parts) != 7 or len(guides) >= LIMITS["guides"]:
+                    raise ValueError("bad_guide")
+                guides.append([float(p) for p in parts[1:7]])
             elif need:
                 if kw != "V":
                     raise ValueError("vertex_expected")
@@ -109,7 +115,7 @@ def parse_nav(text):
     for e in edges:
         e["len"] = sum(math.dist(p, q) for p, q in zip(e["pts"], e["pts"][1:]))
 
-    return {"nodes": nodes, "edges": edges}
+    return {"nodes": nodes, "edges": edges, "guides": guides}
 
 
 def valid_grid(data):
@@ -281,7 +287,7 @@ class SimRobot:
             "wTeleop": {"v": 1.0, "mn": 0.3, "mx": 2.0}, "lookahead": {"v": 150, "mn": 80, "mx": 350},
             "resumeMs": {"v": 3000, "mn": 0, "mx": 30000}, "obstStop": {"v": 250, "mn": 100, "mx": 800},
             "halfWidth": {"v": 100, "mn": 40, "mx": 300}, "cliffOn": {"v": 1},
-            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "scanMarks": {"v": 0}, "scanArrival": {"v": 0},
+            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "guideOn": {"v": 1},
             "snap": {"v": 1}, "tofOffsetX": {"v": 70, "mn": -100, "mx": 300}, "col0Left": {"v": 1},
             "motorInvL": {"v": 0}, "motorInvR": {"v": 0},
         }
@@ -315,7 +321,7 @@ class SimRobot:
         pose = re.search(r"^MAPPOSE\s+(\S+)\s+(\S+)\s+(\S+)", data.decode("utf-8"), re.M)
         self.mappose = (float(pose.group(1)), float(pose.group(2)), math.radians(float(pose.group(3)))) if pose else None
         self.emit(event="nav_loaded", nodes=len(self.nav["nodes"]), edges=len(self.nav["edges"]),
-                  grid=1 if self.grid else 0, crc=self.nav_crc, scans=0)
+                  guides=len(self.nav["guides"]), grid=1 if self.grid else 0, crc=self.nav_crc)
         self.node_from_pose()
 
     def find_node(self, text):
@@ -409,7 +415,11 @@ class SimRobot:
         elif cmd == "list":
             for i, n in enumerate(self.nav["nodes"] if self.nav else []):
                 self.emit(location=i, name=n["name"], x=round(n["x"]), y=round(n["y"]), th_deg=n["th"],
-                          scan_lines=-1, here=1 if i == self.node else 0)
+                          here=1 if i == self.node else 0)
+        elif cmd == "guide":
+            self.emit(guide={"on": 1, "surfaces": len(self.nav["guides"]) if self.nav else 0, "frames": 0, "updates": 0,
+                             "fixes": 0, "lines": 0, "matched": 0, "no_line": 0, "no_surface": 0, "ambiguous": 0,
+                             "bad_fit": 0, "blind_mm": 0, "max_us": 0})
         elif cmd == "status":
             self.emit(state=self.state, x=round(self.x), y=round(self.y), th_deg=round(math.degrees(self.th), 1))
         elif cmd in ("!", "stop"):
@@ -534,7 +544,7 @@ class SimRobot:
                 self.node = self.target
                 self.state = "IDLE"
                 self.end_route()
-                self.emit(event="arrived", mark=node["name"], scan_corrected=0, map=1)
+                self.emit(event="arrived", mark=node["name"], map=1, guide_fixes=0, blind_mm=0)
             else:
                 self.v, self.w = 0.0, math.copysign(max(0.5, min(1.5, 2.0 * abs(err))), err)
 
@@ -568,7 +578,8 @@ class SimRobot:
             "nav": {"ok": 1 if self.nav else 0, "crc": self.nav_crc,
                     "nodes": len(self.nav["nodes"]) if self.nav else 0,
                     "edges": len(self.nav["edges"]) if self.nav else 0, "grid": 1 if self.grid else 0,
-                    "scans": 0},
+                    "guides": len(self.nav["guides"]) if self.nav else 0},
+            "gf": {"on": 1, "n": 0, "blind": 0},
             "mem": {"free": 160000, "blk": 110000, "min": 150000}, "rec": 1 if self.tofrec else 0,
             "up": int(time.monotonic() - self.started)})
 

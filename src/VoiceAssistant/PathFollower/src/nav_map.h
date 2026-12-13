@@ -1,7 +1,8 @@
 // nav_map.h - navigation graph from the floor-plan editor (floorplan/nav_editor.py) for the ESP32.
 //
 // The editor exports two files (see floorplan/README.md, "Navigation editor"):
-//   nav.txt   homebase, named locations (nodes) and drivable paths (edges) in the HOMEBASE frame:
+//   nav.txt   homebase, named locations (nodes), drivable paths (edges) and guide surfaces (walls for
+//             the pose correction while driving, see guide_fix.h) in the HOMEBASE frame:
 //             x = direction the robot faces on the homebase, y = to its left, millimetres.
 //             This is the frame of the firmware's odometry pose, so no transformation is needed.
 //   grid.bin  optional coarse drivable grid (1 bit per cell) in the MAP frame; MAPPOSE in nav.txt
@@ -28,19 +29,23 @@
 #include <ctype.h>
 
 #include "nav_limits.h"
-#define NAV_FORMAT_VERSION 1
+#define NAV_FORMAT_VERSION 2      // version 1 (no guide surfaces) is read as well
 static_assert(NAV_MAX_NODES <= 127 && NAV_MAX_EDGES <= 127, "node and edge ids are stored in (u)int8_t");
 static_assert(NAV_MAX_VERTS <= 65535, "vertex indices are uint16_t");
 
 struct NavPt   { float x, y; };                                  // mm
 struct NavNode { char name[NAV_MAX_NAME_BYTES + 1]; float x, y, th; bool hasTh; };   // mm, mm, rad (homebase frame)
 struct NavEdge { uint8_t a, b; uint16_t first, n; float len; };  // vertices verts[first .. first+n-1], a -> b
+// Guide surface: the visible face of a wall from (ax, ay) to (bx, by), unit normal (nx, ny) pointing into the room
+struct NavGuide { float ax, ay, bx, by, nx, ny; };                // mm, mm, mm, mm, unit
 
 struct NavGraph {
   NavNode  nodes[NAV_MAX_NODES];
   NavEdge  edges[NAV_MAX_EDGES];
   NavPt    verts[NAV_MAX_VERTS];
-  uint8_t  nNodes, nEdges;
+  NavGuide guides[NAV_MAX_GUIDES];
+  uint8_t  nNodes, nEdges, nGuides;
+  uint8_t  version;                // of the file (NAV line)
   uint16_t nVerts;
   float    mapX, mapY, mapTh;      // homebase pose in the map frame (mm, mm, rad)
   bool     hasGrid;                // nav.txt refers to grid.bin
@@ -68,6 +73,9 @@ static bool navParseLine(NavGraph& g, const char* raw) {
   char buf[96];
   size_t n = strlen(raw);
   while (n && (raw[n - 1] == '\n' || raw[n - 1] == '\r' || raw[n - 1] == ' ')) n--;
+  const char* t = raw;
+  while (*t == ' ' || *t == '\t') t++;
+  if (*t == '#') return true;                              // comments may be of any length
   if (n >= sizeof(buf)) return navFail(g, "line_too_long");
   memcpy(buf, raw, n); buf[n] = 0;
   char* s = buf;
@@ -93,7 +101,9 @@ static bool navParseLine(NavGraph& g, const char* raw) {
   }
 
   if (!strncmp(s, "NAV ", 4)) {
-    if (atoi(s + 4) != NAV_FORMAT_VERSION) return navFail(g, "unsupported_version");
+    int v = atoi(s + 4);
+    if (v < 1 || v > NAV_FORMAT_VERSION) return navFail(g, "unsupported_version");
+    g.version = (uint8_t)v;
     g.started = true;
     return true;
   }
@@ -129,6 +139,20 @@ static bool navParseLine(NavGraph& g, const char* raw) {
     NavEdge& e = g.edges[g.nEdges++];
     e.a = (uint8_t)a; e.b = (uint8_t)b; e.first = g.nVerts; e.n = (uint16_t)nv; e.len = 0;
     g.vertsLeft = nv;
+    return true;
+  }
+  if (!strncmp(s, "GUIDE ", 6)) {
+    float ax, ay, bx, by, nx, ny;
+    if (g.version < 2) return navFail(g, "unknown_keyword");
+    if (sscanf(s + 6, "%f %f %f %f %f %f", &ax, &ay, &bx, &by, &nx, &ny) != 6) return navFail(g, "bad_GUIDE");
+    if (g.nGuides >= NAV_MAX_GUIDES) return navFail(g, "too_many_guides");
+    float ux = bx - ax, uy = by - ay, L = sqrtf(ux * ux + uy * uy), nl = sqrtf(nx * nx + ny * ny);
+    if (L < 100.0f) return navFail(g, "guide_too_short");
+    ux /= L; uy /= L;
+    if (nl < 0.5f || nl > 1.5f || fabsf(ux * nx + uy * ny) > 0.2f * nl) return navFail(g, "bad_guide_normal");
+    float px = -uy, py = ux;                               // exact normal, on the side the file gives
+    if (px * nx + py * ny < 0) { px = -px; py = -py; }
+    g.guides[g.nGuides++] = {ax, ay, bx, by, px, py};
     return true;
   }
   if (!strncmp(s, "GRID", 4)) { g.hasGrid = true; return true; }

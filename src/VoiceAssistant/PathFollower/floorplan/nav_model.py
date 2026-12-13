@@ -14,14 +14,21 @@ The nav graph:
 The robot finds a route with Dijkstra over the edges and joins the edge polylines into one breadcrumb
 chain, which the existing pure-pursuit follower drives.
 
+Guide surfaces (guides.json, GuideSet below): the walls the robot corrects its position against while it
+drives. They are suggested from the floor plan (guide_replay.suggest) and switched on or off in the editor;
+the switched-on ones ("use": true) are exported as GUIDE lines.
+
 Only numpy and Pillow are needed.
 """
-import heapq, json, math, os, re, struct
+import heapq, json, math, os, re, struct, zlib
 import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NAV_FORMAT_VERSION = 1
+NAV_FORMAT_VERSION = 2          # 2: GUIDE lines (the firmware reads 1 and 2)
+GUIDES_FILE = os.path.join(HERE, 'guides.json')
+MAP_DIR = os.path.join(HERE, 'map')
+PLAN_SVG = os.path.join(HERE, 'floorplan.svg')
 
 LIMITS_HEADER = os.path.join(HERE, '..', 'src', 'nav_limits.h')
 
@@ -34,7 +41,8 @@ def read_limits(path=LIMITS_HEADER):
             m = re.match(r'\s*#define\s+(NAV_\w+)\s+(\d+)', line)
             if m:
                 vals[m.group(1)] = int(m.group(2))
-    need = ('NAV_MAX_NODES', 'NAV_MAX_EDGES', 'NAV_MAX_VERTS', 'NAV_MAX_NAME_BYTES', 'NAV_MAX_ROUTE_PTS')
+    need = ('NAV_MAX_NODES', 'NAV_MAX_EDGES', 'NAV_MAX_VERTS', 'NAV_MAX_NAME_BYTES', 'NAV_MAX_ROUTE_PTS',
+            'NAV_MAX_GUIDES')
     missing = [k for k in need if k not in vals]
     if missing:
         raise RuntimeError(f'{path}: missing {", ".join(missing)}')
@@ -48,6 +56,183 @@ MAX_EDGES = _LIM['NAV_MAX_EDGES']
 MAX_VERTS = _LIM['NAV_MAX_VERTS']            # polyline vertices of all edges together
 MAX_NAME_BYTES = _LIM['NAV_MAX_NAME_BYTES']
 MAX_ROUTE_M = _LIM['NAV_MAX_ROUTE_PTS'] * PATH_SPACING_MM / 1000.0
+MAX_GUIDES = _LIM['NAV_MAX_GUIDES']
+
+
+def load_guides(path=GUIDES_FILE):
+    """The switched-on guide surfaces of guides.json (map frame, metres), [] if there is no such file.
+    Raises ValueError for a broken file."""
+    if not path or not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding='utf-8') as f:
+            items = json.load(f)['guides']
+        out = []
+        for g in items:
+            if not g.get('use'):
+                continue
+            x1, y1, x2, y2, nx, ny = (float(g[k]) for k in ('x1', 'y1', 'x2', 'y2', 'nx', 'ny'))
+            out.append(dict(id=g.get('id'), x1=x1, y1=y1, x2=x2, y2=y2, nx=nx, ny=ny))
+        return out
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        raise ValueError(f'{os.path.basename(path)}: {ex}') from None
+
+
+def file_crc(path):
+    """CRC-32 of a file's bytes, None if it does not exist."""
+    try:
+        with open(path, 'rb') as f:
+            return zlib.crc32(f.read())
+    except OSError:
+        return None
+
+
+def map_is_stale(map_dir=MAP_DIR, svg=PLAN_SVG):
+    """True if floorplan.svg was changed after the map (map/) was made from it, or there is no map yet."""
+    meta_file = os.path.join(map_dir, 'map.json')
+    if not os.path.exists(meta_file):
+        return True
+    if not os.path.exists(svg):
+        return False
+    with open(meta_file, encoding='utf-8') as f:
+        meta = json.load(f)
+    if 'source_crc' in meta:                         # written by generate_map.py
+        return meta['source_crc'] != file_crc(svg)
+    return os.path.getmtime(svg) > os.path.getmtime(meta_file)
+
+
+def plan_stamp(map_dir=MAP_DIR, svg=PLAN_SVG):
+    """Names the floor plan and map the guide suggestion was made from (changes with either)."""
+    return '%08x-%08x' % (file_crc(svg) or 0, file_crc(os.path.join(map_dir, 'drivable.png')) or 0)
+
+
+# ---------------------------------------------------------------- guide surfaces -------------------
+GUIDE_KEYS = ('id', 'use', 'kind', 'x1', 'y1', 'x2', 'y2', 'nx', 'ny', 'blocked')
+
+
+def same_face(a, b, dist_m=0.06, overlap=0.5):
+    """True if guides a and b are (nearly) the same wall face: parallel, same side, close, overlapping."""
+    if a['nx'] * b['nx'] + a['ny'] * b['ny'] < 0.95:
+        return False
+    ux, uy = a['x2'] - a['x1'], a['y2'] - a['y1']
+    La = math.hypot(ux, uy)
+    Lb = math.hypot(b['x2'] - b['x1'], b['y2'] - b['y1'])
+    if La < 1e-6 or Lb < 1e-6:
+        return False
+    ux, uy = ux / La, uy / La
+    mx, my = (b['x1'] + b['x2']) / 2 - a['x1'], (b['y1'] + b['y2']) / 2 - a['y1']
+    if abs(mx * -uy + my * ux) > dist_m:
+        return False
+    t1 = (b['x1'] - a['x1']) * ux + (b['y1'] - a['y1']) * uy
+    t2 = (b['x2'] - a['x1']) * ux + (b['y2'] - a['y1']) * uy
+    common = min(La, max(t1, t2)) - max(0.0, min(t1, t2))
+    return common >= overlap * min(La, Lb)
+
+
+class GuideSet:
+    """
+    All guide surfaces of guides.json (map frame, metres): the suggested ones ("wall", "furniture") and
+    the ones drawn by hand ("custom"), each switched on ("use": true) or off. "plan" names the floor
+    plan the suggestion was made from (plan_stamp): when the plan changes, the editor suggests again
+    and keeps the choices made for the faces that are still there (merge).
+    """
+
+    def __init__(self, path=GUIDES_FILE):
+        self.path = path
+        self.items = []
+        self.plan = None
+
+    @classmethod
+    def load(cls, path=GUIDES_FILE):
+        """The file's guides; an empty set if there is no such file. Raises ValueError for a broken file."""
+        gs = cls(path)
+        if not path or not os.path.exists(path):
+            return gs
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            for g in data['guides']:
+                item = dict(id=int(g.get('id', len(gs.items))), use=bool(g.get('use')), kind=g.get('kind', 'custom'))
+                for k in ('x1', 'y1', 'x2', 'y2', 'nx', 'ny'):
+                    item[k] = float(g[k])
+                item['blocked'] = float(g.get('blocked', 0))
+                gs.items.append(item)
+            gs.plan = data.get('plan')
+        except (OSError, ValueError, KeyError, TypeError) as ex:
+            raise ValueError(f'{os.path.basename(path)}: {ex}') from None
+        return gs
+
+    def save(self, path=None):
+        path = path or self.path
+        save_guides_file(self.items, path, self.plan)
+        self.path = path
+
+    def used(self):
+        return [dict((k, g[k]) for k in ('id', 'x1', 'y1', 'x2', 'y2', 'nx', 'ny')) for g in self.items if g['use']]
+
+    def get(self, gid):
+        for g in self.items:
+            if g['id'] == gid:
+                return g
+        return None
+
+    def snapshot(self):
+        return json.dumps(dict(items=self.items, plan=self.plan))
+
+    def restore(self, snap):
+        d = json.loads(snap)
+        self.items, self.plan = d['items'], d['plan']
+
+    def renumber(self):
+        for i, g in enumerate(self.items):
+            g['id'] = i
+
+    def add(self, x1, y1, x2, y2, nx, ny):
+        """A guide drawn by hand (switched on). Returns it."""
+        L = math.hypot(nx, ny) or 1.0
+        g = dict(id=max([i['id'] for i in self.items] + [-1]) + 1, use=True, kind='custom',
+                 x1=round(x1, 3), y1=round(y1, 3), x2=round(x2, 3), y2=round(y2, 3),
+                 nx=round(nx / L, 4), ny=round(ny / L, 4), blocked=0.0)
+        self.items.append(g)
+        return g
+
+    def remove(self, gid):
+        self.items = [g for g in self.items if g['id'] != gid]
+
+    def merge(self, suggested, plan):
+        """
+        Replaces the suggested guides by a new suggestion (made from the floor plan `plan`), keeping the
+        on/off choice of every face that is still there and all guides drawn by hand.
+        Returns dict(kept, new, gone): faces found again, new faces, faces no longer in the plan.
+        """
+        old = [g for g in self.items if g['kind'] != 'custom']
+        custom = [g for g in self.items if g['kind'] == 'custom']
+        out, new, matched = [], [], set()
+        for s in suggested:
+            s = dict(s)
+            for i, o in enumerate(old):
+                if i not in matched and o['kind'] == s['kind'] and same_face(o, s):
+                    s['use'] = o['use']
+                    matched.add(i)
+                    break
+            else:
+                new.append(len(out))
+            out.append(s)
+        self.items = [{k: g.get(k, 0.0) for k in GUIDE_KEYS} for g in out] + custom
+        self.renumber()
+        self.plan = plan
+        return dict(kept=len(out) - len(new), new=len(new), gone=len(old) - len(matched), new_ids=new)
+
+
+def save_guides_file(items, path, plan=None):
+    """Writes guides.json: one guide per line, so a diff shows what changed."""
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('{\n "version": 1,\n "frame": "map frame of map/map.json, metres; n = normal into the room",\n')
+        if plan:
+            f.write(f' "plan": {json.dumps(plan)},\n')
+        f.write(' "guides": [\n')
+        f.write(',\n'.join('  ' + json.dumps({k: g[k] for k in GUIDE_KEYS if k in g}) for g in items))
+        f.write('\n ]\n}\n')
 
 
 # ---------------------------------------------------------------- map ------------------------------
@@ -248,6 +433,8 @@ class Project:
         self.waypoints = []         # dict(id, name, x, y, th_deg or None)
         self.paths = []             # dict(id, a, b, via=[[x, y], ...])   a, b = node ids (0 = home)
         self.path = None            # file name
+        self.guides_file = GUIDES_FILE  # guide surfaces exported with the map (None = none) ...
+        self.guide_set = None           # ... unless the editor holds them (GuideSet, maybe not saved yet)
 
     # ---- nodes ----
     def node(self, nid):
@@ -289,6 +476,12 @@ class Project:
         return [(na['x'], na['y'])] + [tuple(v) for v in p['via']] + [(nb['x'], nb['y'])]
 
     # ---- checks ----
+    def used_guides(self):
+        """The switched-on guide surfaces exported with the map. Raises ValueError for a broken file."""
+        if self.guide_set is not None:
+            return self.guide_set.used()
+        return load_guides(self.guides_file)
+
     def check(self, nav_map):
         """List of (level, text) problems. level = 'error' blocks the export, 'warn' does not."""
         msgs = []
@@ -310,6 +503,19 @@ class Project:
             msgs.append(('error', f'{len(self.nodes())} locations (home included); the robot holds {MAX_NODES}.'))
         if len(self.paths) > MAX_EDGES:
             msgs.append(('error', f'{len(self.paths)} paths; the robot holds {MAX_EDGES}.'))
+        try:
+            guides = self.used_guides()
+        except ValueError as ex:
+            guides = []
+            msgs.append(('error', f'Guide surfaces: {ex}'))
+        if len(guides) > MAX_GUIDES:
+            msgs.append(('error', f'{len(guides)} guide walls switched on; the robot holds {MAX_GUIDES}.'))
+        for g in guides:
+            L = math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1'])
+            ux, uy = ((g['x2'] - g['x1']) / L, (g['y2'] - g['y1']) / L) if L else (0, 0)
+            if L < 0.1 or abs(ux * g['nx'] + uy * g['ny']) > 0.2 or not 0.5 < math.hypot(g['nx'], g['ny']) < 1.5:
+                msgs.append(('error', f'Guide wall {g["id"]}: shorter than 10 cm, or its normal n is not '
+                                      f'a unit vector at right angles to it.'))
         nverts = sum(len(p['via']) + 2 for p in self.paths)
         if nverts > MAX_VERTS:
             msgs.append(('error', f'{nverts} path vertices; the robot holds {MAX_VERTS}. Straighten some paths.'))
@@ -401,7 +607,8 @@ class Project:
         return (1000 * (math.cos(t) * dx + math.sin(t) * dy), 1000 * (-math.sin(t) * dx + math.cos(t) * dy))
 
     def export_robot(self, nav_map, out_dir, with_grid=True, grid_res_m=0.10):
-        """Write nav.txt (and grid.bin) for the robot. Returns the list of written files."""
+        """Write nav.txt (and grid.bin) for the robot. Returns the list of written files.
+        The switched-on guide surfaces (used_guides) go into nav.txt as GUIDE lines."""
         errors = [m for lvl, m in self.check(nav_map) if lvl == 'error']
         if errors:
             raise ValueError('\n'.join(errors))
@@ -415,6 +622,7 @@ class Project:
                  '# Units: millimetres, headings in degrees counter-clockwise ("-" = no heading).',
                  '# NODE <id> <x> <y> <heading> <name>      id 0 = homebase',
                  '# EDGE <id> <from> <to> <n>  followed by n lines "V <x> <y>" (from and to included)',
+                 '# GUIDE <x1> <y1> <x2> <y2> <nx> <ny>  wall face for the pose fix, unit normal into the room',
                  f'NAV {NAV_FORMAT_VERSION}',
                  'MAPPOSE %.0f %.0f %.2f' % (h['x'] * 1000, h['y'] * 1000, h['th_deg'])]
         lines.append('NODE 0 0 0 0 home')
@@ -427,6 +635,12 @@ class Project:
             lines.append('EDGE %d %d %d %d' % (k, ids[p['a']], ids[p['b']], len(pts)))
             for x, y in pts:
                 lines.append('V %.0f %.0f' % self.to_home(x, y))
+        t = math.radians(h['th_deg'])
+        for g in self.used_guides():
+            nx = math.cos(t) * g['nx'] + math.sin(t) * g['ny']            # direction: rotate only
+            ny = -math.sin(t) * g['nx'] + math.cos(t) * g['ny']
+            lines.append('GUIDE %.0f %.0f %.0f %.0f %.4f %.4f' % (*self.to_home(g['x1'], g['y1']),
+                                                                 *self.to_home(g['x2'], g['y2']), nx, ny))
         written = []
         if with_grid:
             gfile = self.export_grid(nav_map, os.path.join(out_dir, 'grid.bin'), grid_res_m)

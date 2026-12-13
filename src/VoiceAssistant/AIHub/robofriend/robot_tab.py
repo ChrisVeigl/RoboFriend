@@ -6,7 +6,7 @@ Robot tab of the window: the PathFollower robot on the floor plan.
              click a location: drive there / tell the robot it stands there
     Drive    go to a location, drive by hand, upload the map
     Settings the robot's settings (speeds, distances, switches)
-    Service  calibration, wall scans, taught route, restart
+    Service  calibration, guide surfaces, sensor recording, taught route, restart
     below    what the robot reports, and a line for console commands
 
 The tab only talks to robot_link.RobotLink and reads the map through
@@ -41,7 +41,7 @@ except ImportError:                      # the map works without the picture
 
 COLORS = {
     "bg": "#dddddd", "path": "#1565c0", "node": "#6a1b9a", "home": "#ef6c00", "route": "#ff6f00",
-    "trail": "#2e7d32", "robot": "#d81b60", "robot_old": "#888888", "scan": "#00838f",
+    "trail": "#2e7d32", "robot": "#d81b60", "robot_old": "#888888", "scan": "#00838f", "guide": "#00897b",
     "taught": "#8d6e63", "target": "#ffd600", "rec_track": "#37474f",
 }
 REC_COLORS = ((245, 124, 0), (198, 40, 40))      # sensor recording: low object, wall height
@@ -59,9 +59,8 @@ SETTING_LABELS = {
     "resumeMs": ("Continue after manual driving", "ms (0 = never)", 500),
     "obstStop": ("Stop in front of obstacles", "mm", 10), "halfWidth": ("Half robot width", "mm", 5),
     "cliffOn": ("Stop at stairs and edges", "", 0), "cliffStop": ("Stop before an edge", "mm", 10),
-    "scanMarks": ("Learn the walls at new locations (sweep, 12 s)", "", 0),
-    "scanArrival": ("Correct the position on arrival (sweep, 12 s)", "", 0),
-    "snap": ("Otherwise assume the exact location", "", 0),
+    "guideOn": ("Correct the position at the guide walls while driving", "", 0),
+    "snap": ("On arrival assume the exact location (maps without guide walls)", "", 0),
     "tofOffsetX": ("Distance sensor in front of the axle", "mm", 5),
     "col0Left": ("Distance sensor: column 0 is left", "", 0),
     "motorInvL": ("Left motor reversed", "", 0), "motorInvR": ("Right motor reversed", "", 0),
@@ -83,7 +82,6 @@ ERROR_TEXT = {
     "hub_refused_token": "the assistant refused the robot's token",
     "out_of_memory": "the robot is out of memory (restart it)",
     "nav_out_of_memory": "the robot has too little memory to load its map (restart it)",
-    "navscan_out_of_memory": "the robot has too little memory for the stored wall scans (restart it)",
 }
 
 LOW_MEMORY_BLOCK = 44 * 1024     # a map upload needs up to 32 KB in one piece, and 10 KB more to check it
@@ -118,12 +116,15 @@ def describe_event(data):
             return f"Driving to {mark} ({data.get('len_mm', 0) / 1000:.1f} m)", "event"
         return f"Driving to {mark} (taught route)", "event"
     if event == "arrived":
-        return f"Arrived at {mark}" + (" (position corrected by the walls)" if data.get("scan_corrected") else ""), "good"
+        text = f"Arrived at {mark}"
+        if data.get("guide_fixes"):
+            text += f" (last correction at the walls {data.get('blind_mm', 0) / 1000:.1f} m ago)"
+        return text, "good"
     if event == "aborted":
         if data.get("reason") == "hub":
             return "Stopped", "warn"
         why = { "user": "stopped at the console", "off_path": "too far from the path",
-               "stalled": "the wheels are blocked", "scan_aborted": "scan interrupted",
+               "stalled": "the wheels are blocked",
                "cannot_rejoin_too_far": "too far from the path to continue"}.get(data.get("reason"),
                                                                               str(data.get("reason")))
         return f"Stopped: {why}", "error"
@@ -139,25 +140,29 @@ def describe_event(data):
         return "Continuing the route", "event"
     if event == "back_on_path":
         return None
-    if event == "relocalized":
-        return f"Position corrected at {mark}: {data.get('tx', 0):.0f} / {data.get('ty', 0):.0f} mm, " \
-               f"{data.get('dth_deg', 0):.1f} deg", "event"
-    if event in ("relocalize_failed", "relocalize_rejected"):
-        return "Position not corrected (the walls did not match)", "warn"
+    if event == "guide_found":
+        return f"Guide wall found after {data.get('after_mm', 0) / 1000:.1f} m: position corrected by " \
+               f"{math.hypot(data.get('dx', 0), data.get('dy', 0)):.0f} mm, {data.get('dth_deg', 0):.1f} deg", "event"
     if event == "relocalized_manually":
         return f"The robot now stands on {mark}", "event"
-    if event == "scan_stored":
-        return f"Walls stored for {mark} ({data.get('lines', 0)} walls)", "event"
     if event == "tofrec":
         return ("Sensor recording on" if data.get("on") else "Sensor recording off"), "event"
-    if event == "navscans_cleared":
-        return "All wall scans forgotten", "event"
     if event == "nav_loaded":
-        return f"Map loaded: {data.get('nodes')} locations, {data.get('edges')} paths", "good"
+        guides = data.get("guides", 0)
+        return f"Map loaded: {data.get('nodes')} locations, {data.get('edges')} paths" + \
+               (f", {guides} guide walls" if guides else ""), "good"
     if event in ("manual_blocked", "override_blocked", "teach_blocked"):
         return "Cannot drive forward: " + ("edge ahead" if data.get("reason") == "cliff" else "obstacle ahead"), "warn"
     if event == "stalled":
         return "The wheels are blocked", "error"
+    if isinstance(data.get("guide"), dict):           # answer to the command "guide"
+        g = data["guide"]
+        if not g.get("surfaces"):
+            return "Guide walls: the map on the robot has none (mark them, export, upload)", "warn"
+        return (f"Guide walls: {g.get('surfaces')} on the map, correction {'on' if g.get('on') else 'OFF'}; "
+                f"{g.get('fixes', 0)} corrections in {g.get('updates', 0)} checks, {g.get('lines', 0)} straight walls seen, "
+                f"{g.get('no_surface', 0)} of them not on the map; last correction {g.get('blind_mm', 0) / 1000:.1f} m ago; "
+                f"longest check {g.get('max_us', 0) / 1000:.1f} ms"), "event"
     if "link" in data:
         return None                                  # shown in the status bar
     if "state" in data and "x" in data:
@@ -291,7 +296,7 @@ class RobotTab:
 
         self.show = {}
         for key, text, on in (("paths", "Paths", True), ("names", "Names", True), ("trail", "Trail", True),
-                              ("scan", "Scan", False), ("taught", "Taught route", False),
+                              ("guides", "Guide walls", True), ("taught", "Taught route", False),
                               ("sensor", "Sensor recording", True)):
             var = tk.BooleanVar(value=on)
             self.show[key] = var
@@ -450,11 +455,8 @@ class RobotTab:
             ("Drive 1 m", "dist", "The robot drives 1 m forward. Measure the real distance, then send "
                                   "\"scale <mm>\" in the command line below."),
         ])
-        group("Walls (position correction)", [
-            ("Test scan", "scan", None),
-            ("Learn walls here", "navscan", "The robot turns left and right and stores the walls it sees for "
-                                            "the location it stands on."),
-            ("Forget all walls", "navscan clear", "All stored wall scans of the map locations are deleted."),
+        group("Guide walls (position correction)", [
+            ("Counters", "guide", None),
             ("List locations", "list", None),
         ])
         f = ttk.LabelFrame(page, text="Sensor recording (for analysis)", padding=6)
@@ -657,6 +659,10 @@ class RobotTab:
 
         nav = self.map.nav
         if nav:
+            if self.show["guides"].get():
+                for a, b in nav.get("guides", []):
+                    flat = [v for p in (a, b) for v in self.w2s(*self.map.to_map(*p))]
+                    c.create_line(*flat, fill=COLORS["guide"], width=4, capstyle="butt")
             if self.show["paths"].get():
                 for e in nav["edges"]:
                     flat = [v for p in e["pts"] for v in self.w2s(*self.map.to_map(*p))]
@@ -699,8 +705,8 @@ class RobotTab:
                 c.create_text(x + 8, y + 8, text=m.get("n", ""), anchor="w", fill=COLORS["taught"],
                               font=("Segoe UI", 8), tags="dyn")
 
-        if self.show["scan"].get():
-            for p in link.scan["pts"][::2]:
+        if self.show["guides"].get():                         # wall points the robot matched to guide walls
+            for p in link.scan["pts"]:
                 x, y = to_screen(p)
                 c.create_rectangle(x - 1, y - 1, x + 1, y + 1, outline=COLORS["scan"], tags="dyn")
 
@@ -1370,9 +1376,9 @@ class RobotTab:
             text, color = f"{len(self.map.nav['nodes'])} locations, {len(self.map.nav['edges'])} paths exported. " \
                           "Connect the robot to upload them.", "#555555"
         elif link.map_matches(self.map.nav_txt):
-            scans = nav.get("scans", 0)
+            guides = nav.get("guides", 0)
             text, color = f"The robot has this map ({nav.get('nodes')} locations, {nav.get('edges')} paths" \
-                          + (f", walls known at {scans}" if scans else "") + ").", "#2e7d32"
+                          + (f", {guides} guide walls" if guides else "") + ").", "#2e7d32"
         elif nav.get("ok"):
             text, color = "The robot has a different map. Upload this one.", "#b26a00"
             hint = "The robot has a different map than the one shown: positions may be wrong until you upload it."

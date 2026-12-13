@@ -336,7 +336,7 @@ The protocol is described in `robofriend/remote_audio.py` and in the S3BoxPTT Re
 
 ### 4.5 The PathFollower robot
 
-The driving robot (`../PathFollower`) connects to the same WebSocket server as the remote audio devices and reports its position, events, route and scans. The assistant sends it commands, movement keys, settings and the map drawn in the floor-plan editor.
+The driving robot (`../PathFollower`) connects to the same WebSocket server as the remote audio devices and reports its position, events and route. The assistant sends it commands, movement keys, settings and the map drawn in the floor-plan editor.
 
 - The robot is accepted **by default**, also without `--remote`. The server then listens on port 8765 for the robot only; audio devices still need `--remote`. `--no-robot` or `ROBOT_ENABLED = False` switches it off.
 - The robot gets the address of this computer, the port and the token from `../common/robofriend_secrets.h`, the same file the push-to-talk firmware uses. The assistant reads its token (`SERVER_TOKEN`) from there too, so it is set in one place. Set one if other people use your network: without it, any device there can connect as the robot.
@@ -349,10 +349,10 @@ The driving robot (`../PathFollower`) connects to the same WebSocket server as t
 | Part | What it does |
 |---|---|
 | Top | Robot name (green = connected), what it is doing, where it is or where it is going and how far that is, warnings (not calibrated, sensor missing). The red **STOP** button stops the robot at once, whatever it is doing. |
-| Map | Floor plan with the locations and paths, the robot with its heading, its route (orange) and the way it came (green). Wheel = zoom, drag = move, *Fit* = whole map. **Click a location**: *Go to* it, or tell the robot it stands there. Double-click drives there directly. *Scan* shows the points of the last wall scan, *Taught route* a route taught without the map. |
+| Map | Floor plan with the locations and paths, the robot with its heading, its route (orange) and the way it came (green). Wheel = zoom, drag = move, *Fit* = whole map. **Click a location**: *Go to* it, or tell the robot it stands there. Double-click drives there directly. *Guide walls* shows the guide walls of the map (teal) and the wall points the robot matched to them lately, *Taught route* a route taught without the map. |
 | Drive | *Go to* a location from the list, *Go home*. **Driving speed**: a slider for the speed on the way to a location (the robot's setting *Driving speed*, 40 to 400 mm/s in steps of 10); it is sent when you let go, and the robot stores it. Buttons to drive by hand: hold to drive, let go to stop; the arrow keys do the same after a click on the map. *Continue the route* after you steered the robot off its way. *The robot stands on...* sets its position, with arrows for the direction it faces. **Map on the robot**: whether the robot has the map shown here, *Upload map to robot*, *Open editor*. |
 | Settings | The robot's own settings (speeds, safety distances, position correction, sensor and motor orientation). The form is built from what the robot reports, with its limits. *Apply* sends them; the robot stores them. |
-| Service | Device information (firmware, WiFi signal, free memory of the robot, sensors), calibration, wall scans, sensor recording, teaching a route without a map, restart. Functions that move the robot ask first. |
+| Service | Device information (firmware, WiFi signal, free memory of the robot, sensors), calibration, the counters of the position correction at the guide walls (*Counters*), sensor recording, teaching a route without a map, restart. Functions that move the robot ask first. |
 | Below | What the robot reports, in plain words (unknown messages appear as they came). The command line sends any console command of the robot, for example `status` or `scale 985`. |
 
 A first drive:
@@ -409,7 +409,7 @@ python robot_recording_test.py
 
 tests the recording against the simulated robot. Its sensor is made from the drivable grid of the map: walls appear about 15 cm too near and there is no furniture, so it shows that the recording works, not what a real sensor sees.
 
-**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map (starting wherever it stands near a path), can be steered with the keys, and checks uploads like the firmware does. It has no real sensors, so there are no obstacles and no wall scans; for the sensor recording it makes up a distance sensor from the drivable grid of the map.
+**Without hardware.** `robot_sim.py` is a simulated robot that speaks the same protocol: it drives along the paths of an uploaded map (starting wherever it stands near a path), can be steered with the keys, and checks uploads like the firmware does. It has no real sensors, so there are no obstacles and no position correction at the guide walls; for the sensor recording it makes up a distance sensor from the drivable grid of the map.
 
 ```powershell
 python robot_sim.py                       # assistant on this computer

@@ -1,4 +1,4 @@
-// Host test of the ToF algorithms (floor fit, obstacle/cliff, RANSAC lines, pose correction).
+// Host test of the ToF algorithms (floor fit, obstacle/cliff, pose correction against guide surfaces).
 // Build and run from the project folder:
 //   g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ algotest.cpp -o algotest && ./algotest
 #include "soc/gpio_struct.h"
@@ -97,40 +97,64 @@ int main() {
     check(g_cliffMm < CLIFF_STOP_MM, "edge at 150 mm is inside the stop distance");
   }
 
-  // 3) wall lines + pose correction
+  // 3) pose correction against guide surfaces while driving (guide_fix.h)
   {
-    std::vector<Pt> dummy;
-    scanN = 0;
-    auto addWall = [&](float x0,float y0,float x1,float y1,int n){
-      for (int i=0;i<n && scanN<SCAN_MAX_PTS;i++){ float t=(float)i/(n-1);
-        float nx=((rand()%2001)-1000)*0.005f, ny=((rand()%2001)-1000)*0.005f;     // +-5 mm noise
-        scanPts[scanN].x = x0+t*(x1-x0)+nx; scanPts[scanN].y = y0+t*(y1-y0)+ny; scanN++; } };
-    // training frame, scan centre at origin: wall x=1500, wall y=1200, plus clutter
-    addWall(1500,-900,1500,900,200); addWall(-800,1200,1400,1200,200);
-    for (int i=0;i<40;i++){ scanPts[scanN].x=(rand()%3000)-1500; scanPts[scanN].y=(rand()%3000)-1500; scanN++; }
-    Pt trainPts[SCAN_MAX_PTS]; int nTrain = scanN; memcpy(trainPts, scanPts, sizeof(Pt)*nTrain);
-    Line st[MAX_LINES]; int ns = extractLines(trainPts, nTrain, 0, 0, st, MAX_LINES);
-    printf("   stored lines: %d\n", ns);
-    for (int i=0;i<ns;i++) printf("     line %d: normal %.1f deg  dist %.0f  len %.0f pts %u\n", i, st[i].th*RAD_TO_DEG, st[i].rho, st[i].len, st[i].n);
-    check(ns >= 2, "RANSAC finds both walls");
+    static NavGraph gn; navInit(gn);
+    const char* lines[] = {"NAV 2", "NODE 0 0 0 0 home",
+                           "GUIDE 0 1000 6000 1000 0 -1",        // wall on the left, 1 m away, facing the robot
+                           "GUIDE 6000 -1500 6000 1000 -1 0",    // wall ahead at x = 6 m
+                           "END"};
+    bool okp = true;
+    for (const char* l : lines) okp = okp && navParseLine(gn, l);
+    check(okp && navFinish(gn) && gn.nGuides == 2 && fabsf(gn.guides[0].ny + 1) < 1e-4f, "nav.txt version 2 with GUIDE lines is read");
 
-    // live frame: odometry is off by rotation 5 deg and shift (-60, 40): x_train = R x_live + t
-    float dth = 5.0f*DEG_TO_RAD, tx=-60, ty=40;
-    float c=cosf(dth), s=sinf(dth);
-    Pt livePts[SCAN_MAX_PTS];
-    for (int i=0;i<nTrain;i++){ float X=trainPts[i].x-tx, Y=trainPts[i].y-ty; livePts[i].x= c*X+s*Y; livePts[i].y=-s*X+c*Y; }
-    Line lv[MAX_LINES]; int nl = extractLines(livePts, nTrain, 0, 0, lv, MAX_LINES);
-    float rdth=0, rtx=0, rty=0, rms=0; int nm=0;
-    bool ok = computeCorrection(lv, nl, st, ns, rdth, rtx, rty, nm, rms);
-    printf("   recovered: dth=%.2f deg (true 5.00)  t=(%.0f, %.0f) (true -60, 40)  rms=%.1f  matches=%d\n", rdth*RAD_TO_DEG, rtx, rty, rms, nm);
-    check(ok && fabsf(rdth*RAD_TO_DEG-5.0f) < 0.7f && fabsf(rtx-tx) < 15 && fabsf(rty-ty) < 15, "pose correction recovered (2 non-parallel walls)");
+    static GuideFix g; gfInit(g);
+    srand(3);
+    float tx = 0, ty = 0;                                    // true pose (heading 0)
+    float ex = -100, ey = 120, eth = 3.0f * DEG_TO_RAD;      // what odometry believes: off along, across, heading
+    int fixes = 0;
+    float errAcross = 0, errHead = 0, errAlong = 0;
+    for (int f = 0; f < 600; f++) {                          // 6 m at 10 mm per frame
+      tx += 10; ex += 10 * cosf(eth); ey += 10 * sinf(eth);
+      float zx[64], zy[64], zz[64]; int n = 0;
+      auto add = [&](float wx, float wy, float z) {          // world point -> robot frame of the TRUE pose
+        if (n >= 64) return;
+        float rx = wx - tx, ry = wy - ty;
+        if (hyp(rx - 70, ry) > 2400) return;
+        zx[n] = rx + ((rand() % 21) - 10); zy[n] = ry + ((rand() % 21) - 10); zz[n] = z; n++;
+      };
+      for (int k = 0; k < 8; k++) add(tx + 500 + k * 230, 1000, 300);                  // left wall
+      for (int k = 0; k < 8; k++) add(6000, -800 + k * 220, 300);                     // wall ahead (when near)
+      for (int k = 0; k < 6; k++) add(tx + 800 + (rand() % 1500), -400 + (rand() % 900), 150 + rand() % 400);   // clutter
+      for (int k = 0; k < 4; k++) add(tx + 600 + k * 300, -300, 800);                // table top: above the band
+      GfResult r = gfFrame(g, gn, ex, ey, eth, zx, zy, zz, n, 70, GF_DEF_RANGE_MM);
+      if (r.applied) { ex += r.dx; ey += r.dy; eth += r.dth; fixes++; }
+      if (tx == 3500) { errAcross = ey - ty; errHead = eth * RAD_TO_DEG; errAlong = ex - tx; }
+    }
+    printf("   after 3.5 m along one wall: across %.0f mm (was 120), heading %.2f deg (was 3), along %.0f mm (was -100)\n",
+           errAcross, errHead, errAlong);
+    printf("   after 6 m, wall ahead seen: across %.0f, heading %.2f deg, along %.0f mm; %d corrections, %lu ambiguous, %lu bad fits\n",
+           ey - ty, eth * RAD_TO_DEG, ex - tx, fixes, (unsigned long)g.st.ambiguous, (unsigned long)g.st.badFit);
+    check(fabsf(errAcross) < 30 && fabsf(errHead) < 0.7f, "a side wall corrects the distance to it and the heading");
+    check(fabsf(errAlong + 100) < 60, "a side wall alone does not move the robot along it");
+    check(fabsf(ey - ty) < 30 && fabsf(eth) < 0.7f * DEG_TO_RAD && fabsf(ex - tx) < 40, "a crossing wall ahead corrects the position along the way");
 
-    // only one wall visible: only the component along its normal is observable
-    Line one[1] = { lv[0] };
-    float d1=0,x1=0,y1=0,r1=0; int m1=0;
-    bool ok1 = computeCorrection(one, 1, st, ns, d1, x1, y1, m1, r1);
-    printf("   single line: ok=%d dth=%.2f t=(%.0f, %.0f) matches=%d\n", ok1, d1*RAD_TO_DEG, x1, y1, m1);
-    check(ok1 && m1 == 1, "single line still gives a (partial) correction");
+    // only clutter, and a wall seen from behind: nothing is corrected
+    static GuideFix g2; gfInit(g2);
+    int wrong = 0;
+    for (int f = 0; f < 300; f++) {
+      float zx[64], zy[64], zz[64]; int n = 0;
+      for (int k = 0; k < 10; k++) { zx[n] = 600 + rand() % 1800; zy[n] = -900 + rand() % 1800; zz[n] = 200 + rand() % 300; n++; }
+      for (int k = 0; k < 8; k++) { zx[n] = 600 + k * 200; zy[n] = -1300; zz[n] = 300; n++; }   // a wall at y = -1.3 m
+      GfResult r = gfFrame(g2, gn, f * 10.0f, 2300, 0, zx, zy, zz, n, 70, GF_DEF_RANGE_MM);   // behind the y = 1 m guide
+      if (r.applied) wrong++;
+    }
+    printf("   clutter + guide seen from behind: %d corrections, %lu lines without a guide\n", wrong, (unsigned long)g2.st.noGuide);
+    check(wrong == 0, "clutter and a guide seen from its back side give no correction");
+
+    // after the pose was set by hand, the old points are forgotten
+    gfReset(g2);
+    check(g2.nPts == 0 && g2.nFr == 0 && gfBlind(g2) == 0, "gfReset forgets the window");
   }
 
   printf("\n%s (%d failed)\n", fails ? "SOME TESTS FAILED" : "ALL TESTS PASSED", fails);

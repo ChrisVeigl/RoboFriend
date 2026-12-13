@@ -19,7 +19,7 @@ The script needs only `numpy` and `Pillow`. It reads `floorplan.svg` but never c
 | `map/occupancy.pgm` + `.yaml` | Occupancy grid in ROS `map_server` format. 0 = wall or furniture, 254 = free, 205 = outside the building. |
 | `map/drivable.png` | 255 where the robot **centre** may be: free floor, at least the robot radius away from walls and furniture, connected to the open office. Plan paths on this image and treat the robot as a point. |
 | `map/rooms.png` | Room id per cell (pixel value 1…9, 0 = none). |
-| `map/map.json` | Frame definition, scale, rooms (areas, clear width and depth, where they were measured, bounding box, centroid), keep-out polygons, landmarks. |
+| `map/map.json` | Frame definition, scale, rooms (areas, clear width and depth, where they were measured, bounding box, centroid), keep-out polygons, landmarks, and the CRC of the `floorplan.svg` it was made from (`source_crc`: the navigation editor sees from it that the plan has changed). |
 
 ## Correcting the plan with the robot's sensor
 
@@ -31,9 +31,9 @@ python3 scan_overlay.py               # after new recordings: updates the overla
 ```
 
 1. **Record.** In the Robot tab of the voice assistant, page *Service*: *Start recording*, drive the robot, *Stop recording* (`../../AIHub/Readme.md`, section 4.5). The files go to `recordings/`.
-2. **Update the overlay.** Run `python3 scan_overlay.py`, or press *Update plan overlay* in the Robot tab. It combines all recordings and prints the places where plan and sensor disagree.
+2. **Update the overlay.** Run `python3 scan_overlay.py`, or press *Update plan overlay* in the Robot tab. It combines all recordings and prints the places where plan and sensor disagree. To only look at it, the navigation editor shows the same picture over the plan (toolbar button *Recordings*), without any command.
 3. **Correct the plan.** Open `floorplan.svg` in Inkscape. The locked layer **ROBOT SCAN** on top shows the points in the right place; move or redraw the furniture underneath. The layer links the picture `map/scan_overlay.png`, so it is up to date whenever the drawing is opened. Hide the layer with the eye symbol when it is in the way.
-4. **Regenerate the map** with `python3 generate_map.py`, check the paths in the navigation editor, export, and upload the map to the robot.
+4. **Regenerate the map**: start the navigation editor (or switch back to it). It sees the changed `floorplan.svg` and makes the map again (`generate_map.py`). Check the paths and the guide walls there, export, and upload the map to the robot.
 
 | Colour | Meaning |
 |---|---|
@@ -60,6 +60,73 @@ What to keep in mind:
 
 `python3 scan_overlay_test.py` tests the script with made-up recordings: a robot with a perfect position drives the paths through a world with an extra box and a missing piece of the plan; the box must come out as unknown, the missing piece as seen through, and nothing else.
 
+## Guide surfaces: correcting the position while driving
+
+The idea: the distance sensor corrects the robot's position continuously while it drives, but only against
+**guides**, known and stable surfaces of the plan (walls, fixed furniture with a flat face). Everything
+else the sensor sees (chairs, table legs, bins, people) is ignored. The robot does this while it drives
+(firmware v0.7, `../src/guide_fix.h`).
+
+**Everything is done in the navigation editor** (see "Navigation editor" below, and the step-by-step guide
+in `../README.md`, "Marking the guide walls"): it suggests the guides from the plan, shows them on the map,
+switches them on and off, lets you draw your own, shows the sensor recordings, replays them with the
+guides, and exports the switched-on ones as `GUIDE` lines of `nav.txt` (format below). When
+`floorplan.svg` changes, it makes the map again and suggests the guides again, keeping your choices.
+
+**The suggestion** takes every straight wall face of at least 1 m that faces a room (slightly slanted
+facade walls included) and switches it on, unless drawn furniture stands between it and the drivable area:
+those pieces are listed switched off (grey). Furniture faces are listed switched off (orange). Then:
+
+- switch **off** walls that are glass, have radiators, shelves or pictures standing out, or are usually hidden by things not in the plan;
+- switch **on** fixed furniture with a straight face reaching down to the sensor height (kitchen plinths, built-in cabinets);
+- draw guides where the plan has no face for them, on the **visible** face (for a kitchen run, the plinth under the worktop, not the worktop edge).
+
+**`guides.json`** holds all suggested and drawn guides (map frame, metres), one per line: `use` (on or
+off), `kind` (`wall`, `furniture` or `custom` = drawn), the ends `x1 y1 x2 y2`, the unit normal `nx ny`
+pointing into the room, and `blocked` (hidden by furniture). `plan` names the `floorplan.svg` and map the
+suggestion was made from; when they change, the editor suggests again and carries `use` over to every
+face that is still there (same side, less than 6 cm away, overlapping by half). The file can still be
+edited by hand while the editor is closed.
+
+**The same steps on the command line** (`guide_replay.py`; the editor uses its functions):
+
+```bash
+python3 guide_replay.py --suggest     # propose guides from the plan -> guides.json, map/guides.png
+python3 guide_replay.py --show        # draw guides.json into map/guides.png
+python3 guide_replay.py               # replay all recordings in recordings/ with these guides
+python3 guide_replay.py --range 3.5 recordings/tof_20261207_101500.jsonl
+```
+
+An existing `guides.json` is never overwritten by `--suggest` (it writes `guides_suggested.json`), unless
+`--overwrite` is given (this forgets the choices; the editor's *Reset…* does the same, with undo).
+
+**What the replay does** (each third of a second): the wall-height points of the last 0.6 m of driving
+(10 to 60 cm above the floor, up to `--range`, default 2.5 m) are searched for straight lines (RANSAC,
+at least 0.4 m, no gap over 25 cm). Each line is matched to a guide that is parallel, seen from the room
+side, and near where the guide should be; lines with no guide or with two possible guides are dropped.
+The matched lines give a small correction of x, y and heading. The distance allowed between line and guide
+starts at 15 cm and grows while no guide is seen, because the odometry drifts meanwhile.
+
+**Output.** In the editor (*Test with recordings*): the measured way (grey dashed), the corrected way
+(black) and the matched points (cyan) on the map, and per recording how often the position was corrected,
+the longest stretch without a guide, the correction at the end, and how far the wall points lie from the
+guides without and with the correction (no ground truth needed: a better pose puts the walls where they
+are drawn). `guide_replay.py` prints more counters (lines found and matched, ambiguous, rejected fits)
+and writes `map/guide_replay.png` (recorded track grey, corrected green, matched points magenta) and
+`map/guide_report.json`.
+
+**What the simulation shows** (`python3 guide_replay_test.py`: drives of 50 to 60 m through the plan with
+chair legs, bins and a moved sideboard, odometry drifting about 1.5 m):
+
+- The mean position error drops from 0.6 to 0.8 m to 0.13 to 0.14 m, the heading error at the end from about 6° to below 0.6°.
+- Up to 1.5 m after a match the error across the way is 3 to 6 cm, along the way 8 to 10 cm. A side wall cannot tell how far the robot has driven; only crossing surfaces (corners, door jambs, a wall ahead) can.
+- The sensor looks forward with a 45° field of view, so a wall 1 m to the side only comes into view about 2.4 m ahead, at a flat angle. Along many paths through open rooms no guide is in view for 15 m and more; there the odometry alone carries the pose.
+
+Whether the real sensor delivers clean enough lines at 2 to 3.5 m and at flat angles is what the real
+recordings must show: record a few drives along corridors and walls, press *Test with recordings* in the
+editor, or run `guide_replay.py` and compare `--range 2.5` with `--range 3.5`. The constants at the top of `guide_replay.py` and in `../src/guide_fix.h`
+belong together: change both, so the replay keeps showing what the robot does.
+
 ## Navigation editor: homebase, locations and paths
 
 ```bash
@@ -67,7 +134,7 @@ python3 nav_editor.py                 # opens nav_project.json if it exists
 python3 nav_editor.py other.json
 ```
 
-The editor needs Python 3 with Tkinter (`sudo apt install python3-tk` if it is missing), numpy and Pillow, plus the files in `map/`. On Linux, Tkinter and Pillow come from the system packages; `ImageTk` is not needed.
+The editor needs Python 3 with Tkinter (`sudo apt install python3-tk` if it is missing), numpy and Pillow. It makes the files in `map/` itself (with `generate_map.py`) when they are missing or older than `floorplan.svg`: at the start, when you switch back to it after saving the plan in Inkscape, or with *File, Make the map again from floorplan.svg*. The Robot tab of the AI hub starts it with *Open editor*. On Linux, Tkinter and Pillow come from the system packages; `ImageTk` is not needed.
 
 ### What you define
 
@@ -84,6 +151,7 @@ The editor needs Python 3 with Tkinter (`sudo apt install python3-tk` if it is m
 | Add location | W | Press at the spot, optionally drag to give an arrival heading, then type the caption. |
 | Draw path | D | Click a start location, then points along the way, then the end location. Backspace removes the last point; Esc cancels. |
 | Auto path | A | Click a start location, then an end location. The editor plans a path on the drivable area that stays near the middle of passages, then straightens it. |
+| Draw guide wall | G | Press on one end of a fixed, straight face and drag along it to the other end. The arrow shows the room side (the side with more drivable floor); right-click → *Flip the room side* if it is wrong. |
 
 The selected location is drawn larger with a yellow ring. On a selected path the active bend point is a large yellow square, and both end locations are circled.
 
@@ -95,7 +163,10 @@ The editor switches to **Select** on its own when you press an existing item in 
 
 Path lines never switch the tool in Add location or Set homebase, so you can still place a location on a path.
 
-Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, 0 fits the map to the window, + and − zoom. Ctrl+S saves, Ctrl+E exports.
+Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, Space switches the selected guide wall on or off, 0 fits the map to the window, + and − zoom. Ctrl+S saves, Ctrl+E exports.
+
+- **Guide walls:** the toolbar button *Guide walls* shows them: teal = switched on (arrow to the room side, number), orange dashed = switched off, grey dashed = hidden behind drawn furniture, violet = new since the floor plan changed. Click one to select it; double-click it (or its entry in the list *Guide walls*, or press Space) to switch it on or off; right-click for more. *Reset…* suggests them again and forgets the choices. The *View* menu can hide the switched-off ones.
+- **Recordings:** the toolbar button *Recordings* lays the sensor recordings of `recordings/` over the plan, in the colours of "Correcting the plan with the robot's sensor". *Test with recordings* (under the guide list) replays them with the switched-on guide walls; see "Guide surfaces" above. Only recordings made with the map that is on the robot now are used (*View, Recordings: also those made with another map* takes the others too).
 
 - **Exact positions:** right-click a location, the homebase or a path point → *Set position…*, or use the *Position…* button under the location list. Either type map coordinates (metres), or type the distance you measured in the room with a tape measure from the point to the nearest wall or furniture: to the left or right, and below or above in the plan. Fill at most one per axis; for example, 120 cm to the left wall and 80 cm to the wall below. The *plan now* column shows the current distances in the plan, which is useful for checking a spot without moving it. The distance is measured straight along the plan axes from where the point is now, so drag it roughly into place first, and correct the floor plan first if the wall or furniture you measure from is drawn in the wrong place. Undo works as usual.
 - **Colours:** path segments that leave the drivable area are red and dashed. The **Check** panel lists all problems, and **Test a route** shows the route the robot would take between two locations, with its length.
@@ -106,14 +177,15 @@ Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, 0 fits the
 | File | Content |
 |---|---|
 | `nav_project.json` | The editor project: homebase, locations and paths in **map** coordinates (metres, degrees). Commit this file. |
-| `nav/nav.txt` | **Export for the robot** (File → Export for robot): the graph in the **homebase frame**, millimetres. |
+| `guides.json` | All guide walls (suggested and drawn, on and off), map frame. Saved with the project (Ctrl+S) and on export. Commit this file. |
+| `nav/nav.txt` | **Export for the robot** (File → Export for robot): the graph and the switched-on guide walls, in the **homebase frame**, millimetres. |
 | `nav/grid.bin` | Export for the robot: a 10 cm drivable grid, 6.6 KB. |
 
 ### Strategy on the robot
 
 The firmware's pose comes from odometry and the gyro, in a frame anchored at the homebase. The export already uses that frame, so the robot never has to convert coordinates to follow a route:
 
-1. Load `nav.txt` into a `NavGraph` (`src/nav_map.h`) once at boot, about 10 KB of RAM.
+1. Load `nav.txt` into a `NavGraph` (`src/nav_map.h`) once at boot, about 11 KB of RAM.
 2. For "go to Kitchen", start at the point of the paths nearest to the robot and find the shortest chain of paths with Dijkstra (`navRouteFromPose()`).
 3. Join the path polylines and resample them into breadcrumbs 50 mm apart, the same as a taught route.
 4. Drive the breadcrumbs with the existing pure-pursuit follower, with obstacle and stairs stops and scan-based pose correction at locations.
@@ -124,24 +196,27 @@ The map gets to the robot from the **Robot tab** of the voice assistant (`../../
 
 **Junctions.** A location named `wp` plus a number (`wp1`, `wp12`) counts as a plain junction of the paths. The robot can still drive there, but the Robot tab draws it small, without its name, and leaves it out of the *Go to* list.
 
-### `nav.txt` format (version 1)
+### `nav.txt` format (version 2)
 
 A plain text file with one record per line. The robot parses it line by line with `sscanf`, so no JSON library is needed and the file can be read in small pieces.
 
 ```
-NAV 1
+NAV 2
 MAPPOSE <x_mm> <y_mm> <heading_deg>        homebase pose in the map frame (for grid.bin and display)
 NODE <id> <x_mm> <y_mm> <heading_deg|-> <name>
 EDGE <id> <from_id> <to_id> <n>            followed by n lines:
 V <x_mm> <y_mm>                            polyline, from and to locations included
 GRID grid.bin                              optional
+GUIDE <x1> <y1> <x2> <y2> <nx> <ny>       guide surface: visible face of a wall from (x1, y1) to (x2, y2),
+                                           (nx, ny) = unit normal pointing into the room
 END
 ```
 
 - **Frame:** all `NODE` and `V` coordinates are in the homebase frame: x = the direction the robot faces on the homebase, y = to its left, headings counter-clockwise.
 - **Nodes:** `NODE 0` is always `home` at `0 0 0`. Node ids run from 0 without gaps.
-- **Names:** the name is the rest of the line, so it may contain spaces. Lines starting with `#` are comments.
-- **Limits** (defined once in `src/nav_limits.h`; the firmware and the editor both read that file, and the editor checks them): 32 nodes (home included), 50 edges, 1024 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs).
+- **Names:** the name is the rest of the line, so it may contain spaces. Lines starting with `#` are comments (of any length).
+- **Guides** (version 2): at least 10 cm long, the normal a unit vector at right angles to the face. Version 1 files (no `GUIDE` lines) are still read; `GUIDE` in a version 1 file is an error.
+- **Limits** (defined once in `src/nav_limits.h`; the firmware and the editor both read that file, and the editor checks them): 32 nodes (home included), 50 edges, 1024 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs), 64 guide surfaces.
 
 ### `grid.bin` format
 
@@ -159,11 +234,13 @@ From the `PathFollower` folder:
 g++ -std=gnu++17 -O1 -Wall -I src navtest.cpp -o navtest && ./navtest floorplan/nav
 ```
 
-`navtest` runs fixed tests of the parser and the router: names with spaces, headings, both directions, the shortest route, buffer limits, disconnected nodes, and eight broken files that must be rejected. With an export folder, it also loads `nav.txt` and `grid.bin`, plans a route between every pair of locations, and checks the start and goal, the 50 mm spacing, and that every breadcrumb is on a free grid cell.
+`python3 nav_model_test.py` tests the guide walls of the editor: carrying the choices over when the plan changes (a moved, a new and a removed face), `guides.json`, the check whether the map is older than `floorplan.svg`, and the export of guide walls that are not saved yet.
+
+`navtest` runs fixed tests of the parser and the router: names with spaces, headings, both directions, the shortest route, buffer limits, disconnected nodes, guide surfaces (version 2, limits, normals), and thirteen broken files that must be rejected. With an export folder, it also loads `nav.txt` and `grid.bin`, plans a route between every pair of locations, and checks the start and goal, the 50 mm spacing, and that every breadcrumb is on a free grid cell.
 
 ## Editing the floor plan
 
-Edit **`floorplan.svg`** in Inkscape, save it, and run `python3 generate_map.py`. Do not edit `floorplan_map.svg`: the next run overwrites it.
+Edit **`floorplan.svg`** in Inkscape, save it, and start the navigation editor (or switch back to it): it runs `generate_map.py` for you. `python3 generate_map.py` does the same by hand. Do not edit `floorplan_map.svg`: the next run overwrites it.
 
 ### Adding furniture (tables, cabinets, …)
 
@@ -173,7 +250,7 @@ Edit **`floorplan.svg`** in Inkscape, save it, and run `python3 generate_map.py`
    - **Outline only:** the outline is an obstacle. The robot cannot get inside it, so a closed outline still blocks the whole table.
    - **Black fill:** the whole area is marked occupied in `occupancy.pgm` as well.
 4. Draw the object at real size. The plan is 1:100: 1 SVG unit (px) = 26.458 mm, so 1 m = 37.8 px. Inkscape's rulers and the X/Y/W/H fields in the toolbar show px. Alternatively, set the document's display units to mm (Document Properties); then 1 mm in Inkscape = 10 cm in reality.
-5. Save and run `generate_map.py`.
+5. Save, and start the navigation editor (or run `generate_map.py`).
 
 To remove furniture, delete it. To keep it in the drawing without making it an obstacle, give it a non-black colour or hide its layer. Hidden objects (`display:none`) are ignored.
 

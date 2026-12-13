@@ -1,5 +1,5 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.6.1
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.7.0
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
@@ -11,9 +11,9 @@
  * ToF     : (1) floor plane is fitted with RANSAC at start-up -> sensor height/tilt known
  *           (2) obstacles   = points above the floor inside the robot corridor -> stop and wait
  *           (3) drop-offs   = floor rays that miss the floor (stairs, platform edge) -> stop
- *           (4) pose fix    = at every mark the robot sweeps +-90 deg, builds a 2D scan, extracts
- *                             wall lines with RANSAC and stores them. On arrival the live lines are
- *                             matched to the stored ones and the pose (x, y, heading) is corrected.
+ *           (4) pose fix    = while driving, straight walls seen at wall height are matched to the guide
+ *                             surfaces marked in the floor plan (GUIDE lines in /nav.txt) and correct the
+ *                             pose (x, y, heading) bit by bit; other objects are ignored (guide_fix.h).
  * Manual  : while driving a route, the numpad keys take over; the robot rejoins the path afterwards.
  *
  * Hub link: joins the WiFi and connects to the Robofriend voice assistant (WebSocket client, role
@@ -45,6 +45,7 @@
 #include <ArduinoJson.h>
 #include "nav_limits.h"
 #include "nav_map.h"
+#include "guide_fix.h"
 
 // WiFi network, hub address and token (shared with the S3BoxPTT firmware)
 #if __has_include("robofriend_secrets.h")
@@ -60,7 +61,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.6.1"
+#define VERSION "0.7.0"
 
 // ============================================================================
 // CONFIGURATION
@@ -112,7 +113,7 @@
 #define GYRO_BIAS_ALPHA     0.002f     // bias re-estimation rate while the robot stands still
 
 // ---- ToF geometry ----
-#define DEF_TOF_COL0_IS_LEFT       true    // azimuth index 0 (column, or row if turned) is left; flip if "scan" shows smeared walls
+#define DEF_TOF_COL0_IS_LEFT       true    // azimuth index 0 (column, or row if turned) is left; flip if the paper test (README) fails
 #define TOF_ROW0_IS_TOP        false   // initial guess (Robofriend: column 0 looks lowest); "floorcal" tests both
 #define TOF_TRANSPOSED         true    // initial guess: sensor turned 90 deg (rows run left-right, the columns
                                        // up-down), as on the Robofriend; "floorcal" tests both
@@ -165,7 +166,7 @@
 #define ROT_KP              2.0f
 #define ARRIVE_TOL_MM       40.0f
 #define ALIGN_TOL_RAD       (4.0f * DEG_TO_RAD)
-#define DEF_SNAP_POSE_TO_MARK   true       // fallback on arrival if no scan correction was possible
+#define DEF_SNAP_POSE_TO_MARK   true       // on arrival, assume the exact location (not with guide surfaces)
 #define DEF_V_TELEOP            100.0f
 #define DEF_W_TELEOP            0.5f
 
@@ -178,28 +179,9 @@
 #define NAV_SNAP_MM             800.0f // map routes: the robot may be this far from the nearest path
 #define NAV_AT_MM               200.0f // the robot counts as standing on a map location within this distance
 
-// ---- Scan-based pose correction at marks ----
-// Wall sweeps cost about 12 s each and need clean walls: off by default (switch them on in the settings)
-#define DEF_SCAN_AT_MARKS       false      // sweep + store wall lines at a new mark / a new map location
-#define DEF_SCAN_AT_ARRIVAL     false      // sweep + correct the pose on arrival
-#define SCAN_HALF_RAD       (90.0f * DEG_TO_RAD)
-#define SCAN_W              0.4f       // rad/s during the measuring leg
-#define SCAN_MAX_PTS        2000
-#define STRUCT_MIN_Z_MM     40.0f      // wall points: above the floor ...
-#define STRUCT_MAX_Z_MM     1200.0f    // ... and below this
-#define STRUCT_MIN_R_MM     150.0f
-#define STRUCT_MAX_R_MM     2500.0f
-#define MAX_LINES           6
-#define RANSAC_ITERS        150
-#define LINE_TOL_MM         25.0f
-#define LINE_MIN_PTS        20
-#define LINE_MIN_LEN_MM     500.0f
-#define MATCH_ANGLE_RAD     (20.0f * DEG_TO_RAD)
-#define MATCH_DIST_MM       400.0f
-#define CORR_MAX_TRANS_MM   300.0f
-#define CORR_MAX_ROT_RAD    (15.0f * DEG_TO_RAD)
-#define CORR_MAX_RMS_MM     40.0f
-#define ARRIVE_REFINE_MM    60.0f      // after a correction, re-approach if still this far from the mark
+// ---- Pose correction while driving against the guide surfaces of the map (guide_fix.h) ----
+#define DEF_GUIDE_ON            true       // setting "guideOn"; does nothing without GUIDE lines in nav.txt
+#define GUIDE_FOUND_MM          2000.0f    // "guide_found" event: first correction after this distance without one
 
 // ---- Storage (limits shared with the floor-plan editor: nav_limits.h) ----
 #define MAX_POINTS NAV_MAX_ROUTE_PTS   // 75 m at 50 mm spacing
@@ -212,14 +194,10 @@
 
 struct Pose { float x, y, th; };                       // mm, mm, rad (th unwrapped)
 typedef NavPt Pt;                                      // mm (same type as the map graph uses)
-struct Line { float th, rho, len; uint16_t n; };       // n.x = rho (relative to the scan centre), rho >= 0
 struct Mark {
   char     name[NAV_MAX_NAME_BYTES + 1];
   uint16_t idx;
   float    x, y, th;
-  float    cx, cy;                                     // scan centre (training frame)
-  uint8_t  nLines;
-  Line     lines[MAX_LINES];
 };
 
 struct PathData {
@@ -230,21 +208,13 @@ struct PathData {
   Pt       pts[MAX_POINTS];
   Mark     marks[MAX_MARKS];
 };
-#define PATH_MAGIC 0x50415449
+#define PATH_MAGIC 0x5041544A
+// path.bin of firmware 0.6 and older: every mark also held a wall scan (centre + up to 6 lines)
+#define PATH_MAGIC_V6 0x50415449
+#define MARK_V6_BYTES 140             // sizeof(Mark) of 0.6: name 16, idx 2 (+2), x y th 12, cx cy 8, nLines 1 (+3), 6 x 16
 
 // Where the robot is going: a location of the map graph or a mark of the taught route
 struct Goal { char name[NAV_MAX_NAME_BYTES + 1]; float x, y, th; bool hasTh; int node; };
-
-// Wall scan of a map location (/navscan.bin). It belongs to the location with this name at this place:
-// after the location was moved or renamed in the editor, the scan is dropped.
-struct NavScan {
-  char     name[NAV_MAX_NAME_BYTES + 1];               // "" = no scan stored
-  float    nx, ny;                                     // the location when the scan was taken
-  float    cx, cy;                                     // scan centre
-  uint8_t  nLines;
-  Line     lines[MAX_LINES];
-};
-#define NAVSCAN_MAGIC 0x4E534331
 
 struct Params {
   uint32_t magic;
@@ -272,13 +242,15 @@ struct Settings {
   uint32_t magic;
   float    vCruise, vTeleop, wTeleop, lookahead, obstStop, cliffStop, halfWidth, tofOffsetX;
   uint16_t resumeMs;
-  uint8_t  cliffOn, col0Left, scanMarks, scanArrival, snap, motorInvL, motorInvR;
+  uint8_t  cliffOn, col0Left, guideOn, unused1, snap, motorInvL, motorInvR;
 };
-#define SETTINGS_MAGIC    0x53455437
-#define SETTINGS_MAGIC_V6 0x53455436   // firmware 0.6.0: the same fields; the wall sweeps were on by default
-#define SETTINGS_MAGIC_V4 0x53455435   // firmware 0.4: the same fields followed by 196 bytes of WiFi settings
+#define SETTINGS_MAGIC    0x53455438
+#define SETTINGS_MAGIC_V7 0x53455437   // firmware 0.6.1: the same layout; guideOn / unused1 were the wall sweeps
+#define SETTINGS_MAGIC_V6 0x53455436   // firmware 0.6.0: the same layout
+#define SETTINGS_MAGIC_V4 0x53455435   // firmware 0.4: the same layout followed by 196 bytes of WiFi settings
 #define SETTINGS_V4_EXTRA 196
 
+// ST_SCAN (wall sweep) is no longer used; it keeps its number for the hub and the sensor recordings
 enum State { ST_IDLE, ST_TEACH, ST_FOLLOW, ST_ALIGN, ST_OVERRIDE, ST_SCAN, ST_CAL, ST_MANUAL };
 static const char* STATE_NAMES[] = {"IDLE", "TEACH", "FOLLOW", "ALIGN", "OVERRIDE", "SCAN", "CAL", "MANUAL"};
 
@@ -314,7 +286,6 @@ static int      navMark = -1, navTarget = 0, navDir = 0;
 static bool     rotating = false;
 static bool     waitingPrinted = false;
 static bool     rejoining = false;
-static bool     arrivalScanned = false, arrivalCorrected = false;
 
 // Manual override
 static bool     overrideMoved = false;
@@ -360,13 +331,13 @@ static int16_t  gyroHist[2][3];                 // the two previous gyro samples
 static volatile uint32_t g_imuReads = 0, g_imuReadErr = 0, g_imuSpikes = 0;
 static volatile float    g_imuNoise2 = 0;       // mean square of the yaw rate while standing still (rad/s)^2
 
-// Scan buffer
+// Pose correction against the guide surfaces (guide_fix.h)
 // On the heap: the static RAM segment of the ESP32 is too small for all large buffers. Allocated in setup()
 // (allocBuffers), NOT in a global initializer: those run before the ESP32 has released all of its RAM, and
 // 34 KB there left too little for the main task (boot loop "assert failed: esp_startup_start_app_common").
-static Pt*      scanPts = nullptr;
-static int      scanN = 0;
-static uint32_t scanSeqSeen = 0;
+static GuideFix* gf = nullptr;
+static uint32_t  gfSeqSeen = 0;
+static uint32_t  gfMaxUs = 0;                  // longest gfFrame() call (main loop time, "guide" shows it)
 
 // Runtime settings: defaults come from the DEF_* constants above, editable in the voice assistant
 static Settings cfg;
@@ -379,8 +350,6 @@ static Settings cfg;
 #define ROBOT_HALF_WIDTH_MM (cfg.halfWidth)
 #define TOF_OFFSET_X_MM     (cfg.tofOffsetX)
 #define OVERRIDE_RESUME_MS  (cfg.resumeMs)
-#define SCAN_AT_MARKS       (cfg.scanMarks)
-#define SCAN_AT_ARRIVAL     (cfg.scanArrival)
 #define SNAP_POSE_TO_MARK   (cfg.snap)
 #define TOF_COL0_IS_LEFT    (cfg.col0Left)
 
@@ -391,7 +360,7 @@ static char evBuf[EV_N][EV_LEN];
 static volatile uint32_t evSeq = 0;
 
 // Versions of the data the hub caches
-static uint32_t pathVer = 1, scanVer = 0;
+static uint32_t pathVer = 1, hitVer = 0;     // hitVer: wall points matched to guide surfaces
 
 // Navigation graph drawn in the floor-plan editor (/nav.txt, uploaded through the hub link)
 static NavGraph nav;
@@ -399,10 +368,9 @@ static bool     navLoaded = false;
 static uint32_t navCrc = 0;                  // CRC32 of /nav.txt: the hub compares it with its export
 static uint32_t navGridBytes = 0;            // size of /grid.bin, 0 = none
 static volatile bool g_navReloadReq = false;
-static NavScan  navScans[NAV_MAX_NODES];     // wall scans of the map locations (index = node)
 
 // The route the follower drives: the taught route (path.pts) or a route over the map graph (mapRoute)
-static Pt*      mapRoute = nullptr;                                // on the heap, see scanPts
+static Pt*      mapRoute = nullptr;                                // on the heap, see gf
 static Pt*      route = nullptr;
 static int      routeN = 0;
 static Goal     goal = {"", 0, 0, 0, false, -1};
@@ -519,14 +487,14 @@ static void settingsDefaults() {
   cfg.resumeMs = DEF_OVERRIDE_RESUME_MS;
   cfg.cliffOn = 1;
   cfg.col0Left = DEF_TOF_COL0_IS_LEFT ? 1 : 0;
-  cfg.scanMarks = DEF_SCAN_AT_MARKS ? 1 : 0;
-  cfg.scanArrival = DEF_SCAN_AT_ARRIVAL ? 1 : 0;
+  cfg.guideOn = DEF_GUIDE_ON ? 1 : 0;
   cfg.snap = DEF_SNAP_POSE_TO_MARK ? 1 : 0;
   cfg.motorInvL = DEF_MOTOR_L_INVERT ? 1 : 0;
   cfg.motorInvR = DEF_MOTOR_R_INVERT ? 1 : 0;
 }
 
-// Returns 1 = loaded, 2 = loaded from a firmware 0.4 file (the WiFi fields at its end are dropped), 0 = defaults
+// Returns 1 = loaded, 2 = loaded from a firmware 0.4 file (the WiFi fields at its end are dropped),
+// 3 = loaded from a firmware 0.6 file (wall sweep switches replaced by the guide correction, on), 0 = defaults
 static int loadSettings() {
   settingsDefaults();
   Settings t;
@@ -535,16 +503,19 @@ static int loadSettings() {
     cfg = t;
     return 1;
   }
-  if (n == sizeof(t) && t.magic == SETTINGS_MAGIC_V6) {       // (t was read above)
+  if (n == sizeof(t) && (t.magic == SETTINGS_MAGIC_V7 || t.magic == SETTINGS_MAGIC_V6)) {   // (t was read above)
     cfg = t;
     cfg.magic = SETTINGS_MAGIC;
-    cfg.scanMarks = cfg.scanArrival = 0;
+    cfg.guideOn = DEF_GUIDE_ON ? 1 : 0;
+    cfg.unused1 = 0;
     return 3;
   }
   if (n == sizeof(t) + SETTINGS_V4_EXTRA && loadBlob("/settings.bin", &t, sizeof(t), n) &&
       t.magic == SETTINGS_MAGIC_V4) {
     cfg = t;
     cfg.magic = SETTINGS_MAGIC;
+    cfg.guideOn = DEF_GUIDE_ON ? 1 : 0;
+    cfg.unused1 = 0;
     return 2;
   }
   return 0;
@@ -1216,11 +1187,12 @@ static bool frontBlocked() { return tofAvailable && (dbObst.active || tofStale);
 static bool cliffAhead()   { return tofAvailable && cfg.cliffOn && dbCliff.active; }
 
 // ============================================================================
-// SCAN: sweep in place, collect 2D wall points, extract lines (RANSAC), match, correct
+// GUIDE SURFACES: pose correction while driving (algorithm in guide_fix.h)
 // ============================================================================
 
-// One point per ToF column: the nearest structure point (wall-like, above the floor)
-static void scanCollectFrame() {
+// A new distance sensor frame while the robot drives: correct the pose against the guide surfaces of the map
+static void guideTick() {
+  if (!gf || !tofAvailable) return;
   uint32_t seq;
   float yawF;
   uint16_t d[64];
@@ -1229,257 +1201,34 @@ static void scanCollectFrame() {
   seq = g_tofSeq; yawF = g_tofYaw;
   for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
   portEXIT_CRITICAL(&g_mux);
-  if (seq == scanSeqSeen) return;
-  scanSeqSeen = seq;
+  if (seq == gfSeqSeen) return;
+  gfSeqSeen = seq;
+  bool driving = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || state == ST_MANUAL;
+  if (!driving || !cfg.guideOn || !navLoaded || nav.nGuides == 0 || !fm.fitted) return;
 
+  float zx[64], zy[64], zz[64];
+  int n = 0;
+  for (int i = 0; i < 64; i++) {
+    if (s[i] != 5 || d[i] < 20) continue;
+    zoneRobot(fm, i / 8, i % 8, d[i], zx[n], zy[n], zz[n]);
+    zx[n] += TOF_OFFSET_X_MM;
+    n++;
+  }
   float thF = P.yawSign * (yawF - yawRef);            // heading at the time of the frame
-  float cs = cosf(thF), sn = sinf(thF);
-  float sx = pose.x + cs * TOF_OFFSET_X_MM;
-  float sy = pose.y + sn * TOF_OFFSET_X_MM;
-
-  for (int a = 0; a < 8; a++) {                        // one point per line across (left/right)
-    float bestR = 1e9f, bx = 0, by = 0;
-    for (int e = 0; e < 8; e++) {
-      int idx = zoneIndex(a, e, fm.transposed);
-      if (s[idx] != 5 || d[idx] < 20) continue;
-      float xr, yr, zr;
-      zoneRobot(fm, idx / 8, idx % 8, d[idx], xr, yr, zr);
-      if (zr < STRUCT_MIN_Z_MM || zr > STRUCT_MAX_Z_MM) continue;
-      float rr = hyp(xr, yr);
-      if (rr < STRUCT_MIN_R_MM || rr > STRUCT_MAX_R_MM) continue;
-      if (rr < bestR) { bestR = rr; bx = xr; by = yr; }
-    }
-    if (bestR < 1e8f && scanN < SCAN_MAX_PTS) {
-      scanPts[scanN].x = sx + cs * bx - sn * by;
-      scanPts[scanN].y = sy + sn * bx + cs * by;
-      scanN++;
-    }
-  }
+  uint32_t t0 = micros();
+  GfResult r = gfFrame(*gf, nav, pose.x, pose.y, thF, zx, zy, zz, n, TOF_OFFSET_X_MM, GF_DEF_RANGE_MM);
+  uint32_t us = micros() - t0;
+  if (us > gfMaxUs) gfMaxUs = us;
+  if (!r.applied) return;
+  setPose(pose.x + r.dx, pose.y + r.dy, pose.th + r.dth);   // the rotation is about the robot
+  hitVer++;
+  if (r.blindMm >= GUIDE_FOUND_MM)
+    emit("{\"event\":\"guide_found\",\"after_mm\":%.0f,\"dx\":%.0f,\"dy\":%.0f,\"dth_deg\":%.1f,\"walls\":%d}",
+         r.blindMm, r.dx, r.dy, r.dth * RAD_TO_DEG, r.matched);
 }
 
-static bool tickWait(uint32_t ms);   // defined with the calibration code
-
-static bool rotateTo(float target, float wmax, bool collect) {
-  uint32_t t0 = millis();
-  for (;;) {
-    float err = target - pose.th;
-    if (fabsf(err) < 2.0f * DEG_TO_RAD || millis() - t0 > 25000) break;
-    float w = fminf(wmax, fmaxf(0.3f, 2.0f * fabsf(err)));
-    setBody(0, err > 0 ? w : -w);
-    if (!tickWait(CONTROL_PERIOD_MS)) { setBody(0, 0); return false; }
-    if (collect) scanCollectFrame();
-  }
-  setBody(0, 0);
-  return tickWait(150);
-}
-
-// +HALF -> -HALF (measuring leg, slow) -> back to the start heading
-static bool scanSweep() {
-  scanN = 0;
-  float th0 = pose.th;
-  if (!rotateTo(th0 + SCAN_HALF_RAD, 0.9f, false)) return false;
-  portENTER_CRITICAL(&g_mux);
-  scanSeqSeen = g_tofSeq;
-  portEXIT_CRITICAL(&g_mux);
-  if (!rotateTo(th0 - SCAN_HALF_RAD, SCAN_W, true)) return false;
-  if (!rotateTo(th0, 0.9f, false)) return false;
-  scanVer++;
-  return true;
-}
-
-// Sequential RANSAC: lines n.x = rho with x relative to (cx, cy), rho >= 0
-static int extractLines(const Pt* pts, int n, float cx, float cy, Line* out, int maxLines) {
-  static bool rem[SCAN_MAX_PTS];
-  int remaining = n;
-  for (int i = 0; i < n; i++) rem[i] = true;
-  int nl = 0;
-
-  for (int attempt = 0; attempt < maxLines * 2 && nl < maxLines && remaining >= LINE_MIN_PTS; attempt++) {
-    int bestCnt = 0;
-    float bnx = 0, bny = 0, brho = 0;
-    for (int it = 0; it < RANSAC_ITERS; it++) {
-      int a = random(n), b = random(n);
-      if (!rem[a] || !rem[b] || a == b) continue;
-      float px = pts[a].x - cx, py = pts[a].y - cy;
-      float qx = pts[b].x - cx, qy = pts[b].y - cy;
-      float dx = qx - px, dy = qy - py;
-      float len = hyp(dx, dy);
-      if (len < 200.0f) continue;
-      float nx = -dy / len, ny = dx / len;
-      float rho = nx * px + ny * py;
-      int cnt = 0;
-      for (int j = 0; j < n; j++) {
-        if (!rem[j]) continue;
-        if (fabsf(nx * (pts[j].x - cx) + ny * (pts[j].y - cy) - rho) < LINE_TOL_MM) cnt++;
-      }
-      if (cnt > bestCnt) { bestCnt = cnt; bnx = nx; bny = ny; brho = rho; }
-    }
-    if (bestCnt < LINE_MIN_PTS) break;
-
-    // Total-least-squares refinement over the inliers
-    float mx = 0, my = 0;
-    int cnt = 0;
-    for (int j = 0; j < n; j++) {
-      if (!rem[j]) continue;
-      float px = pts[j].x - cx, py = pts[j].y - cy;
-      if (fabsf(bnx * px + bny * py - brho) < LINE_TOL_MM) { mx += px; my += py; cnt++; }
-    }
-    mx /= cnt; my /= cnt;
-    float sxx = 0, sxy = 0, syy = 0;
-    for (int j = 0; j < n; j++) {
-      if (!rem[j]) continue;
-      float px = pts[j].x - cx, py = pts[j].y - cy;
-      if (fabsf(bnx * px + bny * py - brho) < LINE_TOL_MM) {
-        float ux = px - mx, uy = py - my;
-        sxx += ux * ux; sxy += ux * uy; syy += uy * uy;
-      }
-    }
-    float phi = 0.5f * atan2f(2.0f * sxy, sxx - syy);   // direction of the line
-    float th = phi + HALF_PI;                           // normal angle
-    float nx = cosf(th), ny = sinf(th);
-    float rho = nx * mx + ny * my;
-    if (rho < 0) { th += PI; rho = -rho; nx = -nx; ny = -ny; }
-    th = wrapPi(th);
-
-    // Final inliers, extent, removal
-    float tmin = 1e9f, tmax = -1e9f;
-    int icnt = 0;
-    for (int j = 0; j < n; j++) {
-      if (!rem[j]) continue;
-      float px = pts[j].x - cx, py = pts[j].y - cy;
-      if (fabsf(nx * px + ny * py - rho) < LINE_TOL_MM) {
-        float t = cosf(phi) * px + sinf(phi) * py;
-        if (t < tmin) tmin = t;
-        if (t > tmax) tmax = t;
-        icnt++;
-        rem[j] = false;
-        remaining--;
-      }
-    }
-    float len = tmax - tmin;
-    if (icnt >= LINE_MIN_PTS && len >= LINE_MIN_LEN_MM) {
-      out[nl].th = th; out[nl].rho = rho; out[nl].len = len; out[nl].n = (uint16_t)icnt;
-      nl++;
-    }
-  }
-  return nl;
-}
-
-// Match live lines to stored lines and solve the rigid correction (live frame -> training frame)
-// about the scan centre:  x_train = c + R(dth) (x_live - c) + t
-static bool computeCorrection(const Line* live, int nLive, const Line* st, int nSt,
-                              float& dth, float& tx, float& ty, int& nMatch, float& rms) {
-  struct Pair { float thl, rhol, ths, rhos, w; };
-  Pair pr[MAX_LINES];
-  bool used[MAX_LINES];
-  for (int j = 0; j < MAX_LINES; j++) used[j] = false;
-  int np = 0;
-
-  for (int i = 0; i < nLive; i++) {
-    int bj = -1;
-    float bc = 1e9f, bthl = 0, brhol = 0;
-    for (int j = 0; j < nSt; j++) {
-      if (used[j]) continue;
-      float thl = live[i].th, rhol = live[i].rho;
-      float dd = wrapPi(st[j].th - thl);
-      if (fabsf(dd) > HALF_PI) { thl += PI; rhol = -rhol; dd = wrapPi(st[j].th - thl); }  // flipped normal
-      float dr = st[j].rho - rhol;
-      if (fabsf(dd) > MATCH_ANGLE_RAD || fabsf(dr) > MATCH_DIST_MM) continue;
-      float cost = fabsf(dr) / MATCH_DIST_MM + fabsf(dd) / MATCH_ANGLE_RAD;
-      if (cost < bc) { bc = cost; bj = j; bthl = thl; brhol = rhol; }
-    }
-    if (bj >= 0) {
-      used[bj] = true;
-      pr[np].thl = bthl; pr[np].rhol = brhol;
-      pr[np].ths = st[bj].th; pr[np].rhos = st[bj].rho;
-      pr[np].w = fminf(live[i].len, st[bj].len);
-      np++;
-    }
-  }
-  if (np == 0) return false;
-
-  // Rotation: weighted circular mean of the normal-angle differences
-  float ss = 0, sc = 0;
-  for (int k = 0; k < np; k++) {
-    float d = wrapPi(pr[k].ths - pr[k].thl);
-    ss += pr[k].w * sinf(d);
-    sc += pr[k].w * cosf(d);
-  }
-  dth = atan2f(ss, sc);
-
-  // Translation: least squares on  n'.t = rho_s - rho_l  (regularised for single / parallel lines)
-  float a11 = 0.05f, a12 = 0, a22 = 0.05f, b1 = 0, b2 = 0;
-  float nxs[MAX_LINES], nys[MAX_LINES], del[MAX_LINES];
-  for (int k = 0; k < np; k++) {
-    float thp = pr[k].thl + dth;
-    nxs[k] = cosf(thp); nys[k] = sinf(thp);
-    del[k] = pr[k].rhos - pr[k].rhol;
-    a11 += nxs[k] * nxs[k]; a12 += nxs[k] * nys[k]; a22 += nys[k] * nys[k];
-    b1 += nxs[k] * del[k];  b2 += nys[k] * del[k];
-  }
-  float det = a11 * a22 - a12 * a12;
-  if (fabsf(det) < 1e-6f) return false;
-  tx = (a22 * b1 - a12 * b2) / det;
-  ty = (a11 * b2 - a12 * b1) / det;
-
-  float e2 = 0;
-  for (int k = 0; k < np; k++) {
-    float r = nxs[k] * tx + nys[k] * ty - del[k];
-    e2 += r * r;
-  }
-  rms = sqrtf(e2 / np);
-  nMatch = np;
-  return true;
-}
-
-// Sweep at the current position and store the extracted lines (name: for the event, JSON-safe)
-static bool scanStore(const char* name, float& cx, float& cy, uint8_t& nLines, Line* lines) {
-  cx = pose.x;
-  cy = pose.y;
-  nLines = 0;
-  State prev = state;
-  state = ST_SCAN;
-  bool ok = tickWait(400) && scanSweep();
-  state = prev;
-  if (!ok) return false;
-  nLines = extractLines(scanPts, scanN, cx, cy, lines, MAX_LINES);
-  emit("{\"event\":\"scan_stored\",\"mark\":\"%s\",\"points\":%d,\"lines\":%u}", name, scanN, nLines);
-  return true;
-}
-
-static bool scanIntoMark(Mark& mk) { return scanStore(mk.name, mk.cx, mk.cy, mk.nLines, mk.lines); }
-
-// Replay: sweep, extract, match with the stored lines, correct the pose.
-// Returns 1 = corrected, 0 = failed, -1 = aborted
-static int relocalize(const char* name, float cx, float cy, const Line* stored, int nStored) {
-  State prev = state;
-  state = ST_SCAN;
-  bool ok = tickWait(400) && scanSweep();
-  state = prev;
-  if (!ok) return -1;
-
-  Line live[MAX_LINES];
-  int nl = extractLines(scanPts, scanN, cx, cy, live, MAX_LINES);
-  float dth = 0, tx = 0, ty = 0, rms = 0;
-  int nm = 0;
-  if (nl == 0 || !computeCorrection(live, nl, stored, nStored, dth, tx, ty, nm, rms)) {
-    emit("{\"event\":\"relocalize_failed\",\"reason\":\"no_matching_lines\",\"live_lines\":%d,\"stored_lines\":%d}",
-         nl, nStored);
-    return 0;
-  }
-  if (fabsf(dth) > CORR_MAX_ROT_RAD || hyp(tx, ty) > CORR_MAX_TRANS_MM || rms > CORR_MAX_RMS_MM) {
-    emit("{\"event\":\"relocalize_rejected\",\"dth_deg\":%.1f,\"tx\":%.0f,\"ty\":%.0f,\"rms_mm\":%.0f,\"matches\":%d}",
-         dth * RAD_TO_DEG, tx, ty, rms, nm);
-    return 0;
-  }
-
-  float cs = cosf(dth), sn = sinf(dth);
-  float dx = pose.x - cx, dy = pose.y - cy;
-  setPose(cx + cs * dx - sn * dy + tx, cy + sn * dx + cs * dy + ty, pose.th + dth);
-  emit("{\"event\":\"relocalized\",\"mark\":\"%s\",\"dth_deg\":%.1f,\"tx\":%.0f,\"ty\":%.0f,\"rms_mm\":%.0f,\"matches\":%d}",
-       name, dth * RAD_TO_DEG, tx, ty, rms, nm);
-  return 1;
-}
+// The pose was set by hand (at, teach): the wall points seen so far belong to the old pose
+static void guideReset() { if (gf) gfReset(*gf); }
 
 // ============================================================================
 // PATH RECORDING / MERGING
@@ -1512,14 +1261,14 @@ static bool recMark(const char* name) {
   return true;
 }
 
-static float* cumBuf = nullptr;                                     // heap, see scanPts
+static float* cumBuf = nullptr;                                     // heap, see gf
 
-// The large buffers (see scanPts). Returns false if one could not be allocated.
+// The large buffers (see gf). Returns false if one could not be allocated.
 static bool allocBuffers() {
-  if (!scanPts)  scanPts  = (Pt*)calloc(SCAN_MAX_PTS, sizeof(Pt));
+  if (!gf)       { gf = (GuideFix*)malloc(sizeof(GuideFix)); if (gf) gfInit(*gf); }
   if (!mapRoute) mapRoute = (Pt*)calloc(MAX_POINTS, sizeof(Pt));
   if (!cumBuf)   cumBuf   = (float*)calloc(MAX_POINTS, sizeof(float));
-  return scanPts && mapRoute && cumBuf;
+  return gf && mapRoute && cumBuf;
 }
 
 static bool mergeRuns(PathData& A, const PathData& B) {
@@ -1555,13 +1304,6 @@ static bool mergeRuns(PathData& A, const PathData& B) {
     A.marks[j].th = atan2f(sa, ca);
     A.marks[j].x = A.pts[A.marks[j].idx].x;
     A.marks[j].y = A.pts[A.marks[j].idx].y;
-    // Keep the stored scan (centre + lines belong together); adopt the new one only if none exists
-    if (A.marks[j].nLines == 0 && B.marks[j].nLines > 0) {
-      A.marks[j].cx = B.marks[j].cx;
-      A.marks[j].cy = B.marks[j].cy;
-      A.marks[j].nLines = B.marks[j].nLines;
-      memcpy(A.marks[j].lines, B.marks[j].lines, sizeof(A.marks[j].lines));
-    }
   }
   if (A.runs < 255) A.runs++;
   pathVer++;
@@ -1573,23 +1315,44 @@ static void savePath() {
   if (!saveBlob("/path.bin", &path, sizeof(path))) emit("{\"error\":\"path_save_failed\"}");
 }
 
-// Returns 1 = loaded, 2 = loaded from a firmware 0.4 file (fewer marks, otherwise the same layout), 0 = no path
+// Returns 1 = loaded, 2 = converted from firmware 0.4 (16 marks with wall scans), 3 = converted from
+// firmware 0.5 / 0.6 (32 marks with wall scans; the scans are dropped), 0 = no path
 static int loadPath() {
   memset(&path, 0, sizeof(path));
   size_t n = blobSize("/path.bin");
-  size_t v4 = offsetof(PathData, marks) + MAX_MARKS_V4 * sizeof(Mark);
+  size_t head = offsetof(PathData, marks);
   int rc = 0;
-  if (n == sizeof(path)) rc = loadBlob("/path.bin", &path, sizeof(path)) ? 1 : 0;
-  else if (n == v4 && v4 < sizeof(path)) rc = loadBlob("/path.bin", &path, v4, v4) ? 2 : 0;
-  if (rc && (path.magic != PATH_MAGIC || path.nPts > MAX_POINTS || path.nMarks > MAX_MARKS ||
-             (rc == 2 && path.nMarks > MAX_MARKS_V4))) rc = 0;
+  if (n == sizeof(path)) {
+    rc = loadBlob("/path.bin", &path, sizeof(path)) ? 1 : 0;
+    if (rc && path.magic != PATH_MAGIC) rc = 0;
+  } else if (n == head + MAX_MARKS_V4 * MARK_V6_BYTES || n == head + MAX_MARKS * MARK_V6_BYTES) {
+    uint8_t* buf = (uint8_t*)malloc(n);
+    int maxMarks = (n == head + MAX_MARKS_V4 * MARK_V6_BYTES) ? MAX_MARKS_V4 : MAX_MARKS;
+    if (buf && loadBlob("/path.bin", buf, n)) {
+      memcpy(&path, buf, head);                        // magic, counts and the points have the same layout
+      if (path.magic == PATH_MAGIC_V6 && path.nMarks <= maxMarks) {
+        for (int i = 0; i < path.nMarks; i++) {
+          const uint8_t* m = buf + head + i * MARK_V6_BYTES;
+          Mark& k = path.marks[i];
+          memcpy(k.name, m, sizeof(k.name));
+          k.name[NAV_MAX_NAME_BYTES] = 0;
+          memcpy(&k.idx, m + 16, 2);
+          memcpy(&k.x, m + 20, 4); memcpy(&k.y, m + 24, 4); memcpy(&k.th, m + 28, 4);
+        }
+        path.magic = PATH_MAGIC;
+        rc = maxMarks == MAX_MARKS_V4 ? 2 : 3;
+      }
+    }
+    free(buf);
+  }
+  if (rc && (path.nPts > MAX_POINTS || path.nMarks > MAX_MARKS)) rc = 0;
+  for (int i = 0; rc && i < path.nMarks; i++) if (path.marks[i].idx >= path.nPts) rc = 0;
   if (!rc) memset(&path, 0, sizeof(path));
   return rc;
 }
 
-static void loadNavScans();
 static void navAtFromPose();
-static int  navScanCount();
+static void guideReset();
 
 // Loads /nav.txt (the map graph from the floor-plan editor) and notes whether /grid.bin exists
 static void loadNavFiles(bool announce) {
@@ -1597,7 +1360,7 @@ static void loadNavFiles(bool announce) {
   navCrc = 0;
   navGridBytes = (uint32_t)blobSize("/grid.bin");
   size_t n = blobSize("/nav.txt");
-  if (n == 0 || n > 32 * 1024) { navInit(nav); loadNavScans(); navAtFromPose(); return; }
+  if (n == 0 || n > 32 * 1024) { navInit(nav); guideReset(); navAtFromPose(); return; }
   uint8_t* buf = (uint8_t*)malloc(n);
   if (!buf) { emit("{\"error\":\"nav_out_of_memory\"}"); return; }
   if (loadBlob("/nav.txt", buf, n)) {
@@ -1621,11 +1384,12 @@ static void loadNavFiles(bool announce) {
                          nav.error ? nav.error : "?", nav.errorLine);
   }
   free(buf);
-  loadNavScans();
+  if (!navLoaded) nav.nGuides = 0;                       // no guides of a broken file
+  guideReset();
   navAtFromPose();
   if (navLoaded && announce)
-    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"crc\":%lu,\"scans\":%d}",
-         nav.nNodes, nav.nEdges, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc, navScanCount());
+    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"guides\":%d,\"grid\":%d,\"crc\":%lu}",
+         nav.nNodes, nav.nEdges, nav.nGuides, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc);
 }
 
 // A location name inside a JSON string (names from the editor may contain quotes or backslashes)
@@ -1648,65 +1412,6 @@ static void navAtFromPose() {
   float d = 0;
   int n = navNearestNode(nav, pose.x, pose.y, &d);
   if (n >= 0 && d <= NAV_AT_MM) navAt = n;
-}
-
-static int navScanCount() {
-  int c = 0;
-  for (int i = 0; i < NAV_MAX_NODES; i++) if (navScans[i].name[0]) c++;
-  return c;
-}
-
-static void saveNavScans() {
-  int cnt = navScanCount();
-  if (!cnt) { LittleFS.remove("/navscan.bin"); return; }
-  size_t n = 8 + (size_t)cnt * sizeof(NavScan);
-  uint8_t* buf = (uint8_t*)malloc(n);
-  if (!buf) { emit("{\"error\":\"navscan_out_of_memory\"}"); return; }
-  uint32_t head[2] = {NAVSCAN_MAGIC, (uint32_t)cnt};
-  memcpy(buf, head, 8);
-  size_t o = 8;
-  for (int i = 0; i < NAV_MAX_NODES; i++)
-    if (navScans[i].name[0]) { memcpy(buf + o, &navScans[i], sizeof(NavScan)); o += sizeof(NavScan); }
-  if (!saveBlob("/navscan.bin", buf, n)) emit("{\"error\":\"navscan_save_failed\"}");
-  free(buf);
-}
-
-// Stored scans are kept for the locations that still have the same name at the same place
-static void loadNavScans() {
-  memset(navScans, 0, sizeof(navScans));
-  if (!navLoaded) return;
-  size_t n = blobSize("/navscan.bin");
-  if (n < 8 + sizeof(NavScan) || (n - 8) % sizeof(NavScan) || n > 8 + NAV_MAX_NODES * sizeof(NavScan)) return;
-  uint8_t* buf = (uint8_t*)malloc(n);
-  if (!buf) { emit("{\"error\":\"navscan_out_of_memory\",\"note\":\"stored wall scans not loaded\"}"); return; }
-  uint32_t head[2] = {0, 0};
-  if (loadBlob("/navscan.bin", buf, n)) memcpy(head, buf, 8);
-  if (head[0] == NAVSCAN_MAGIC && head[1] == (n - 8) / sizeof(NavScan)) {
-    for (uint32_t k = 0; k < head[1]; k++) {
-      NavScan sc;
-      memcpy(&sc, buf + 8 + k * sizeof(NavScan), sizeof(NavScan));
-      sc.name[NAV_MAX_NAME_BYTES] = 0;
-      if (sc.nLines > MAX_LINES) continue;
-      for (int i = 0; i < nav.nNodes; i++)
-        if (!strcmp(nav.nodes[i].name, sc.name) && fabsf(nav.nodes[i].x - sc.nx) < 2.0f &&
-            fabsf(nav.nodes[i].y - sc.ny) < 2.0f) { navScans[i] = sc; break; }
-    }
-  }
-  free(buf);
-}
-
-// Sweep where the robot stands and store the walls for map location `node`
-static bool navScanHere(int node) {
-  NavScan sc;
-  memset(&sc, 0, sizeof(sc));
-  char nm[NAME_JSON_LEN];
-  if (!scanStore(jsonName(nm, sizeof(nm), nav.nodes[node].name), sc.cx, sc.cy, sc.nLines, sc.lines)) return false;
-  strncpy(sc.name, nav.nodes[node].name, NAV_MAX_NAME_BYTES);
-  sc.nx = nav.nodes[node].x;
-  sc.ny = nav.nodes[node].y;
-  navScans[node] = sc;
-  saveNavScans();
-  return true;
 }
 
 static int findMark(const char* s) {
@@ -1825,60 +1530,23 @@ static void teachTick() {
   }
 }
 
-static bool navScanHere(int node);
-
 static void finishArrival() {
   setBody(0, 0);
   curIdx = navTarget;
   char nm[NAME_JSON_LEN];
   jsonName(nm, sizeof(nm), goal.name);
 
-  // Stored wall scan of the goal: of the map location or of the taught mark
-  const Line* st = nullptr;
-  int nSt = 0;
-  float cx = 0, cy = 0;
-  bool known = true;                                     // a scan was stored before (even one without walls)
-  if (navOnMap) {
-    const NavScan& sc = navScans[goal.node];
-    known = sc.name[0] != 0;
-    if (known) { st = sc.lines; nSt = sc.nLines; cx = sc.cx; cy = sc.cy; }
-  } else {
-    const Mark& m = path.marks[navMark];
-    st = m.lines; nSt = m.nLines; cx = m.cx; cy = m.cy;
-  }
-
-  // Scan-based pose correction (once per goto)
-  if (!arrivalScanned && SCAN_AT_ARRIVAL && tofAvailable && nSt > 0) {
-    arrivalScanned = true;
-    int rc = relocalize(nm, cx, cy, st, nSt);
-    if (rc < 0) { abortAll("scan_aborted"); return; }
-    if (rc == 1) {
-      arrivalCorrected = true;
-      float d = hyp(pose.x - goal.x, pose.y - goal.y);
-      if (d > ARRIVE_REFINE_MM && d < 400.0f) {          // the correction showed we are off the goal
-        rotating = false;
-        state = ST_FOLLOW;
-        emit("{\"event\":\"refine_approach\",\"dist_mm\":%.0f}", d);
-        return;
-      }
-      if (goal.hasTh && fabsf(wrapPi(goal.th - pose.th)) > ALIGN_TOL_RAD) { state = ST_ALIGN; return; }
-    }
-  }
-
-  if (!arrivalCorrected && SNAP_POSE_TO_MARK)
+  // Without guide surfaces, the robot assumes it stands exactly on the goal. With them, the corrected pose is
+  // the better estimate and is kept.
+  bool guided = cfg.guideOn && navLoaded && nav.nGuides > 0;
+  if (SNAP_POSE_TO_MARK && !guided)
     setPose(goal.x, goal.y, goal.hasTh ? pose.th + wrapPi(goal.th - pose.th) : pose.th);
-
-  // First visit of a map location: remember what the walls look like from here
-  if (navOnMap && !known && !arrivalScanned && SCAN_AT_MARKS && tofAvailable) {
-    arrivalScanned = true;
-    if (!navScanHere(goal.node)) { abortAll("scan_aborted"); return; }
-  }
 
   state = ST_IDLE;
   if (navOnMap) navAt = goal.node;
   if (mapRouteShown) { mapRouteShown = false; pathVer++; }
-  emit("{\"event\":\"arrived\",\"mark\":\"%s\",\"scan_corrected\":%d,\"map\":%d}", nm, arrivalCorrected ? 1 : 0,
-       navOnMap ? 1 : 0);
+  emit("{\"event\":\"arrived\",\"mark\":\"%s\",\"map\":%d,\"guide_fixes\":%lu,\"blind_mm\":%.0f}", nm,
+       navOnMap ? 1 : 0, (unsigned long)(gf ? gf->st.applied : 0), gf ? gfBlind(*gf) : 0.0f);
 }
 
 static void alignTick() {
@@ -2388,8 +2056,7 @@ static void printHelp() {
   Serial.println(F("  cal                  motor + gyro + wheel calibration (1.5 m free space)"));
   Serial.println(F("  dist / scale <mm>    drive 1 m, then correct odometry scale with the measured distance"));
   Serial.println(F("  floorcal             fit the floor plane (robot standing still, floor visible)"));
-  Serial.println(F("  scan                 test sweep: prints the wall lines found around the robot"));
-  Serial.println(F("  teach                start a NEW training run at the homebase (stores a scan at each mark)"));
+  Serial.println(F("  teach                start a NEW training run at the homebase"));
   Serial.println(F("  retrain              additional run, averaged into the existing path"));
   Serial.println(F("  mark [name]          store the current pose as a named location (teach mode)"));
   Serial.println(F("  save / cancel        finish or discard the training run"));
@@ -2397,7 +2064,7 @@ static void printHelp() {
   Serial.println(F("  resume               (override) rejoin the path and continue"));
   Serial.println(F("  at <name|id> [@deg]  tell the robot it is standing at that location (optional heading in degrees)"));
   Serial.println(F("  list                 locations of the map and marks of the taught route"));
-  Serial.println(F("  navscan [clear]      store the walls around the map location the robot stands on / forget all scans"));
+  Serial.println(F("  guide                pose correction against the guide surfaces: counters, distance since the last one"));
   Serial.println(F("  clear                delete the stored path"));
   Serial.println(F("  tofrec on|off        send every distance sensor frame to the hub (recording for analysis)"));
   Serial.println(F("  !                    emergency stop / abort (any time)"));
@@ -2419,15 +2086,14 @@ static void printMarks() {
     const NavNode& nd = nav.nodes[i];
     char nm[NAME_JSON_LEN], th[16] = "null";
     if (nd.hasTh) snprintf(th, sizeof(th), "%.1f", nd.th * RAD_TO_DEG);
-    emit("{\"location\":%d,\"name\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th_deg\":%s,\"scan_lines\":%d,\"here\":%d}",
-         i, jsonName(nm, sizeof(nm), nd.name), nd.x, nd.y, th, navScans[i].name[0] ? navScans[i].nLines : -1,
-         navAt == i ? 1 : 0);
+    emit("{\"location\":%d,\"name\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th_deg\":%s,\"here\":%d}",
+         i, jsonName(nm, sizeof(nm), nd.name), nd.x, nd.y, th, navAt == i ? 1 : 0);
   }
   if (!path.nMarks) { if (!navLoaded) emit("{\"marks\":[]}"); return; }
   for (int i = 0; i < path.nMarks; i++) {
     const Mark& m = path.marks[i];
-    emit("{\"mark\":%d,\"name\":\"%s\",\"idx\":%u,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,\"scan_lines\":%u}",
-         i, m.name, m.idx, m.x, m.y, m.th * RAD_TO_DEG, m.nLines);
+    emit("{\"mark\":%d,\"name\":\"%s\",\"idx\":%u,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f}",
+         i, m.name, m.idx, m.x, m.y, m.th * RAD_TO_DEG);
   }
 }
 
@@ -2455,19 +2121,16 @@ static void printTof() {
        dbObst.hist[0], dbCliff.hist[0]);
 }
 
-static void cmdScan() {
-  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
-  float cx = pose.x, cy = pose.y;
-  state = ST_SCAN;
-  bool ok = tickWait(400) && scanSweep();
-  state = ST_IDLE;
-  if (!ok) { abortAll("scan_aborted"); return; }
-  Line ln[MAX_LINES];
-  int nl = extractLines(scanPts, scanN, cx, cy, ln, MAX_LINES);
-  emit("{\"scan\":\"done\",\"points\":%d,\"lines\":%d}", scanN, nl);
-  for (int i = 0; i < nl; i++)
-    emit("{\"line\":%d,\"normal_deg\":%.1f,\"dist_mm\":%.0f,\"length_mm\":%.0f,\"pts\":%u}",
-         i, ln[i].th * RAD_TO_DEG, ln[i].rho, ln[i].len, ln[i].n);
+// guide: what the pose correction against the guide surfaces did so far
+static void printGuide() {
+  const GfStats z = {};
+  const GfStats& t = gf ? gf->st : z;
+  emit("{\"guide\":{\"on\":%d,\"surfaces\":%d,\"frames\":%lu,\"updates\":%lu,\"fixes\":%lu,\"lines\":%lu,"
+       "\"matched\":%lu,\"no_line\":%lu,\"no_surface\":%lu,\"ambiguous\":%lu,\"bad_fit\":%lu,\"blind_mm\":%.0f,\"max_us\":%lu}}",
+       cfg.guideOn ? 1 : 0, navLoaded ? nav.nGuides : 0, (unsigned long)t.frames, (unsigned long)t.updates,
+       (unsigned long)t.applied, (unsigned long)t.lines, (unsigned long)t.matched, (unsigned long)t.noLine,
+       (unsigned long)t.noGuide, (unsigned long)t.ambiguous, (unsigned long)t.badFit, gf ? gfBlind(*gf) : 0.0f,
+       (unsigned long)gfMaxUs);
 }
 
 static void startTeach(bool merge) {
@@ -2476,6 +2139,7 @@ static void startTeach(bool merge) {
   memset(&rec, 0, sizeof(rec));
   recMerge = merge;
   setPose(0, 0, 0);                     // frame anchored at the homebase
+  guideReset();
   navAtFromPose();
   recAppend(0, 0);
   recMark("home");
@@ -2483,9 +2147,6 @@ static void startTeach(bool merge) {
   state = ST_TEACH;
   pathVer++;
   emit("{\"event\":\"teach_started\",\"mode\":\"%s\"}", merge ? "retrain" : "new");
-
-  bool needScan = SCAN_AT_MARKS && tofAvailable && (!merge || path.marks[0].nLines == 0);
-  if (needScan && !scanIntoMark(rec.marks[0])) abortAll("scan_aborted");
 }
 
 static void teachMark(const char* arg) {
@@ -2507,12 +2168,8 @@ static void teachMark(const char* arg) {
   teleV = teleW = 0;
   setBody(0, 0);
   if (!recMark(name)) { emit("{\"error\":\"mark_failed_limit_or_memory\"}"); return; }
-  int mi = rec.nMarks - 1;
   emit("{\"event\":\"mark_set\",\"name\":\"%s\",\"id\":%d,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f}",
-       name, mi, pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG);
-
-  bool needScan = SCAN_AT_MARKS && tofAvailable && (!recMerge || path.marks[mi].nLines == 0);
-  if (needScan && !scanIntoMark(rec.marks[mi])) abortAll("scan_aborted");
+       name, rec.nMarks - 1, pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG);
 }
 
 static void teachSave() {
@@ -2521,14 +2178,7 @@ static void teachSave() {
   setBody(0, 0);
 
   if (recMerge) {
-    if (rec.nMarks == path.nMarks - 1) {
-      recMark(path.marks[path.nMarks - 1].name);
-      int mi = rec.nMarks - 1;
-      if (SCAN_AT_MARKS && tofAvailable && path.marks[mi].nLines == 0 && !scanIntoMark(rec.marks[mi])) {
-        abortAll("scan_aborted");
-        return;
-      }
-    }
+    if (rec.nMarks == path.nMarks - 1) recMark(path.marks[path.nMarks - 1].name);
     if (rec.nMarks != path.nMarks) {
       emit("{\"error\":\"mark_count_mismatch\",\"expected\":%d,\"got\":%d}", path.nMarks, rec.nMarks);
       return;                                        // stay in teach mode, user can add marks
@@ -2538,10 +2188,6 @@ static void teachSave() {
     // If the robot moved after the last mark, store that final position as "end"
     if (rec.marks[rec.nMarks - 1].idx != rec.nPts - 1) {
       if (!recMark("end")) { emit("{\"error\":\"mark_failed\"}"); return; }
-      if (SCAN_AT_MARKS && tofAvailable && !scanIntoMark(rec.marks[rec.nMarks - 1])) {
-        abortAll("scan_aborted");
-        return;
-      }
     }
     if (rec.nMarks < 2) { emit("{\"error\":\"drive_somewhere_and_mark_a_location_first\"}"); return; }
     path = rec;
@@ -2553,6 +2199,7 @@ static void teachSave() {
   int last = path.nMarks - 1;
   curIdx = path.marks[last].idx;
   setPose(path.marks[last].x, path.marks[last].y, pose.th + wrapPi(path.marks[last].th - pose.th));
+  guideReset();
   curIdxStale = false;
   navAtFromPose();
   state = ST_IDLE;
@@ -2562,8 +2209,6 @@ static void teachSave() {
 static void beginRoute() {
   rotating = false;
   waitingPrinted = false;
-  arrivalScanned = false;
-  arrivalCorrected = false;
   stalled = false;
   debounceReset(dbObst);
   debounceReset(dbCliff);
@@ -2666,6 +2311,7 @@ static void cmdAt(char* arg) {
     const NavNode& nd = nav.nodes[node];
     char nm[NAME_JSON_LEN];
     setPose(nd.x, nd.y, hasTh ? th : nd.hasTh ? nd.th : pose.th);
+    guideReset();
     navAt = node;
     curIdxStale = true;
     emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":1,\"th_deg\":%.1f,\"heading\":\"%s\"}",
@@ -2676,24 +2322,11 @@ static void cmdAt(char* arg) {
   int m = findMark(arg);
   if (m < 0) { emit(navLoaded ? "{\"error\":\"unknown_location\"}" : "{\"error\":\"unknown_mark\"}"); return; }
   setPose(path.marks[m].x, path.marks[m].y, hasTh ? th : path.marks[m].th);
+  guideReset();
   curIdx = path.marks[m].idx;
   curIdxStale = false;
   navAtFromPose();
   emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":0}", path.marks[m].name);
-}
-
-// navscan: sweep and store the walls for the map location the robot stands on; navscan clear: forget all
-static void cmdNavScan(const char* arg) {
-  if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
-  if (arg && !strcasecmp(arg, "clear")) {
-    memset(navScans, 0, sizeof(navScans));
-    saveNavScans();
-    emit("{\"event\":\"navscans_cleared\"}");
-    return;
-  }
-  if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
-  if (navAt < 0) { emit("{\"error\":\"not_at_a_location\",\"hint\":\"goto a location or use: at <name>\"}"); return; }
-  if (!navScanHere(navAt)) abortAll("scan_aborted");
 }
 
 static void teleKey(char ch) {
@@ -2748,7 +2381,6 @@ static void handleCommand(char* line) {
     if (!idle) emit("{\"error\":\"busy\"}");
     else if (!floorCalibrate()) emit("{\"floor\":\"failed\",\"hint\":\"tilt the ToF down so the floor fills the lower rows, keep walls out of the view\"}");
   }
-  else if (!strcmp(line, "scan"))    { if (idle) cmdScan(); else emit("{\"error\":\"busy\"}"); }
   else if (!strcmp(line, "scale")) {
     if (!arg || lastDistTest < 100.0f) { emit("{\"error\":\"run_dist_first_then_scale_<mm>\"}"); }
     else {
@@ -2771,7 +2403,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "goto"))    startGoto(arg);
   else if (!strcmp(line, "resume"))  { if (state == ST_OVERRIDE) resumeNavigation(); else emit("{\"error\":\"not_in_override\"}"); }
   else if (!strcmp(line, "at"))      cmdAt(arg);
-  else if (!strcmp(line, "navscan")) cmdNavScan(arg);
+  else if (!strcmp(line, "guide"))   printGuide();
   else if (!strcmp(line, "tofrec")) {
     if (arg) g_tofRec = !strcasecmp(arg, "on");
     emit("{\"event\":\"tofrec\",\"on\":%d}", g_tofRec ? 1 : 0);
@@ -2842,7 +2474,7 @@ static void pollSerial() {
 // ============================================================================
 // HUB LINK: the robot joins the WiFi and connects to the Robofriend voice assistant (the hub)
 // as a WebSocket client with the role "robot" (same server as the push-to-talk devices).
-// It pushes status, events, the route and scans; the hub sends commands, keys, settings and
+// It pushes status, events, the route and the walls matched to guide surfaces; the hub sends commands, keys, settings and
 // the navigation files. WiFi, hub address and token come from ../common/robofriend_secrets.h.
 //
 // The link runs in its own task. It never runs control logic: it only reads the robot state
@@ -2865,8 +2497,8 @@ static WebSocketsClient ws;
 static bool     wsStarted = false;
 static volatile bool linkUp = false;                 // the hub accepted us ("welcome" received)
 static volatile uint8_t g_linkNote = 0;              // 1 = up, 2 = down, 3 = refused: the main loop reports it
-static uint32_t evSent = 0, pathSent = 0, scanSent = 0, lastStatusMs = 0;
-static bool     settingsSendReq = false, pathSendReq = false, scanSendReq = false;
+static uint32_t evSent = 0, pathSent = 0, hitSent = 0, lastStatusMs = 0;
+static bool     settingsSendReq = false, pathSendReq = false, hitSendReq = false;
 
 // File upload in progress (link task only)
 static uint8_t* fileBuf = nullptr;
@@ -2886,8 +2518,7 @@ static const SetDef SETDEFS[] = {
   {"halfWidth",   SF_FLOAT, &cfg.halfWidth,   40.0f, 300.0f},
   {"cliffOn",     SF_BOOL,  &cfg.cliffOn,     0.0f,  1.0f},
   {"cliffStop",   SF_FLOAT, &cfg.cliffStop,   100.0f, 600.0f},
-  {"scanMarks",   SF_BOOL,  &cfg.scanMarks,   0.0f,  1.0f},
-  {"scanArrival", SF_BOOL,  &cfg.scanArrival, 0.0f,  1.0f},
+  {"guideOn",     SF_BOOL,  &cfg.guideOn,     0.0f,  1.0f},
   {"snap",        SF_BOOL,  &cfg.snap,        0.0f,  1.0f},
   {"tofOffsetX",  SF_FLOAT, &cfg.tofOffsetX,  -100.0f, 300.0f},
   {"col0Left",    SF_BOOL,  &cfg.col0Left,    0.0f,  1.0f},
@@ -2914,7 +2545,7 @@ static void safeName(char* out, const char* in) {            // names go into JS
   out[i] = 0;
 }
 
-static bool linkBusy() { return state == ST_CAL || state == ST_SCAN || g_busyDepth > 0; }
+static bool linkBusy() { return state == ST_CAL || g_busyDepth > 0; }
 
 static void linkSend(const String& s) { ws.sendTXT(s.c_str(), s.length()); }
 static void linkSendC(const char* s) { ws.sendTXT(s, strlen(s)); }
@@ -2948,9 +2579,9 @@ static void sendHello() {
   jsonEsc(o, SERVER_TOKEN);
   char b[200];
   snprintf(b, sizeof(b), "\",\"fw\":\"%s\",\"boot\":%lu,\"limits\":{\"nodes\":%d,\"edges\":%d,\"verts\":%d,\"name\":%d,"
-           "\"route_pts\":%d,\"marks\":%d,\"file\":%d,\"chunk\":%d}}",
+           "\"route_pts\":%d,\"marks\":%d,\"file\":%d,\"chunk\":%d,\"guides\":%d}}",
            VERSION, (unsigned long)bootId, NAV_MAX_NODES, NAV_MAX_EDGES, NAV_MAX_VERTS, NAV_MAX_NAME_BYTES, NAV_MAX_ROUTE_PTS,
-           MAX_MARKS, LINK_FILE_MAX, LINK_FILE_CHUNK);
+           MAX_MARKS, LINK_FILE_MAX, LINK_FILE_CHUNK, NAV_MAX_GUIDES);
   o += b;
   linkSend(o);
 }
@@ -2972,7 +2603,7 @@ static void heapInfo(unsigned long& fr, unsigned long& blk, unsigned long& low) 
 static void sendStatus() {
   unsigned long memFree, memBlk, memLow;
   heapInfo(memFree, memBlk, memLow);
-  bool navTgt = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || (state == ST_SCAN && mapRouteShown);
+  bool navTgt = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE;
   char tg[NAME_JSON_LEN] = "", at[NAME_JSON_LEN] = "";
   if (navTgt) jsonName(tg, sizeof(tg), goal.name);
   if (navLoaded && navAt >= 0 && navAt < nav.nNodes) jsonName(at, sizeof(at), nav.nodes[navAt].name);
@@ -2981,15 +2612,17 @@ static void sendStatus() {
     "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
     "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
     "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
-    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"scans\":%d},"
+    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"guides\":%d},"
+    "\"gf\":{\"on\":%d,\"n\":%lu,\"blind\":%.0f},"
     "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},\"rec\":%d,\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
     fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, path.nMarks,
-    (unsigned long)pathVer, (unsigned long)scanVer, (unsigned long)evSeq,
+    (unsigned long)pathVer, (unsigned long)hitVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
-    navGridBytes > 0 ? 1 : 0, navScanCount(), memFree, memBlk, memLow, g_tofRec ? 1 : 0, (unsigned long)(millis() / 1000));
+    navGridBytes > 0 ? 1 : 0, navLoaded ? nav.nGuides : 0,
+    cfg.guideOn ? 1 : 0, (unsigned long)(gf ? gf->st.applied : 0), gf ? gfBlind(*gf) : 0.0f, memFree, memBlk, memLow, g_tofRec ? 1 : 0, (unsigned long)(millis() / 1000));
   linkSendC(b);
 }
 
@@ -3040,8 +2673,8 @@ static void sendPath() {
     const Mark& m = pd.marks[i];
     char nmx[NAV_MAX_NAME_BYTES + 1];
     safeName(nmx, m.name);
-    snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"idx\":%u,\"l\":%u}", i ? "," : "", nmx,
-             m.x, m.y, m.th * RAD_TO_DEG, (unsigned)m.idx, (unsigned)m.nLines);
+    snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"idx\":%u}", i ? "," : "", nmx,
+             m.x, m.y, m.th * RAD_TO_DEG, (unsigned)m.idx);
     o += b;
   }
   o += "]}";
@@ -3051,14 +2684,17 @@ static void sendPath() {
   pathSent = ver;
 }
 
-static void sendScan() {
-  uint32_t ver = scanVer;
-  int n = scanN; if (n > SCAN_MAX_PTS) n = SCAN_MAX_PTS;
+// The wall points of the last lines matched to guide surfaces (message type "scan", frames "SCAN")
+static void sendHits() {
+  static Pt pts[GF_MAX_HITS];
+  uint32_t ver = hitVer;
+  int n = gf ? gf->nHits : 0;
+  for (int i = 0; i < n; i++) pts[i] = gf->hits[i];       // copy: the main loop adds to them
   char b[80];
   snprintf(b, sizeof(b), "{\"type\":\"scan\",\"v\":%lu,\"n\":%d}", (unsigned long)ver, n);
   linkSendC(b);
-  sendPts("SCAN", scanPts, n, 0);
-  scanSent = ver;
+  sendPts("SCAN", pts, n, 0);
+  hitSent = ver;
 }
 
 // Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 468 bytes).
@@ -3224,7 +2860,7 @@ static void linkOnText(const char* text, size_t len) {
     uint32_t cur = evSeq;
     evSent = cur > EV_N ? cur - EV_N : 0;                    // the hub gets the recent events as well
     pathSendReq = true;
-    scanSendReq = scanVer != 0;
+    hitSendReq = hitVer != 0;
     settingsSendReq = true;
     lastStatusMs = 0;
     linkUp = true;
@@ -3272,7 +2908,7 @@ static void linkOnText(const char* text, size_t len) {
   else if (!strcmp(type, "get")) {
     const char* what = doc["what"] | "";
     if (!strcmp(what, "path")) pathSendReq = true;
-    else if (!strcmp(what, "scan")) scanSendReq = true;
+    else if (!strcmp(what, "scan")) hitSendReq = true;
     else if (!strcmp(what, "settings")) settingsSendReq = true;
   }
   else if (!strcmp(type, "set")) {
@@ -3375,6 +3011,7 @@ static void otaTick() {
 // One round of the link task
 static void linkTick() {
   static uint32_t linkOkMs = 0;                              // last time the link was up (or the client started)
+  static uint32_t hitSentMs = 0;
   g_linkLoops = g_linkLoops + 1;
   if (WiFi.status() == WL_CONNECTED) otaTick();
   if (!wsStarted) {
@@ -3408,7 +3045,11 @@ static void linkTick() {
     sendStatus();
   }
   if (pathSendReq || pathSent != pathVer) { pathSendReq = false; sendPath(); }
-  if (scanSendReq || scanSent != scanVer) { scanSendReq = false; sendScan(); }
+  if (hitSendReq || (hitSent != hitVer && now - hitSentMs >= 1000)) {   // at most once a second
+    hitSendReq = false;
+    hitSentMs = now;
+    sendHits();
+  }
   if (settingsSendReq) { settingsSendReq = false; sendSettings(); }
   if (g_tofRec && tofAvailable) sendTofRec();
 }
@@ -3497,12 +3138,13 @@ void setup() {
 
   int sv = loadSettings();
   if (sv == 2) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.4\"}"); }
-  if (sv == 3) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.6.0\",\"note\":\"wall sweeps switched off\"}"); }
+  if (sv == 3) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.6\",\"note\":\"wall sweeps replaced by the guide surfaces\"}"); }
   paramsDefaults();
   Params tmp;
   if (loadBlob("/params.bin", &tmp, sizeof(tmp)) && tmp.magic == PARAMS_MAGIC) P = tmp;
   int pv = loadPath();
-  if (pv == 2) { savePath(); emit("{\"status\":\"path_converted\",\"from\":\"0.4\",\"marks\":%u}", path.nMarks); }
+  if (pv >= 2) { savePath(); emit("{\"status\":\"path_converted\",\"from\":\"%s\",\"marks\":%u}", pv == 2 ? "0.4" : "0.6", path.nMarks); }
+  if (LittleFS.exists("/navscan.bin")) LittleFS.remove("/navscan.bin");   // wall scans of firmware 0.6
   emit("{\"status\":\"storage\",\"calibrated\":%d,\"marks\":%u,\"runs\":%u}", P.calibrated, path.nMarks, path.runs);
   loadNavFiles(true);
 
@@ -3600,8 +3242,9 @@ void loop() {
   processLinkRequests();
   if (controlStep()) {
     runState();
+    guideTick();
     static uint32_t lastStatus = 0;
-    if (state != ST_IDLE && state != ST_CAL && state != ST_SCAN && millis() - lastStatus > 1000) {
+    if (state != ST_IDLE && state != ST_CAL && millis() - lastStatus > 1000) {
       lastStatus = millis();
       printStatus();
     }

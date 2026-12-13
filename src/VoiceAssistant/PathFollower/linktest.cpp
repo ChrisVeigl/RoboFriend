@@ -83,27 +83,42 @@ int main(int argc, char** argv) {
     saveSettings();
     check(LittleFS.files["/settings.bin"].size() == sizeof(Settings) && loadSettings() == 1, "converted settings are stored in the new size");
     {
-      Settings o6 = cfg; o6.magic = SETTINGS_MAGIC_V6; o6.scanMarks = 1; o6.scanArrival = 1; o6.vCruise = 199;
+      Settings o6 = cfg; o6.magic = SETTINGS_MAGIC_V6; o6.guideOn = 0; o6.unused1 = 1; o6.vCruise = 199;
       LittleFS.files["/settings.bin"] = std::string((const char*)&o6, sizeof(o6));
-      check(loadSettings() == 3 && cfg.magic == SETTINGS_MAGIC && !cfg.scanMarks && !cfg.scanArrival && fabsf(cfg.vCruise - 199) < 0.01f,
-            "settings.bin of firmware 0.6.0 is kept, but the wall sweeps are switched off");
+      check(loadSettings() == 3 && cfg.magic == SETTINGS_MAGIC && cfg.guideOn && !cfg.unused1 && fabsf(cfg.vCruise - 199) < 0.01f,
+            "settings.bin of firmware 0.6.0 is kept; the wall sweep switches become the guide correction (on)");
+      o6.magic = SETTINGS_MAGIC_V7; o6.vCruise = 188;
+      LittleFS.files["/settings.bin"] = std::string((const char*)&o6, sizeof(o6));
+      check(loadSettings() == 3 && cfg.guideOn && fabsf(cfg.vCruise - 188) < 0.01f, "settings.bin of firmware 0.6.1 is converted the same way");
     }
     LittleFS.files["/settings.bin"] = "garbage";
-    check(loadSettings() == 0 && !cfg.scanMarks && !cfg.scanArrival, "the wall sweeps are off by default");
+    check(loadSettings() == 0 && cfg.guideOn, "the guide correction is on by default");
     check(loadSettings() == 0 && fabsf(cfg.vCruise - DEF_V_CRUISE_MM_S) < 0.01f, "unreadable settings fall back to the defaults");
 
-    // path: 16 marks at the end instead of 32
-    static PathData old; memset(&old, 0, sizeof(old)); old.magic = PATH_MAGIC; old.runs = 2; old.nPts = 40; old.nMarks = 16;
-    for (int i = 0; i < 40; i++) { old.pts[i].x = i * 50.0f; old.pts[i].y = 7; }
-    for (int i = 0; i < 16; i++) { snprintf(old.marks[i].name, 16, "m%d", i); old.marks[i].idx = i * 2; old.marks[i].x = i * 100.0f; old.marks[i].nLines = i % 4; }
-    size_t v4 = offsetof(PathData, marks) + MAX_MARKS_V4 * sizeof(Mark);
-    LittleFS.files["/path.bin"] = std::string((const char*)&old, v4);
-    int pr = loadPath();
-    check(pr == 2 && path.nMarks == 16 && path.nPts == 40 && path.runs == 2 && !strcmp(path.marks[15].name, "m15") &&
-          path.marks[15].idx == 30 && path.marks[15].nLines == 3 && path.marks[16].name[0] == 0 && fabsf(path.pts[39].x - 1950) < 0.01f,
-          "path.bin of firmware 0.4 (16 marks) is loaded with all marks and points");
-    savePath();
-    check(LittleFS.files["/path.bin"].size() == sizeof(PathData) && loadPath() == 1 && path.nMarks == 16, "converted path is stored in the new size");
+    // path.bin up to firmware 0.6: every mark with a wall scan; 0.4: 16 marks, 0.5 / 0.6: 32 marks
+    struct OldLine { float th, rho, len; uint16_t n; };
+    struct OldMark { char name[16]; uint16_t idx; float x, y, th; float cx, cy; uint8_t nLines; OldLine lines[6]; };
+    struct OldPath { uint32_t magic; uint16_t nPts; uint8_t nMarks; uint8_t runs; Pt pts[MAX_POINTS]; OldMark marks[MAX_MARKS]; };
+    static_assert(sizeof(OldMark) == MARK_V6_BYTES, "layout of the marks of firmware 0.6");
+    static_assert(offsetof(OldPath, marks) == offsetof(PathData, marks), "the points of path.bin keep their place");
+    for (int marks : {16, 32}) {
+      static OldPath old; memset(&old, 0, sizeof(old)); old.magic = PATH_MAGIC_V6; old.runs = 2; old.nPts = 40; old.nMarks = marks == 16 ? 16 : 20;
+      for (int i = 0; i < 40; i++) { old.pts[i].x = i * 50.0f; old.pts[i].y = 7; }
+      for (int i = 0; i < old.nMarks; i++) { snprintf(old.marks[i].name, 16, "m%d", i); old.marks[i].idx = i * 2; old.marks[i].x = i * 100.0f;
+                                             old.marks[i].y = -i; old.marks[i].th = 0.01f * i; old.marks[i].nLines = i % 4; old.marks[i].cx = 99; }
+      size_t sz = offsetof(OldPath, marks) + marks * sizeof(OldMark);
+      LittleFS.files["/path.bin"] = std::string((const char*)&old, sz);
+      int pr = loadPath();
+      int k = old.nMarks - 1;
+      check(pr == (marks == 16 ? 2 : 3) && path.magic == PATH_MAGIC && path.nMarks == old.nMarks && path.nPts == 40 && path.runs == 2 &&
+            !strcmp(path.marks[k].name, old.marks[k].name) && path.marks[k].idx == 2 * k && fabsf(path.marks[k].x - 100.0f * k) < 0.01f &&
+            fabsf(path.marks[k].y + k) < 0.01f && fabsf(path.marks[k].th - 0.01f * k) < 1e-6f && path.marks[k + 1].name[0] == 0 &&
+            fabsf(path.pts[39].x - 1950) < 0.01f,
+            marks == 16 ? "path.bin of firmware 0.4 (16 marks) is loaded with all marks and points"
+                        : "path.bin of firmware 0.6 (32 marks with wall scans) is loaded with all marks and points");
+      savePath();
+      check(LittleFS.files["/path.bin"].size() == sizeof(PathData) && loadPath() == 1 && path.nMarks == old.nMarks, "converted path is stored in the new size");
+    }
     check(MAX_MARKS == NAV_MAX_NODES && MAX_MARKS == 32, "MAX_MARKS equals NAV_MAX_NODES (32)");
     LittleFS.files["/path.bin"] = std::string(1000, 'x');
     check(loadPath() == 0 && path.nMarks == 0, "a path file of an unknown size is ignored");
@@ -113,8 +128,8 @@ int main(int argc, char** argv) {
   memset(&path, 0, sizeof(path)); path.magic = PATH_MAGIC; path.runs = 1;
   for (int i = 0; i < 900; i++) { path.pts[i].x = i * 50.0f; path.pts[i].y = (i > 30) ? (i - 30) * 50.0f : 0; }
   path.nPts = 900; path.nMarks = 3;
-  strcpy(path.marks[0].name, "home");    path.marks[0].idx = 0;  path.marks[0].nLines = 2;
-  strcpy(path.marks[1].name, "kitchen"); path.marks[1].idx = 30; path.marks[1].x = 1500; path.marks[1].th = 1.2f; path.marks[1].nLines = 3;
+  strcpy(path.marks[0].name, "home");    path.marks[0].idx = 0;
+  strcpy(path.marks[1].name, "kitchen"); path.marks[1].idx = 30; path.marks[1].x = 1500; path.marks[1].th = 1.2f;
   strcpy(path.marks[2].name, "bad\"na\\me\n"); path.marks[2].idx = 899; path.marks[2].x = 1500; path.marks[2].y = 1450;
   pose.x = 1234; pose.y = -56; pose.th = 0.5f; state = ST_IDLE; curIdx = 12;
   emit("{\"event\":\"hello\",\"note\":\"quote \\\" and backslash \\\\ inside\"}");
@@ -127,7 +142,7 @@ int main(int argc, char** argv) {
   ws.connect();
   std::string hello = lastOf("hello");
   check(has(hello, "\"role\":\"robot\"") && has(hello, "\"token\":\"tok\\\"en\"") && has(hello, "\"nodes\":32") &&
-        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.6.1\""),
+        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.7.0\"") && has(hello, "\"guides\":64"),
         "hello carries role, escaped token, firmware version and limits");
   tick(20);
   check(countOf("status") == 0 && countOf("event") == 0, "nothing else is sent before the hub answers");
@@ -169,7 +184,7 @@ int main(int argc, char** argv) {
   char vc[64]; snprintf(vc, sizeof vc, "\"vCruise\":{\"v\":%d,\"mn\":40,\"mx\":400}", (int)DEF_V_CRUISE_MM_S);
   check(has(se, vc) && has(se, "\"cliffOn\":{\"v\":1}") && !has(se, "ssid"),
         "settings are sent after the welcome (no WiFi settings any more)");
-  check(countOf("scan") == 0, "no scan is sent while there is none");
+  check(countOf("scan") == 0, "no wall points are sent while there are none");
   flush();
 
   // ---------- recording of the distance sensor ("tofrec") ----------
@@ -219,11 +234,17 @@ int main(int argc, char** argv) {
   check(pathFrames == 0, "the path is only sent again when it changes");
   pathVer++; tick(2); check(countOf("path") == 1, "a changed path is sent again"); flush();
 
-  // scan
-  scanN = 1500; for (int i = 0; i < scanN; i++) { scanPts[i].x = i; scanPts[i].y = -i * 0.5f; }
-  scanVer++; tick(2);
+  // wall points matched to guide surfaces
+  gf->nHits = GF_MAX_HITS; for (int i = 0; i < GF_MAX_HITS; i++) { gf->hits[i].x = i; gf->hits[i].y = -i * 0.5f; }
+  hitVer++; tick(2);
   { size_t pts = 0; for (auto& b : ws.bin) if (!b.compare(0, 4, "SCAN")) pts += (b.size() - 6) / 4;
-    check(has(lastOf("scan"), "\"n\":1500") && pts == 1500, "a new scan is sent with all its points"); }
+    char want[32]; snprintf(want, sizeof want, "\"n\":%d", GF_MAX_HITS);
+    check(has(lastOf("scan"), want) && pts == GF_MAX_HITS, "new wall points are sent with all their points"); }
+  flush();
+  hitVer++; tick(2);
+  check(countOf("scan") == 0, "wall points are sent at most once a second");
+  fakeNow += 1000; tick(2);
+  check(countOf("scan") == 1, "... and then the newest ones");
   flush();
 
   // ---------- hand-over: keys, commands, abort ----------
@@ -246,12 +267,12 @@ int main(int argc, char** argv) {
   check(has(lastOf("ack"), "\"id\":8,\"ok\":false,\"err\":\"queue full\""), "a second command is refused while one is queued");
   processLinkRequests();
   check(!pendingHas && fabsf(pose.x - 1500) < 0.01f && curIdx == 30, "the main loop executes the command");
-  state = ST_SCAN;
+  state = ST_CAL;
   ws.text("{\"type\":\"cmd\",\"c\":\"list\",\"id\":9}");
-  check(!pendingHas && has(lastOf("ack"), "\"id\":9,\"ok\":false,\"err\":\"busy\""), "commands are refused while the robot scans");
-  ws.text("{\"type\":\"key\",\"k\":\"8\"}"); check(g_pendingKey == 0, "keys are refused while the robot scans");
+  check(!pendingHas && has(lastOf("ack"), "\"id\":9,\"ok\":false,\"err\":\"busy\""), "commands are refused while the robot calibrates");
+  ws.text("{\"type\":\"key\",\"k\":\"8\"}"); check(g_pendingKey == 0, "keys are refused while the robot calibrates");
   ws.text("{\"type\":\"stop\"}");
-  check(g_abortReq, "STOP is accepted while the robot scans");
+  check(g_abortReq, "STOP is accepted while the robot calibrates");
   state = ST_FOLLOW; processLinkRequests();
   check(state == ST_IDLE && !g_abortReq, "the main loop aborts on STOP");
   state = ST_FOLLOW; ws.text("{\"type\":\"cmd\",\"c\":\"!\"}"); processLinkRequests();
@@ -283,7 +304,7 @@ int main(int argc, char** argv) {
   check(navLoaded && nav.nNodes == 3 && nav.nEdges == 2 && navCrc == crcOf(navTxt), "the main loop loads the map graph");
   check(has(evBuf[(evSeq - 1) % EV_N], "nav_loaded"), "loading the map is reported as an event");
   tick(30);
-  { char want[96]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0,\"scans\":0}", (unsigned long)crcOf(navTxt));
+  { char want[96]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0,\"guides\":0}", (unsigned long)crcOf(navTxt));
     check(has(lastOf("status"), want), "status reports the stored map (CRC, size)"); }
   flush();
 
@@ -337,7 +358,7 @@ int main(int argc, char** argv) {
   // ---------- driving over the map graph ----------
   // map: home (0,0) - Living room (1000,0, no heading) - Kitchen (1000,1000, heading 45 deg)
   {
-    P.calibrated = 1; tofAvailable = true; cfg.scanMarks = 0; cfg.scanArrival = 1; cfg.snap = 1; cfg.vCruise = 150;
+    P.calibrated = 1; tofAvailable = true; cfg.guideOn = 1; cfg.snap = 1; cfg.vCruise = 150;
     g_tofMinMm = 9999; g_cliffMm = 9999;
     state = ST_IDLE; setPose(0, 0, 0); navAtFromPose();
     tick(30);
@@ -403,27 +424,27 @@ int main(int argc, char** argv) {
           "a name the map does not know is looked up in the taught route (starting at its nearest point)");
     ws.text("{\"type\":\"stop\"}"); processLinkRequests();
 
-    // wall scans of the map locations
-    cfg.scanMarks = 1; g_delayAdvances = true;
-    cmd("at home"); cmd("goto living room"); drive(4000);
-    check(state == ST_IDLE && navAt == 1 && navScans[1].name[0] && navScanCount() == 1 && LittleFS.exists("/navscan.bin") &&
-          has(lastEvent(), "arrived"), "the first arrival at a map location stores a wall scan for it");
-    tick(60); check(has(lastOf("status"), "\"scans\":1"), "status counts the stored scans");
-    navScans[1].nLines = 2; navScans[1].lines[0] = {0, 500, 900, 40}; navScans[1].lines[1] = {1.57f, 700, 900, 40}; saveNavScans();
-    loadNavFiles(false);
-    check(navScanCount() == 1 && navScans[1].nLines == 2 && fabsf(navScans[1].lines[1].rho - 700) < 0.01f, "the scans survive a restart");
-    cmd("at home"); cmd("goto living room"); drive(4000);
-    bool sawFail = false; for (int i = 0; i < EV_N; i++) if (has(evBuf[i], "relocalize_failed")) sawFail = true;
-    check(state == ST_IDLE && sawFail && hyp(pose.x - 1000, pose.y) < 1.0f && navScans[1].nLines == 2,
-          "with a stored scan the robot sweeps on arrival; without matching walls it keeps its pose and the scan");
-    cmd("navscan"); check(navScans[1].nLines == 0 && navScans[1].name[0], "navscan stores a new scan for the location the robot stands on");
-    setPose(500, 300, 0); navAtFromPose(); cmd("navscan"); check(has(lastEvent(), "not_at_a_location"), "navscan needs the robot on a location");
-    std::string moved = navTxt; moved.replace(moved.find("NODE 1 1000 0"), 13, "NODE 1 1000 9");
-    LittleFS.files["/nav.txt"] = moved; loadNavFiles(false);
-    check(navLoaded && navScanCount() == 0, "the scan of a location that was moved in the editor is dropped");
-    navScans[2] = navScans[0]; strcpy(navScans[2].name, "Kitchen"); cmd("navscan clear");
-    check(navScanCount() == 0 && !LittleFS.exists("/navscan.bin"), "navscan clear forgets all scans");
-    g_delayAdvances = false; cfg.scanMarks = 0;
+    // guide surfaces: no snapping to the location on arrival, the counters in the status
+    {
+      std::string gtxt = navTxt;
+      gtxt.replace(gtxt.find("NAV 1"), 5, "NAV 2");
+      gtxt.replace(gtxt.find("END"), 3, "GUIDE 0 600 1500 600 0 -1\nEND");
+      LittleFS.files["/nav.txt"] = gtxt; loadNavFiles(false);
+      check(navLoaded && nav.nGuides == 1 && nav.version == 2, "a map with guide surfaces is loaded");
+      tick(60);
+      check(has(lastOf("status"), "\"guides\":1}") && has(lastOf("status"), "\"gf\":{\"on\":1,"), "status reports the guide surfaces");
+      cmd("at home"); cmd("goto living room"); drive(4000);
+      check(state == ST_IDLE && navAt == 1 && has(lastEvent(), "\"guide_fixes\":") && hyp(pose.x - 1000, pose.y) < ARRIVE_TOL_MM + 5,
+            "with guide surfaces the robot arrives as well (the arrival event counts the corrections)");
+      cmd("guide"); check(has(lastEvent(), "\"guide\":{\"on\":1,\"surfaces\":1,"), "guide prints the counters");
+      gf->nPts = 5; gf->nFr = 1; cmd("at home");
+      check(gf->nPts == 0 && gf->nFr == 0, "at <location> forgets the wall points seen before");
+      std::string v1g = navTxt; v1g.replace(v1g.find("END"), 3, "GUIDE 0 600 1500 600 0 -1\nEND");
+      LittleFS.files["/nav.txt"] = v1g; loadNavFiles(false);
+      check(!navLoaded && nav.nGuides == 0, "GUIDE lines need version 2 of nav.txt");
+      LittleFS.files["/nav.txt"] = navTxt; loadNavFiles(false);
+      check(navLoaded && nav.nGuides == 0, "a map without guide surfaces has none");
+    }
 
     // names from the editor may contain characters that need escaping in JSON
     std::string odd = "NAV 1\nNODE 0 0 0 0 home\nNODE 1 400 0 - Bad\"na\\me\nEDGE 0 0 1 2\nV 0 0\nV 400 0\nEND\n";

@@ -1,5 +1,6 @@
 {
   "source": "floorplan.svg (CAD export, scale 1:100)",
+  "source_crc": 2213741109,
   "frame": {
     "description": "Map frame: origin = lower-left corner of the map grid, x to the right of the drawing (parallel to the top facade), y up in the drawing, metres. Right-handed: heading theta is counter-clockwise from +x. Same handedness as the robot frame (x forward, y left).",
     "svg_units_to_map": "x_m = (u - 95.0000) * 0.02645833 ;  y_m = (1200.2756 - v) * 0.02645833",

@@ -19,7 +19,7 @@ Map frame (all outputs):
   x       = to the right in the drawing (parallel to the long top facade), metres
   y       = up in the drawing, metres  -> right-handed, heading is counter-clockwise from +x
 """
-import argparse, json, math, os, re, shutil, subprocess, tempfile, xml.etree.ElementTree as ET
+import argparse, json, math, os, re, shutil, subprocess, tempfile, zlib, xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -543,6 +543,7 @@ def build(args):
         X, Y = g.u2m(xu, yu); return dict(name=name, x_m=round(X, 3), y_m=round(Y, 3))
     meta = dict(
         source='floorplan.svg (CAD export, scale 1:100)',
+        source_crc=zlib.crc32(open(SVG_IN, 'rb').read()),   # the editor sees from it that the plan has changed
         frame=dict(
             description='Map frame: origin = lower-left corner of the map grid, x to the right of the '
                         'drawing (parallel to the top facade), y up in the drawing, metres. Right-handed: '

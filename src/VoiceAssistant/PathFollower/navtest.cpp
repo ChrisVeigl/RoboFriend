@@ -120,7 +120,12 @@ static void syntheticTests() {
     CHECK(hypotf(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) <= 51.01f, "from pose: spacing at %d", i);
 
   const char* bad[] = {
-      "NAV 2\nEND\n",                                                         // version
+      "NAV 3\nNODE 0 0 0 0 home\nEND\n",                                    // version
+      "NAV 1\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 0 1\nEND\n",              // GUIDE in version 1
+      "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 0\nEND\n",                // GUIDE: a number missing
+      "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 50 0 0 1\nEND\n",                // GUIDE: too short
+      "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 1 0\nEND\n",              // GUIDE: normal along the wall
+      "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 0 3\nEND\n",              // GUIDE: normal not a unit vector
       "NODE 0 0 0 0 home\n",                                                  // no header
       "NAV 1\nNODE 0 0 0 0 home\nNODE 2 1 1 - A\nEND\n",                     // id gap
       "NAV 1\nNODE 0 0 0 0 home\nNODE 1 1 1 - A\nEDGE 0 0 1 3\nV 0 0\nV 1 1\nEND\n",   // missing vertex
@@ -130,6 +135,17 @@ static void syntheticTests() {
       "NAV 1\nNODE 0 0 0 0 home\nNODE 1 1 1 - ThisNameIsTooLong\nEND\n",     // name > 15
   };
   for (const char* t : bad) CHECK(!parseText(g, t), "invalid file accepted:\n%s", t);
+  // guide surfaces (version 2)
+  CHECK(parseText(g, "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 1000 3000 1000 0.01 -0.9999\nGUIDE 2000 -500 2000 900 -1 0\nEND\n") &&
+        g.nGuides == 2 && g.version == 2, "two guides read");
+  CHECK(fabsf(g.guides[0].nx) < 1e-6f && fabsf(g.guides[0].ny + 1) < 1e-6f && fabsf(g.guides[1].nx + 1) < 1e-6f,
+        "guide normals are made exact, on the side the file gives");
+  CHECK(parseText(g, "NAV 1\nNODE 0 0 0 0 home\nEND\n") && g.nGuides == 0 && g.version == 1, "version 1 is still read");
+  {
+    std::string t = "NAV 2\nNODE 0 0 0 0 home\n";
+    for (int i = 0; i <= NAV_MAX_GUIDES; i++) t += "GUIDE 0 " + std::to_string(i * 100) + " 1000 " + std::to_string(i * 100) + " 0 1\n";
+    CHECK(!parseText(g, (t + "END\n").c_str()), "more than NAV_MAX_GUIDES guides refused");
+  }
   // disconnected node
   CHECK(parseText(g, "NAV 1\nNODE 0 0 0 0 home\nNODE 1 500 0 - Island\nEND\n"), "island file");
   CHECK(navRoute(g, 0, 1, pts, 200, 50.0f, &len) == -2, "no route expected");
@@ -148,8 +164,14 @@ int main(int argc, char** argv) {
   bool ok = loadNav(g, dir + "/nav.txt");
   CHECK(ok, "nav.txt: %s (line %d)", g.error, g.errorLine);
   if (!ok) return 1;
-  printf("nav.txt: %d nodes, %d edges, %d vertices, graph %u bytes\n", g.nNodes, g.nEdges, g.nVerts,
-         (unsigned)sizeof(NavGraph));
+  printf("nav.txt: version %d, %d nodes, %d edges, %d vertices, %d guide surfaces, graph %u bytes\n", g.version,
+         g.nNodes, g.nEdges, g.nVerts, g.nGuides, (unsigned)sizeof(NavGraph));
+  for (int k = 0; k < g.nGuides; k++) {
+    const NavGuide& G = g.guides[k];
+    float L = hypotf(G.bx - G.ax, G.by - G.ay);
+    CHECK(L >= 100 && fabsf(hypotf(G.nx, G.ny) - 1) < 1e-4f && fabsf((G.bx - G.ax) * G.nx + (G.by - G.ay) * G.ny) < 1e-3f * L,
+          "guide %d: length or normal", k);
+  }
   std::vector<uint8_t> gridData;
   NavGrid grid{};
   bool haveGrid = false;

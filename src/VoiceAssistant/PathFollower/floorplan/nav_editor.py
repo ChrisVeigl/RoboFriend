@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
 """
 Navigation editor: set the robot's homebase, named locations (waypoints) and the paths between them
-on the floor-plan map, then export the result for the robot.
+on the floor-plan map, pick the guide walls the robot corrects its position against, then export the
+result for the robot.
 
     python3 nav_editor.py [project.json]
 
-Needs Python 3 with Tkinter, numpy and Pillow, and the map files from generate_map.py (map/).
-Project files hold map coordinates (metres).  "Export for robot" writes nav/nav.txt and nav/grid.bin
-in the homebase frame (millimetres) - see README.md, section "Navigation editor".
+Needs Python 3 with Tkinter, numpy and Pillow. The map (map/) is made from floorplan.svg by
+generate_map.py; the editor runs it by itself when floorplan.svg has changed.
+Project files hold map coordinates (metres); the guide walls are kept in guides.json.
+"Export for robot" writes nav/nav.txt and nav/grid.bin in the homebase frame (millimetres) - see
+README.md, sections "Navigation editor" and "Guide walls".
 """
-import math, os, sys
+import glob, json, math, os, queue, subprocess, sys, threading
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from PIL import Image
 
 import nav_model as nm
+import guide_replay as gr
+import scan_overlay as so
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PROJECT = os.path.join(HERE, 'nav_project.json')
 DEFAULT_EXPORT = os.path.join(HERE, 'nav')
 
 TOOLS = [('select', 'Select / edit', 's'), ('home', 'Set homebase', 'h'), ('waypoint', 'Add location', 'w'),
-         ('draw', 'Draw path', 'd'), ('auto', 'Auto path', 'a')]
+         ('draw', 'Draw path', 'd'), ('auto', 'Auto path', 'a'), ('guide', 'Draw guide wall', 'g')]
 HELP = {
     'select': 'Drag locations or path points. Double-click a path to add a point. Right-click for more. '
               'Drag empty space to pan, wheel to zoom.',
@@ -32,15 +37,28 @@ HELP = {
             'Backspace = undo point, Esc = cancel. Dragging a location or clicking a path switches to Select.',
     'auto': 'Click a start location, then an end location: the path is planned on the drivable area. '
             'Dragging a location or clicking a path switches to Select.',
+    'guide': 'Zoom in, press on one end of a straight, fixed face (wall, built-in cabinet) and drag along it to the '
+             'other end. The arrow shows the room side; right-click the guide wall to flip it.',
 }
 SNAP_PX = 14
 COL = dict(path='#1565c0', path_sel='#ff6f00', bad='#e53935', node='#6a1b9a', home='#ef6c00',
-           route='#00c853', text='#1a237e')
+           route='#00c853', text='#1a237e', guide_on='#00897b', guide_off='#f57c00', guide_blocked='#9e9e9e',
+           guide_new='#d500f9', test_raw='#757575', test_corr='#212121', test_match='#00e5ff')
+MIN_GUIDE_DRAW_M = 0.3       # shorter faces give too few sensor points
 
 
 class Editor:
     def __init__(self, root, project_file=None):
         self.root = root
+        self._busy = None            # what runs in the background (rebuild, recordings, test)
+        self._svg_mtime = _mtime(nm.PLAN_SVG)
+        if nm.map_is_stale() and messagebox.askyesno(
+                'Floor plan changed', 'floorplan.svg has changed since the map was made.\n\n'
+                'Make the map again now (about 10 seconds)?', parent=root):
+            try:
+                _rebuild_map()
+            except Exception as ex:
+                messagebox.showerror('Make the map', str(ex), parent=root)
         self.map = nm.NavMap()
         self.radius = self.map.meta.get('robot_radius_m', 0.15)
         self.proj = nm.Project()
@@ -49,6 +67,20 @@ class Editor:
         self.tool = tk.StringVar(value='select')
         self.bg_mode = tk.StringVar(value='plan')
         self.show_grid = tk.BooleanVar(value=True)
+        self.show_guides = tk.BooleanVar(value=True)
+        self.show_guides_off = tk.BooleanVar(value=True)
+        self.show_rec = tk.BooleanVar(value=False)
+        self.rec_force = tk.BooleanVar(value=False)
+        self.rec_img = None          # (RGBA picture of the recordings on the map grid, files it was made of)
+        self.test = None             # result of "Test with recordings": dict(results, stats, skipped)
+        self.guides_dirty = False
+        self.new_guides = set()      # ids of guide walls that came with the last change of the floor plan
+        try:
+            self.guides = nm.GuideSet.load()
+        except ValueError as ex:
+            messagebox.showwarning('Guide walls', f'{ex}\n\nThe guide walls are suggested again; saving replaces '
+                                   'the file.', parent=root)
+            self.guides = nm.GuideSet()
         self.sel = None              # ('node', id) | ('path', id) | ('vertex', path_id, index)
         self.drag = None
         self.pending = None          # path being drawn: dict(a=node, via=[...])
@@ -57,6 +89,7 @@ class Editor:
         self.cursor = None
         self._bg_cache = {}
         self._redraw_job = None
+        self.proj.guide_set = self.guides
         self._build_ui()
         self.root.update_idletasks()
         self.fit()
@@ -64,7 +97,10 @@ class Editor:
             self.open_file(project_file)
         elif project_file is None and os.path.exists(DEFAULT_PROJECT):
             self.open_file(DEFAULT_PROJECT)
-        self.update_title()
+        note = self.refresh_guides()
+        if note:
+            self.set_status(note)
+        self.changed()
 
     # ================================================================= UI ==========================
     def _build_ui(self):
@@ -81,6 +117,8 @@ class Editor:
         fm.add_command(label='Export for robot', command=self.export, accelerator='Ctrl+E')
         fm.add_command(label='Export for robot to…', command=lambda: self.export(ask=True))
         fm.add_separator()
+        fm.add_command(label='Make the map again from floorplan.svg', command=self.rebuild_map)
+        fm.add_separator()
         fm.add_command(label='Quit', command=self.quit)
         menu.add_cascade(label='File', menu=fm)
         em = tk.Menu(menu, tearoff=0)
@@ -94,6 +132,14 @@ class Editor:
         vm.add_radiobutton(label='Background: drivable map', variable=self.bg_mode, value='map',
                            command=self.redraw)
         vm.add_checkbutton(label='1 m grid', variable=self.show_grid, command=self.redraw)
+        vm.add_separator()
+        vm.add_checkbutton(label='Guide walls', variable=self.show_guides, command=self.redraw)
+        vm.add_checkbutton(label='Guide walls: also the switched-off ones', variable=self.show_guides_off,
+                           command=self.redraw)
+        vm.add_checkbutton(label='Sensor recordings', variable=self.show_rec, command=self.recordings_toggled)
+        vm.add_checkbutton(label='Recordings: also those made with another map', variable=self.rec_force,
+                           command=self.recordings_changed)
+        vm.add_command(label='Clear the test result', command=self.clear_test)
         vm.add_command(label='Fit to window', command=self.fit, accelerator='0')
         menu.add_cascade(label='View', menu=vm)
         r.config(menu=menu)
@@ -109,6 +155,10 @@ class Editor:
                         command=self.redraw).pack(side='left')
         ttk.Checkbutton(bar, text='Grid', variable=self.show_grid, style='Toolbutton',
                         command=self.redraw).pack(side='left', padx=4)
+        ttk.Checkbutton(bar, text='Guide walls', variable=self.show_guides, style='Toolbutton',
+                        command=self.redraw).pack(side='left', padx=1)
+        ttk.Checkbutton(bar, text='Recordings', variable=self.show_rec, style='Toolbutton',
+                        command=self.recordings_toggled).pack(side='left', padx=1)
         self.help = ttk.Label(r, foreground='#444', padding=(6, 0, 6, 3))
         self.help.pack(fill='x')
 
@@ -119,11 +169,12 @@ class Editor:
         self.help.bind('<Configure>', lambda e: self.help.config(wraplength=max(200, e.width - 12)))
 
         lf = ttk.LabelFrame(side, text='Locations', padding=4); lf.pack(fill='both', expand=True)
+        first = lf          # the route test and the check are packed before it: they keep their room
         self.node_list = tk.Listbox(lf, height=5, exportselection=False)
         self.node_list.pack(fill='both', expand=True)
         self.node_list.bind('<<ListboxSelect>>', self.list_select_node)
         self.node_list.bind('<Double-Button-1>', lambda e: self.rename_node())
-        bf = ttk.Frame(lf); bf.pack(fill='x')
+        bf = ttk.Frame(lf); bf.pack(fill='x', side='bottom', before=self.node_list)
         ttk.Button(bf, text='Rename', command=self.rename_node).pack(side='left')
         ttk.Button(bf, text='Position…', command=self.set_position_dialog).pack(side='left')
         ttk.Button(bf, text='Heading…', command=self.set_heading_dialog).pack(side='left')
@@ -133,12 +184,28 @@ class Editor:
         self.path_list = tk.Listbox(lf, height=5, exportselection=False)
         self.path_list.pack(fill='both', expand=True)
         self.path_list.bind('<<ListboxSelect>>', self.list_select_path)
-        bf = ttk.Frame(lf); bf.pack(fill='x')
+        bf = ttk.Frame(lf); bf.pack(fill='x', side='bottom', before=self.path_list)
         ttk.Button(bf, text='Re-plan', command=self.replan_path).pack(side='left')
         ttk.Button(bf, text='Straighten', command=self.straighten_path).pack(side='left')
         ttk.Button(bf, text='Delete', command=self.delete_selected).pack(side='left')
 
-        lf = ttk.LabelFrame(side, text='Test a route', padding=4); lf.pack(fill='x')
+        lf = ttk.LabelFrame(side, text='Guide walls (position fix while driving)', padding=4)
+        lf.pack(fill='both', expand=True)
+        self.guide_list = tk.Listbox(lf, height=6, exportselection=False)
+        self.guide_list.pack(fill='both', expand=True)
+        self.guide_list.bind('<<ListboxSelect>>', self.list_select_guide)
+        self.guide_list.bind('<Double-Button-1>', lambda e: self.toggle_guide())
+        self.guide_list.bind('<space>', lambda e: self.toggle_guide())
+        self.guide_info = ttk.Label(lf, text='', foreground='#444')
+        self.guide_info.bind('<Configure>', lambda e: self.guide_info.config(wraplength=max(150, e.width - 4)))
+        bf = ttk.Frame(lf); bf.pack(fill='x', side='bottom', before=self.guide_list)
+        self.guide_info.pack(fill='x', side='bottom', before=bf)
+        ttk.Button(bf, text='On / off', command=self.toggle_guide).pack(side='left')
+        self.test_button = ttk.Button(bf, text='Test with recordings', command=self.test_guides)
+        self.test_button.pack(side='left')
+        ttk.Button(bf, text='Reset…', command=self.reset_guides).pack(side='left')
+
+        lf_route = lf = ttk.LabelFrame(side, text='Test a route', padding=4)
         self.route_from = ttk.Combobox(lf, state='readonly', width=11)
         self.route_to = ttk.Combobox(lf, state='readonly', width=11)
         self.route_from.grid(row=0, column=0, sticky='ew'); ttk.Label(lf, text='→').grid(row=0, column=1)
@@ -147,8 +214,10 @@ class Editor:
         ttk.Button(lf, text='Clear', command=self.clear_route).grid(row=1, column=2, sticky='e')
         self.route_info = ttk.Label(lf, text=''); self.route_info.grid(row=2, column=0, columnspan=3)
 
-        lf = ttk.LabelFrame(side, text='Check', padding=4); lf.pack(fill='x')
-        self.check_text = tk.Text(lf, height=5, wrap='word', font='TkSmallCaptionFont', relief='flat', width=30,
+        lf = ttk.LabelFrame(side, text='Check', padding=4)
+        lf.pack(fill='x', side='bottom', before=first)
+        lf_route.pack(fill='x', side='bottom', before=first)
+        self.check_text = tk.Text(lf, height=4, wrap='word', font='TkSmallCaptionFont', relief='flat', width=30,
                                   background=self.root.cget('background'))
         self.check_text.pack(fill='x')
         self.check_text.tag_config('error', foreground='#c62828')
@@ -178,6 +247,8 @@ class Editor:
             r.bind(seq, lambda e, f=fn: (None if self._typing(e) else f()))
         for key, _, sc in TOOLS:
             r.bind(sc, lambda e, k=key: (None if self._typing(e) else self.set_tool(k)))
+        r.bind('<space>', lambda e: None if self._typing(e) or e.widget is self.guide_list else self.toggle_guide())
+        r.bind('<FocusIn>', self.on_focus)
         r.bind('0', lambda e: None if self._typing(e) else self.fit())
         r.bind('+', lambda e: None if self._typing(e) else self.zoom_at(*self._center(), 1.25))
         r.bind('-', lambda e: None if self._typing(e) else self.zoom_at(*self._center(), 0.8))
@@ -254,6 +325,15 @@ class Editor:
         box = ((x0 - L) * kx, (T - y1) * ky, (x1 - L) * kx, (T - y0) * ky)
         method = Image.Resampling.NEAREST if fast or self.s * (R - L) / im.width > 1.5 else Image.Resampling.BILINEAR
         view = im.transform((W, H), Image.Transform.EXTENT, box, method, fillcolor=(221, 221, 221))
+        if self.show_rec.get() and self.rec_img is not None:     # the recordings, on the map grid
+            ov = self.rec_img[0]
+            R2, T2 = self.map.W * self.map.res, self.map.H * self.map.res
+            k2x, k2y = ov.width / R2, ov.height / T2
+            box2 = (x0 * k2x, (T2 - y1) * k2y, x1 * k2x, (T2 - y0) * k2y)
+            layer = ov.transform((W, H), Image.Transform.EXTENT, box2, Image.Resampling.NEAREST, fillcolor=(0, 0, 0, 0))
+            view = view.convert('RGBA')
+            view.alpha_composite(layer)
+            view = view.convert('RGB')
         data = b'P6 %d %d 255\n' % (W, H) + view.tobytes()
         self._photo = tk.PhotoImage(width=W, height=H, data=data, format='PPM')
         self.canvas.create_image(0, 0, image=self._photo, anchor='nw')
@@ -273,6 +353,8 @@ class Editor:
         self.render_bg(fast)
         if self.show_grid.get():
             self.draw_grid()
+        self.draw_guides()
+        self.draw_test()
         self.draw_paths()
         if self.route_pts:
             c.create_line(*[v for p in self.route_pts for v in self.w2s(*p)], fill=COL['route'], width=6,
@@ -364,6 +446,17 @@ class Editor:
         if self.auto_start is not None:
             sx, sy = self.w2s(*self.node_xy(self.auto_start))
             c.create_oval(sx - 14, sy - 14, sx + 14, sy + 14, outline=COL['route'], width=3)
+        if self.drag and self.drag.get('kind') == 'guide_new' and self.drag.get('q'):
+            p, q = self.drag['p'], self.drag['q']
+            ok = math.hypot(q[0] - p[0], q[1] - p[1]) >= MIN_GUIDE_DRAW_M
+            col = COL['guide_on'] if ok else COL['bad']
+            c.create_line(*self.w2s(*p), *self.w2s(*q), fill=col, width=4)
+            if ok:
+                nx, ny = self.guide_side(p, q)
+                mx, my = (p[0] + q[0]) / 2, (p[1] + q[1]) / 2
+                L = max(0.15, 24 / self.s)
+                c.create_line(*self.w2s(mx, my), *self.w2s(mx + nx * L, my + ny * L), fill=col, width=2,
+                              arrow='last')
         if self.drag and self.drag.get('kind') in ('home_new', 'wp_new'):
             d = self.drag
             sx, sy = self.w2s(*d['p'])
@@ -416,11 +509,22 @@ class Editor:
                 return p
         return None
 
-    def push_undo(self):
-        self.undo_stack.append(self.proj.snapshot())
+    def snapshot(self):
+        return self.proj.snapshot(), self.guides.snapshot()
+
+    def restore(self, snap):
+        self.proj.restore(snap[0])
+        if snap[1] != self.guides.snapshot():
+            self.guides.restore(snap[1]); self.guides_dirty = True
+
+    def push_undo(self, guides=False):
+        self.undo_stack.append(self.snapshot())
         self.undo_stack = self.undo_stack[-100:]
         self.redo_stack.clear()
-        self.dirty = True
+        if guides:
+            self.guides_dirty = True
+        else:
+            self.dirty = True
 
     def changed(self):
         self.refresh_lists()
@@ -429,7 +533,7 @@ class Editor:
 
     def update_title(self):
         name = os.path.basename(self.proj.path) if self.proj.path else 'untitled'
-        self.root.title(f'{"*" if self.dirty else ""}{name} – RoboFriend navigation editor')
+        self.root.title(f'{"*" if self.dirty or self.guides_dirty else ""}{name} – RoboFriend navigation editor')
 
     def set_status(self, text):
         self.status.config(text=text)
@@ -491,8 +595,12 @@ class Editor:
                     self.sel = ('node', n); self.drag = dict(kind='node', moved=False)
                 else:
                     hp = self.hit_path(e.x, e.y)
+                    hg = None if hp else self.hit_guide(e.x, e.y)
                     if hp:
                         self.sel = ('path', hp[0]); self.drag = None
+                    elif hg is not None:
+                        self.sel = ('guide', hg); self.report_guide(hg)
+                        self.drag = dict(kind='pan', x=e.x, y=e.y, vx=self.vx, vy=self.vy)
                     else:
                         self.sel = None; self.drag = dict(kind='pan', x=e.x, y=e.y, vx=self.vx, vy=self.vy)
             self.sync_list_selection(); self.redraw()
@@ -517,6 +625,8 @@ class Editor:
             elif n is None:
                 self.pending['via'].append((x, y))
             self.redraw()
+        elif t == 'guide':
+            self.drag = dict(kind='guide_new', p=(x, y), q=None)
         elif t == 'auto':
             n = self.hit_node(e.x, e.y)
             if n is not None:                                 # click = use it, drag = move the location
@@ -553,7 +663,7 @@ class Editor:
         if d['kind'] == 'pan':
             self.vx = d['vx'] - (e.x - d['x']) / self.s; self.vy = d['vy'] + (e.y - d['y']) / self.s
             self.redraw(fast=True); return
-        if d['kind'] in ('home_new', 'wp_new'):
+        if d['kind'] in ('home_new', 'wp_new', 'guide_new'):
             d['q'] = (x, y); self.redraw(fast=True); return
         if d['kind'] == 'maybe_node':                         # dragging a location: switch to select and move it
             if math.hypot(e.x - d['x'], e.y - d['y']) < 5:
@@ -580,6 +690,16 @@ class Editor:
             return
         if d['kind'] == 'maybe_node':
             self.node_click(d['n']); return
+        if d['kind'] == 'guide_new':
+            p, q = d['p'], d.get('q')
+            if not q or math.hypot(q[0] - p[0], q[1] - p[1]) < MIN_GUIDE_DRAW_M:
+                self.set_status(f'A guide wall must be at least {MIN_GUIDE_DRAW_M * 100:.0f} cm long: '
+                                'press on one end and drag to the other.')
+                self.redraw(); return
+            self.push_undo(guides=True)
+            g = self.guides.add(*p, *q, *self.guide_side(p, q))
+            self.sel = ('guide', g['id'])
+            self.changed(); self.report_guide(g['id']); return
         if d['kind'] in ('home_new', 'wp_new'):
             px, py = d['p']; q = d.get('q')
             heading = None
@@ -611,6 +731,11 @@ class Editor:
         # Tk sends only this event (not <ButtonPress-1>) for a quick second click: treat it as a normal
         # click unless it is a double-click on a path line in the select tool (= add a point)
         hp = self.hit_path(e.x, e.y)
+        if self.tool.get() == 'select' and not hp and self.hit_node(e.x, e.y) is None \
+                and not self.hit_vertex(e.x, e.y):
+            hg = self.hit_guide(e.x, e.y)
+            if hg is not None:                                # double-click on a guide wall: on / off
+                self.sel = ('guide', hg); self.toggle_guide(); return
         if self.tool.get() != 'select' or not hp or self.hit_node(e.x, e.y) is not None \
                 or self.hit_vertex(e.x, e.y):
             self.on_press(e)
@@ -649,6 +774,16 @@ class Editor:
             m.add_command(label='Straighten', command=self.straighten_path)
             m.add_separator()
             m.add_command(label='Delete path', command=self.delete_selected)
+        elif self.hit_guide(e.x, e.y) is not None:
+            gid = self.hit_guide(e.x, e.y)
+            g = self.guides.get(gid)
+            self.sel = ('guide', gid); self.report_guide(gid)
+            m.add_command(label="Don't use this guide wall" if g['use'] else 'Use as guide wall',
+                          command=self.toggle_guide)
+            if g['kind'] == 'custom':
+                m.add_command(label='Flip the room side', command=self.flip_guide)
+                m.add_separator()
+                m.add_command(label='Delete guide wall', command=self.delete_selected)
         else:
             return
         self.sync_list_selection(); self.redraw()
@@ -885,6 +1020,16 @@ class Editor:
         elif s[0] == 'vertex':
             self.push_undo(); del self.get_path(s[1])['via'][s[2]]
             self.sel = ('path', s[1]); self.changed(); return
+        elif s[0] == 'guide':
+            g = self.guides.get(s[1])
+            if g is None:
+                return
+            if g['kind'] != 'custom':                 # suggested from the plan: comes back with every suggestion
+                if g['use']:
+                    self.toggle_guide()
+                self.set_status(f'Guide wall {g["id"]} comes from the floor plan: it is switched off, not deleted.')
+                return
+            self.push_undo(guides=True); self.guides.remove(s[1])
         self.sel = None
         self.changed()
 
@@ -901,16 +1046,20 @@ class Editor:
     def undo(self):
         if not self.undo_stack:
             return
-        self.redo_stack.append(self.proj.snapshot())
-        self.proj.restore(self.undo_stack.pop())
-        self.sel = None; self.dirty = True; self.changed()
+        self.redo_stack.append(self.snapshot())
+        before = self.proj.snapshot()
+        self.restore(self.undo_stack.pop())
+        self.dirty |= before != self.proj.snapshot()
+        self.sel = None; self.changed()
 
     def redo(self):
         if not self.redo_stack:
             return
-        self.undo_stack.append(self.proj.snapshot())
-        self.proj.restore(self.redo_stack.pop())
-        self.sel = None; self.dirty = True; self.changed()
+        self.undo_stack.append(self.snapshot())
+        before = self.proj.snapshot()
+        self.restore(self.redo_stack.pop())
+        self.dirty |= before != self.proj.snapshot()
+        self.sel = None; self.changed()
 
     # ================================================================= lists / route ===============
     def refresh_lists(self):
@@ -928,6 +1077,20 @@ class Editor:
             if bad:
                 self.path_list.itemconfig('end', foreground=COL['bad'])
             self._path_ids.append(p['id'])
+        self.guide_list.delete(0, 'end'); self._guide_ids = []
+        kinds = dict(wall='wall', furniture='furniture', custom='drawn')
+        for g in sorted(self.guides.items, key=lambda g: (not g['use'], g['id'])):
+            L = math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1'])
+            room = self.map.room_at((g['x1'] + g['x2']) / 2 + g['nx'] * 0.3, (g['y1'] + g['y2']) / 2 + g['ny'] * 0.3)
+            new = '  NEW' if g['id'] in self.new_guides else ''
+            self.guide_list.insert('end', f'{"✓" if g["use"] else "   "} {g["id"]:3d}  {kinds.get(g["kind"], g["kind"])} '
+                                          f'{L:.1f} m  {room or "-"}{new}')
+            if not g['use']:
+                self.guide_list.itemconfig('end', foreground='#9e9e9e' if g.get('blocked') else '#ef6c00')
+            self._guide_ids.append(g['id'])
+        on = sum(1 for g in self.guides.items if g['use'])
+        self.guide_info.config(text=f'{on} of {len(self.guides.items)} switched on (the robot holds {nm.MAX_GUIDES}). '
+                                    'Double-click or Space: on / off. Teal = on, orange = off.')
         names = [n['name'] for n in self.proj.nodes()]
         self.route_from['values'] = names; self.route_to['values'] = names
         self.sync_list_selection()
@@ -935,7 +1098,11 @@ class Editor:
 
     def sync_list_selection(self):
         self.node_list.selection_clear(0, 'end'); self.path_list.selection_clear(0, 'end')
+        self.guide_list.selection_clear(0, 'end')
         if not self.sel:
+            return
+        if self.sel[0] == 'guide' and self.sel[1] in getattr(self, '_guide_ids', []):
+            i = self._guide_ids.index(self.sel[1]); self.guide_list.selection_set(i); self.guide_list.see(i)
             return
         if self.sel[0] == 'node' and self.sel[1] in getattr(self, '_node_ids', []):
             i = self._node_ids.index(self.sel[1]); self.node_list.selection_set(i); self.node_list.see(i)
@@ -946,6 +1113,27 @@ class Editor:
         s = self.node_list.curselection()
         if s:
             self.sel = ('node', self._node_ids[s[0]]); self.path_list.selection_clear(0, 'end'); self.redraw()
+
+    def list_select_guide(self, e):
+        s = self.guide_list.curselection()
+        if s:
+            gid = self._guide_ids[s[0]]
+            self.sel = ('guide', gid); self.node_list.selection_clear(0, 'end'); self.path_list.selection_clear(0, 'end')
+            g = self.guides.get(gid)
+            if not self.show_guides.get():
+                self.show_guides.set(True)
+            if not g['use']:
+                self.show_guides_off.set(True)
+            self.show_point((g['x1'] + g['x2']) / 2, (g['y1'] + g['y2']) / 2)
+            self.report_guide(gid)
+
+    def show_point(self, x, y):
+        """Pan so that (x, y) is in view (it stays where it is if it already is)."""
+        W, H = self.canvas.winfo_width(), self.canvas.winfo_height()
+        sx, sy = self.w2s(x, y)
+        if not (0.1 * W < sx < 0.9 * W and 0.1 * H < sy < 0.9 * H):
+            self.vx = x - W / 2 / self.s; self.vy = y + H / 2 / self.s
+        self.redraw()
 
     def list_select_path(self, e):
         s = self.path_list.curselection()
@@ -961,7 +1149,11 @@ class Editor:
         for lvl, m in msgs:
             t.insert('end', ('✗ ' if lvl == 'error' else '! ') + m + '\n', lvl)
         n = len(self.proj.nodes()); e = len(self.proj.paths)
-        t.insert('end', f'{n}/{nm.MAX_NODES} locations, {e}/{nm.MAX_EDGES} paths', 'ok' if not msgs else None)
+        ng = sum(1 for g in self.guides.items if g['use'])
+        t.insert('end', f'{n}/{nm.MAX_NODES} locations, {e}/{nm.MAX_EDGES} paths, {ng}/{nm.MAX_GUIDES} guide walls',
+                 'ok' if not msgs else None)
+        if not ng:
+            t.insert('end', '\n! No guide walls: the robot drives on odometry alone.', 'warn')
         t.config(state='disabled')
 
     def show_route(self):
@@ -983,6 +1175,318 @@ class Editor:
     def clear_route(self):
         self.route_pts = None; self.route_info.config(text=''); self.redraw()
 
+    # ================================================================= guide walls =================
+    def draw_guides(self):
+        if not self.show_guides.get():
+            return
+        c = self.canvas
+        for g in self.guides.items:
+            sel = self.sel == ('guide', g['id'])
+            if not g['use'] and not self.show_guides_off.get() and not sel:
+                continue
+            a, b = self.w2s(g['x1'], g['y1']), self.w2s(g['x2'], g['y2'])
+            if sel:
+                c.create_line(*a, *b, fill='#ffeb3b', width=12, capstyle='round')
+            elif g['id'] in self.new_guides:
+                c.create_line(*a, *b, fill=COL['guide_new'], width=9, capstyle='round')
+            if g['use']:
+                col, width, dash = COL['guide_on'], 4, None
+            else:
+                col, width, dash = COL['guide_blocked' if g.get('blocked') else 'guide_off'], 2, (5, 3)
+            c.create_line(*a, *b, fill=col, width=width, dash=dash)
+            # room side and number: for the switched-off ones (many, often close together) only when zoomed in far
+            if sel or self.s > (25 if g['use'] else 110):
+                mx, my = (g['x1'] + g['x2']) / 2, (g['y1'] + g['y2']) / 2
+                L = max(0.12, 14 / self.s)
+                c.create_line(*self.w2s(mx, my), *self.w2s(mx + g['nx'] * L, my + g['ny'] * L), fill=col, width=2,
+                              arrow='last', arrowshape=(6, 7, 3))
+                tx, ty = self.w2s(mx + g['nx'] * L * 1.8, my + g['ny'] * L * 1.8)
+                c.create_text(tx, ty, text=str(g['id']), fill=col, font=('TkDefaultFont', 8, 'bold'))
+
+    def hit_guide(self, X, Y):
+        """Id of the nearest shown guide wall within the snap distance, or None."""
+        if not self.show_guides.get():
+            return None
+        best = None
+        for g in self.guides.items:
+            if not g['use'] and not self.show_guides_off.get():
+                continue
+            d = _seg_dist((X, Y), self.w2s(g['x1'], g['y1']), self.w2s(g['x2'], g['y2']))
+            if d <= SNAP_PX * 0.7 and (best is None or d < best[0]):
+                best = (d, g['id'])
+        return None if best is None else best[1]
+
+    def guide_side(self, p, q):
+        """Unit normal of the face p-q pointing to the side with more drivable floor in front of it."""
+        L = math.hypot(q[0] - p[0], q[1] - p[1]) or 1.0
+        nx, ny = -(q[1] - p[1]) / L, (q[0] - p[0]) / L
+        score = 0
+        for i in range(11):
+            t = i / 10
+            x, y = p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t
+            for e in (0.2, 0.35, 0.5, 0.7):
+                score += self.map.is_drivable(x + nx * e, y + ny * e) - self.map.is_drivable(x - nx * e, y - ny * e)
+        return (nx, ny) if score >= 0 else (-nx, -ny)
+
+    def selected_guide(self):
+        if self.sel and self.sel[0] == 'guide':
+            return self.guides.get(self.sel[1])
+        return None
+
+    def report_guide(self, gid):
+        g = self.guides.get(gid)
+        if g is None:
+            return
+        L = math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1'])
+        kind = dict(wall='wall from the plan', furniture='furniture face from the plan', custom='drawn by hand')
+        hidden = '; partly hidden behind furniture' if g.get('blocked') else ''
+        self.set_status(f'Guide wall {g["id"]}: {kind.get(g["kind"], g["kind"])}, {L:.2f} m{hidden}, '
+                        f'{"ON" if g["use"] else "off"}. Double-click or Space: on / off.')
+
+    def toggle_guide(self, gid=None):
+        g = self.guides.get(gid) if gid is not None else self.selected_guide()
+        if g is None:
+            self.set_status('Select a guide wall first (click it on the map or in the list).')
+            return
+        self.push_undo(guides=True)
+        g['use'] = not g['use']
+        self.sel = ('guide', g['id'])
+        self.changed(); self.report_guide(g['id'])
+
+    def flip_guide(self):
+        g = self.selected_guide()
+        if g is None:
+            return
+        self.push_undo(guides=True)
+        g['nx'], g['ny'] = -g['nx'], -g['ny']
+        self.changed()
+
+    def refresh_guides(self, forget=False):
+        """
+        Suggests the guide walls again if the floor plan or the map changed since the last suggestion
+        (or `forget`: then the choices made are dropped too). Returns a note for the status line, or None.
+        """
+        stamp = nm.plan_stamp()
+        if not forget and self.guides.items and self.guides.plan == stamp:
+            return None
+        try:
+            suggested = gr.suggest()
+        except (Exception, SystemExit) as ex:
+            messagebox.showerror('Guide walls', f'Cannot suggest guide walls:\n{ex}', parent=self.root)
+            return None
+        first = not self.guides.items or forget
+        if forget:
+            self.guides.items = [g for g in self.guides.items if g['kind'] == 'custom']
+        info = self.guides.merge(suggested, stamp)
+        if not first and not info['new'] and not info['gone'] and not self.guides_dirty:
+            self.guides.save()                    # the same faces: only the name of the plan changes in the file
+            return None
+        self.guides_dirty = True
+        on = sum(1 for g in self.guides.items if g['use'])
+        if first:
+            self.new_guides = set()
+            return (f'Guide walls suggested from the floor plan: {len(suggested)} faces, {on} switched on '
+                    f'(walls in view of the drivable area). Check them, then save.')
+        self.new_guides = set(info['new_ids'])
+        return (f'Floor plan changed: guide walls suggested again. {info["kept"]} kept as they were, '
+                f'{info["new"]} new (marked in the list and on the map), {info["gone"]} no longer in the plan.')
+
+    def reset_guides(self):
+        if not messagebox.askyesno('Guide walls', 'Suggest the guide walls again from the floor plan and forget '
+                                   'which ones were switched on or off?\n\nWalls drawn by hand are kept. '
+                                   'Undo brings the old choice back.', parent=self.root):
+            return
+        self.push_undo(guides=True)
+        note = self.refresh_guides(forget=True)
+        self.sel = None; self.changed()
+        if note:
+            self.set_status(note)
+
+    # ================================================================= floor plan changed ==========
+    def on_focus(self, e):
+        """Back from Inkscape: offer to make the map again if floorplan.svg was saved meanwhile."""
+        if e.widget is not self.root or self._busy:
+            return
+        m = _mtime(nm.PLAN_SVG)
+        if m == self._svg_mtime:
+            return
+        self._svg_mtime = m
+        if nm.map_is_stale() and messagebox.askyesno(
+                'Floor plan changed', 'floorplan.svg has been saved since the map was made.\n\n'
+                'Make the map again now (about 10 seconds)?', parent=self.root):
+            self.rebuild_map()
+
+    def rebuild_map(self):
+        def done(out):
+            self._svg_mtime = _mtime(nm.PLAN_SVG)
+            self.map = nm.NavMap()
+            self._bg_cache.clear()
+            self.test = None
+            note = self.refresh_guides()
+            self.sel = None
+            self.changed()
+            if self.show_rec.get():
+                self.rec_img = None; self.recordings_toggled()
+            bad = [m for lvl, m in self.proj.check(self.map) if 'drivable' in m]
+            text = 'The map was made again from floorplan.svg.'
+            if note:
+                text += '\n\n' + note
+            if bad:
+                text += '\n\nSee "Check" on the right: ' + str(len(bad)) + ' place(s) no longer on the drivable area.'
+            messagebox.showinfo('Map', text, parent=self.root)
+            self.set_status(note or 'Map made again.')
+        self.run_bg('Making the map from floorplan.svg', _rebuild_map, done)
+
+    # ================================================================= recordings ===================
+    def run_bg(self, what, fn, done):
+        """Runs fn() in a thread (the window stays usable) and then done(result) in the Tk thread."""
+        if self._busy:
+            self.set_status(f'Still busy: {self._busy}…'); return
+        self._busy = what
+        self.set_status(what + '…')
+        self.root.config(cursor='watch')
+        q = queue.Queue()
+
+        def work():
+            try:
+                q.put((True, fn()))
+            except BaseException as ex:                      # SystemExit from the map scripts, too
+                q.put((False, ex))
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            try:
+                ok, val = q.get_nowait()
+            except queue.Empty:
+                self.root.after(100, poll); return
+            self._busy = None
+            self.root.config(cursor='')
+            if ok:
+                done(val)
+            else:
+                self.set_status(f'{what}: failed.')
+                messagebox.showerror(what, str(val) or type(val).__name__, parent=self.root)
+        self.root.after(100, poll)
+
+    def recording_files(self):
+        return sorted(glob.glob(os.path.join(so.REC_DIR, '*.jsonl')))
+
+    def recordings_changed(self):
+        self.rec_img = None
+        if self.test is not None:
+            self.test = None
+        if self.show_rec.get():
+            self.recordings_toggled()
+        else:
+            self.redraw()
+
+    def recordings_toggled(self):
+        """Shows what the robot's distance sensor saw (all recordings in recordings/) on the map."""
+        if not self.show_rec.get():
+            self.redraw(); return
+        files = self.recording_files()
+        key = (tuple((f, _mtime(f)) for f in files), self.rec_force.get(), _mtime(so.NAV_FILE))
+        if self.rec_img is not None and self.rec_img[1] == key:
+            self.redraw(); return
+        if not files:
+            self.show_rec.set(False)
+            messagebox.showinfo('Recordings', 'There are no sensor recordings yet (recordings/*.jsonl).\n\n'
+                                'Make one in the Robot tab of the AI hub: "Start recording", drive, "Stop".',
+                                parent=self.root)
+            return
+        force = self.rec_force.get()
+
+        def work():
+            ov, skipped = so.combine(files, force=force)
+            unknown, through, _, _ = ov.differences(so.TOLERANCE_M)
+            return ov.render(unknown, through), ov.used, skipped
+
+        def done(res):
+            img, used, skipped = res
+            if img.size != (self.map.W, self.map.H):
+                messagebox.showerror('Recordings', 'The recordings picture does not fit the map: make the map again.',
+                                     parent=self.root); return
+            self.rec_img = (img, key)
+            self.redraw()
+            self.set_status(self.recordings_note(len(used), skipped) +
+                            '  Red: seen at wall height, orange: low objects, magenta: not in the plan, '
+                            'blue: seen through something drawn, grey: way of the robot.')
+        self.run_bg('Reading the sensor recordings', work, done)
+
+    def recordings_note(self, used, skipped):
+        other = sum(1 for s in skipped if 'another map' in s['why'])
+        text = f'{used} recording(s) shown.'
+        if other:
+            text += (f' {other} made with another map left out (the homebase may have moved since; '
+                     'View menu: "also those made with another map").')
+        if len(skipped) > other:
+            text += f' {len(skipped) - other} unreadable.'
+        return text
+
+    def test_guides(self):
+        """Replays the recordings with the guide walls switched on now: does the position get better?"""
+        files = self.recording_files()
+        if not files:
+            messagebox.showinfo('Test with recordings', 'There are no sensor recordings yet (recordings/*.jsonl).\n\n'
+                                'Make one in the Robot tab of the AI hub: "Start recording", drive along some '
+                                'walls, "Stop". Then test here.', parent=self.root)
+            return
+        items = [dict(g) for g in self.guides.items]
+        if not any(g['use'] for g in items):
+            messagebox.showinfo('Test with recordings', 'Switch some guide walls on first.', parent=self.root)
+            return
+        force = self.rec_force.get()
+
+        def done(res):
+            results, stats, skipped = res
+            self.test = dict(results=results, stats=stats, skipped=skipped)
+            self.redraw()
+            self.show_test_report()
+        self.run_bg('Testing the guide walls with the recordings', lambda: gr.replay_all(files, items, force), done)
+
+    def show_test_report(self):
+        t = self.test
+        lines = []
+        for s in t['stats']:
+            upd = max(1, s['updates'])
+            lines.append(f'{s["file"]}: {s["driven_m"]} m driven')
+            lines.append(f'   position corrected {s["applied"]} times ({100 * s["applied"] / upd:.0f} % of the checks), '
+                         f'longest stretch without a guide wall {s["longest_without_match_m"]} m')
+            fr, fc = s.get('fit_raw'), s.get('fit_corrected')
+            if fr and fr.get('points') and fc and fc.get('points'):
+                lines.append(f'   sensor points on the guide walls: {fr["median_m"] * 100:.1f} cm off without, '
+                             f'{fc["median_m"] * 100:.1f} cm with the correction')
+            fcor = s['final_correction']
+            lines.append(f'   correction at the end: {math.hypot(fcor["dx_m"], fcor["dy_m"]) * 100:.0f} cm, '
+                         f'{fcor["dth_deg"]:+.1f}°')
+        if not t['stats']:
+            lines.append('No recording could be used.')
+        note = self.recordings_note(len(t['stats']), t['skipped'])
+        messagebox.showinfo('Test with recordings', 'Grey: the way the robot measured. Green: corrected with the guide '
+                            'walls. Magenta: sensor points that were matched to a guide wall.',
+                            detail='\n'.join(lines) + '\n\n' + note + '\n\nFewer centimetres "with the correction" '
+                            'is better. Long stretches without a guide wall: switch more walls on there, or draw '
+                            'guide walls along fixed furniture.', parent=self.root)
+        self.set_status(note + ' View menu: "Clear the test result".')
+
+    def draw_test(self):
+        if not self.test:
+            return
+        c = self.canvas
+        for r in self.test['results']:
+            for key, col, width, dash in (('raw', COL['test_raw'], 2, (4, 3)), ('corr', COL['test_corr'], 3, None)):
+                T = r[key][::3]
+                if len(T) > 1:
+                    c.create_line(*[v for X, Y, _ in T for v in self.w2s(X, Y)], fill=col, width=width, dash=dash)
+            P = r['matched']
+            step = max(1, len(P) // 3000)
+            for X, Y in P[::step]:
+                sx, sy = self.w2s(X, Y)
+                c.create_rectangle(sx - 2, sy - 2, sx + 2, sy + 2, outline='#006064', fill=COL['test_match'])
+
+    def clear_test(self):
+        self.test = None; self.redraw()
+
     # ================================================================= files =======================
     def confirm_discard(self):
         if not self.dirty:
@@ -995,7 +1499,8 @@ class Editor:
     def new_file(self):
         if not self.confirm_discard():
             return
-        self.proj = nm.Project(); self.undo_stack.clear(); self.redo_stack.clear()
+        self.proj = nm.Project(); self.proj.guide_set = self.guides
+        self.undo_stack.clear(); self.redo_stack.clear()
         self.dirty = False; self.sel = None; self.route_pts = None
         self.changed()
 
@@ -1012,17 +1517,29 @@ class Editor:
             self.proj = nm.Project.load(fn)
         except Exception as ex:
             messagebox.showerror('Open', f'Cannot open {fn}:\n{ex}', parent=self.root); return
+        self.proj.guide_set = self.guides
         self.undo_stack.clear(); self.redo_stack.clear()
         self.dirty = False; self.sel = None; self.route_pts = None
         self.changed()
 
     def save(self):
-        if not self.proj.path:
-            return self.save_as()
-        self.proj.save(self.proj.path)
-        self.dirty = False; self.update_title()
-        self.set_status(f'Saved {self.proj.path}')
+        """Saves the project and the guide walls (guides.json)."""
+        saved = []
+        if self.guides_dirty:
+            self.save_guides(); saved.append(os.path.basename(self.guides.path))
+        if self.dirty or self.proj.path:
+            if not self.proj.path:
+                return self.save_as()
+            self.proj.save(self.proj.path)
+            self.dirty = False; saved.append(self.proj.path)
+        self.update_title()
+        self.set_status('Saved ' + ', '.join(saved) if saved else 'Nothing to save.')
         return True
+
+    def save_guides(self):
+        self.guides.save()
+        self.guides_dirty = False; self.new_guides.clear()
+        self.update_title()
 
     def save_as(self):
         fn = filedialog.asksaveasfilename(parent=self.root, initialdir=HERE, initialfile='nav_project.json',
@@ -1043,6 +1560,8 @@ class Editor:
             files = self.proj.export_robot(self.map, out)
         except ValueError as ex:
             messagebox.showerror('Export', f'Fix these problems first:\n\n{ex}', parent=self.root); return
+        if self.guides_dirty:                     # the exported guide walls and guides.json stay the same
+            self.save_guides()
         warns = [m for lvl, m in self.proj.check(self.map) if lvl == 'warn']
         folder = os.path.dirname(files[0]) if files else out
         try:
@@ -1052,6 +1571,9 @@ class Editor:
         except ValueError:
             shown = folder
         detail = '\n'.join(f'{os.path.basename(f)}  ({os.path.getsize(f):,} bytes)' for f in files)
+        n_guides = len(self.guides.used())
+        detail += (f'\n\n{n_guides} guide walls' if n_guides else
+                   '\n\nNo guide walls: the robot drives on odometry alone.')
         detail += f'\n\nFolder: {shown}'
         if warns:
             detail += '\n\nWarnings:\n' + '\n'.join(warns)
@@ -1059,8 +1581,39 @@ class Editor:
                             parent=self.root)
 
     def quit(self):
+        if self.guides_dirty and not self.dirty:
+            r = messagebox.askyesnocancel('Unsaved changes', 'Save the guide walls first?', parent=self.root)
+            if r is None:
+                return
+            if r:
+                self.save_guides()
         if self.confirm_discard():
             self.root.destroy()
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _rebuild_map(map_dir=nm.MAP_DIR):
+    """Runs generate_map.py with the robot radius, grid size and furniture setting of the present map."""
+    args = [sys.executable, os.path.join(HERE, 'generate_map.py')]
+    try:
+        with open(os.path.join(map_dir, 'map.json'), encoding='utf-8') as f:
+            meta = json.load(f)
+        args += ['--robot-radius', str(meta.get('robot_radius_m', 0.15)),
+                 '--resolution', str(meta['grid']['resolution_m'])]
+        if meta.get('furniture_is_obstacle') is False:
+            args.append('--no-furniture')
+    except (OSError, ValueError, KeyError):
+        pass
+    r = subprocess.run(args, cwd=HERE, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError('generate_map.py failed:\n' + (r.stderr or r.stdout).strip()[-1500:])
+    return r.stdout
 
 
 def _seg_dist(p, a, b):
