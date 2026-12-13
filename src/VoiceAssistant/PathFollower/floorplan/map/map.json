@@ -1,6 +1,6 @@
 {
   "source": "floorplan.svg (CAD export, scale 1:100)",
-  "source_crc": 2213741109,
+  "source_crc": 1669287821,
   "frame": {
     "description": "Map frame: origin = lower-left corner of the map grid, x to the right of the drawing (parallel to the top facade), y up in the drawing, metres. Right-handed: heading theta is counter-clockwise from +x. Same handedness as the robot frame (x forward, y left).",
     "svg_units_to_map": "x_m = (u - 95.0000) * 0.02645833 ;  y_m = (1200.2756 - v) * 0.02645833",
@@ -31,7 +31,7 @@
       22.4969
     ]
   },
-  "robot_radius_m": 0.15,
+  "robot_radius_m": 0.3,
   "furniture_is_obstacle": true,
   "landmarks": [
     {
@@ -56,7 +56,7 @@
       "name": "Open office",
       "floor_area_m2": 90.85,
       "free_area_m2": 88.43,
-      "drivable_centre_area_m2": 49.1,
+      "drivable_centre_area_m2": 36.63,
       "clear_width_m": 11.22,
       "clear_depth_m": 6.78,
       "width_line_m": [
@@ -95,7 +95,7 @@
       "name": "Meeting B4.02",
       "floor_area_m2": 27.78,
       "free_area_m2": 27.18,
-      "drivable_centre_area_m2": 16.23,
+      "drivable_centre_area_m2": 12.61,
       "clear_width_m": 5.28,
       "clear_depth_m": 5.28,
       "width_line_m": [
@@ -134,7 +134,7 @@
       "name": "Meeting B4.03",
       "floor_area_m2": 27.15,
       "free_area_m2": 26.55,
-      "drivable_centre_area_m2": 15.64,
+      "drivable_centre_area_m2": 12.05,
       "clear_width_m": 5.16,
       "clear_depth_m": 5.28,
       "width_line_m": [
@@ -171,9 +171,9 @@
     {
       "id": 4,
       "name": "Corridor",
-      "floor_area_m2": 29.72,
-      "free_area_m2": 29.72,
-      "drivable_centre_area_m2": 23.45,
+      "floor_area_m2": 29.73,
+      "free_area_m2": 29.73,
+      "drivable_centre_area_m2": 18.6,
       "clear_width_m": 10.56,
       "clear_depth_m": 1.36,
       "width_line_m": [
@@ -203,7 +203,7 @@
         "y_max": 20.76
       },
       "centroid_m": [
-        19.664,
+        19.665,
         13.01
       ]
     },
@@ -212,7 +212,7 @@
       "name": "Lift lobby",
       "floor_area_m2": 9.14,
       "free_area_m2": 9.14,
-      "drivable_centre_area_m2": 7.51,
+      "drivable_centre_area_m2": 6.14,
       "clear_width_m": 2.38,
       "clear_depth_m": 3.46,
       "width_line_m": [
@@ -290,7 +290,7 @@
       "name": "WC / shower",
       "floor_area_m2": 7.57,
       "free_area_m2": 7.48,
-      "drivable_centre_area_m2": 4.04,
+      "drivable_centre_area_m2": 2.6,
       "clear_width_m": 3.12,
       "clear_depth_m": 2.78,
       "width_line_m": [
@@ -329,7 +329,7 @@
       "name": "Side room",
       "floor_area_m2": 7.54,
       "free_area_m2": 7.54,
-      "drivable_centre_area_m2": 5.73,
+      "drivable_centre_area_m2": 4.26,
       "clear_width_m": 4.6,
       "clear_depth_m": 1.64,
       "width_line_m": [
@@ -366,9 +366,9 @@
     {
       "id": 9,
       "name": "Lounge / kitchen",
-      "floor_area_m2": 155.93,
-      "free_area_m2": 152.3,
-      "drivable_centre_area_m2": 89.27,
+      "floor_area_m2": 155.92,
+      "free_area_m2": 152.41,
+      "drivable_centre_area_m2": 74.04,
       "clear_width_m": 7.78,
       "clear_depth_m": 7.88,
       "width_line_m": [
@@ -449,6 +449,6 @@
   ],
   "totals": {
     "floor_area_m2": 360.5,
-    "drivable_centre_area_m2": 210.96
+    "drivable_centre_area_m2": 166.95
   }
 }
