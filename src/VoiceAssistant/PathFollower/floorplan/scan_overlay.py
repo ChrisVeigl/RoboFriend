@@ -373,8 +373,8 @@ def build(files, max_drive=0.0, tolerance=TOLERANCE_M, force=False, quiet=False)
             say(f'  ... and {len(items) - 25} more in map/scan_report.json')
         if items and hint:
             say(hint)
-    say(f'Written: {os.path.relpath(OVERLAY, HERE)}' + (f', {os.path.relpath(PREVIEW, HERE)}' if preview is not None else '')
-        + f', {os.path.relpath(REPORT, HERE)}')
+    say(f'Written: {gm.show_path(OVERLAY)}' + (f', {gm.show_path(PREVIEW)}' if preview is not None else '')
+        + f', {gm.show_path(REPORT)}')
     return report
 
 
@@ -403,7 +403,7 @@ def main():
 
     files = args.files or sorted(glob.glob(os.path.join(REC_DIR, '*.jsonl')))
     if not files:
-        print(f'No recordings in {os.path.relpath(REC_DIR, HERE)}/. Make one in the Robot tab ("Start recording").')
+        print(f'No recordings in {gm.show_path(REC_DIR)}/. Make one in the Robot tab ("Start recording").')
     build(files, args.max_drive, args.tolerance, args.force)
     return 0
 

@@ -697,7 +697,7 @@ def run(files, guides_path=GUIDES_FILE, force=False, quiet=False, picture=REPLAY
     if os.path.exists(guides_path):
         items = load_guides(guides_path)
     else:
-        say(f'{os.path.relpath(guides_path, HERE)} not found: using the suggested guides (see --suggest).')
+        say(f'{gm.show_path(guides_path)} not found: using the suggested guides (see --suggest).')
         items = suggest()
     guides = Guides(items)
     results, out, skipped = replay_all(files, items, force)
@@ -725,7 +725,7 @@ def run(files, guides_path=GUIDES_FILE, force=False, quiet=False, picture=REPLAY
     for s in skipped:
         say(f'skipped {s["file"]}: {s["why"]}')
     if picture:
-        say(f'\nWritten: {os.path.relpath(picture, HERE)}, {os.path.relpath(report, HERE)}')
+        say(f'\nWritten: {gm.show_path(picture)}, {gm.show_path(report)}')
     return rep, results
 
 
@@ -747,26 +747,26 @@ def main():
         target = args.guides
         if os.path.exists(target) and not args.overwrite:
             target = os.path.join(HERE, 'guides_suggested.json')
-            print(f'{os.path.relpath(args.guides, HERE)} exists and is kept (--overwrite replaces it).')
+            print(f'{gm.show_path(args.guides)} exists and is kept (--overwrite replaces it).')
         save_guides(items, target)
         guides_picture(items, GUIDES_PNG)
         used = sum(1 for g in items if g['use'])
         print(f'{len(items)} candidate surfaces, {used} switched on (walls), '
               f'{sum(1 for g in items if g["kind"] == "wall" and not g["use"])} walls hidden by furniture, '
               f'{sum(1 for g in items if g["kind"] == "furniture")} furniture faces (off).')
-        print(f'Written: {os.path.relpath(target, HERE)}, {os.path.relpath(GUIDES_PNG, HERE)}')
+        print(f'Written: {gm.show_path(target)}, {gm.show_path(GUIDES_PNG)}')
         return 0
 
     if args.show:
         items = load_guides(args.guides)
         guides_picture(items, GUIDES_PNG)
         print(f'{sum(1 for g in items if g["use"])} of {len(items)} surfaces switched on. '
-              f'Written: {os.path.relpath(GUIDES_PNG, HERE)}')
+              f'Written: {gm.show_path(GUIDES_PNG)}')
         return 0
 
     files = args.files or sorted(glob.glob(os.path.join(so.REC_DIR, '*.jsonl')))
     if not files:
-        print(f'No recordings in {os.path.relpath(so.REC_DIR, HERE)}/. Make one in the Robot tab ("Start recording").')
+        print(f'No recordings in {gm.show_path(so.REC_DIR)}/. Make one in the Robot tab ("Start recording").')
         return 0
     run(files, args.guides, args.force)
     return 0

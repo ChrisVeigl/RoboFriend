@@ -1564,12 +1564,7 @@ class Editor:
             self.save_guides()
         warns = [m for lvl, m in self.proj.check(self.map) if lvl == 'warn']
         folder = os.path.dirname(files[0]) if files else out
-        try:
-            shown = os.path.relpath(folder, HERE)
-            if shown.startswith('..'):
-                shown = folder
-        except ValueError:
-            shown = folder
+        shown = so.gm.show_path(folder)
         detail = '\n'.join(f'{os.path.basename(f)}  ({os.path.getsize(f):,} bytes)' for f in files)
         n_guides = len(self.guides.used())
         detail += (f'\n\n{n_guides} guide walls' if n_guides else

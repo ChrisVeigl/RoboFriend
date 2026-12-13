@@ -1,0 +1,9 @@
+# Text files have LF line endings on every system, also in a Windows checkout
+# (this overrides core.autocrlf). Git detects the binary files by itself;
+# those listed here are only to be safe.
+* text=auto eol=lf
+
+*.bin  binary
+*.pgm  binary
+*.so   binary
+*.wav  binary

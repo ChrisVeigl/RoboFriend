@@ -577,7 +577,7 @@ class Project:
                     home=self.home, waypoints=self.waypoints, paths=self.paths)
 
     def save(self, path):
-        with open(path, 'w', encoding='utf-8') as f:
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
             json.dump(self.to_json(), f, indent=2, ensure_ascii=False)
         self.path = path
 

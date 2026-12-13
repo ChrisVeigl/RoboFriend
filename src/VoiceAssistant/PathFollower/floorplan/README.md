@@ -287,7 +287,7 @@ These values are in SVG units (px of `floorplan.svg`). To read a position, hover
 
 ## Preview PNG
 
-If `inkscape` is on the `PATH`, the script also writes `floorplan_map.png`. Otherwise, export it by hand: open `floorplan_map.svg` → Export → PNG.
+If `inkscape` is on the `PATH`, or installed in its usual folder on Windows, the script also writes `floorplan_map.png`. Otherwise, export it by hand: open `floorplan_map.svg` → Export → PNG.
 
 ## Coordinate frame
 

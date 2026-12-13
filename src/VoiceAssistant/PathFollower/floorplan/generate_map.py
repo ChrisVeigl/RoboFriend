@@ -530,7 +530,7 @@ def build(args):
     occ[~inside] = 205                               # unknown / outside the building
     occ_img = Image.fromarray(occ[::1])              # row 0 = top = max y (ROS convention)
     occ_img.save(os.path.join(MAP_DIR, 'occupancy.pgm'))
-    with open(os.path.join(MAP_DIR, 'occupancy.yaml'), 'w') as f:
+    with open(os.path.join(MAP_DIR, 'occupancy.yaml'), 'w', newline='\n') as f:
         f.write('image: occupancy.pgm\n'
                 f'resolution: {g.res}\n'
                 'origin: [0.0, 0.0, 0.0]\n'
@@ -575,7 +575,7 @@ def build(args):
         totals=dict(floor_area_m2=round(sum(r['floor_area_m2'] for r in rooms), 2),
                     drivable_centre_area_m2=round(drivable.sum() * cell_m2, 2)),
     )
-    with open(os.path.join(MAP_DIR, 'map.json'), 'w') as f:
+    with open(os.path.join(MAP_DIR, 'map.json'), 'w', newline='\n') as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
 
     write_svg(g, floor, free, drivable, rooms, args)
@@ -587,9 +587,31 @@ def build(args):
               f"floor {r['floor_area_m2']:6.2f} m2  drivable(centre) {r['drivable_centre_area_m2']:6.2f} m2")
 
 
+def show_path(path):
+    """Path for a message: relative to this folder, or in full if it lies outside (e.g. on another drive)."""
+    try:
+        rel = os.path.relpath(path, HERE)
+    except ValueError:                               # Windows: no relative path from one drive to another
+        return os.path.abspath(path)
+    return os.path.abspath(path) if rel.split(os.sep)[0] == os.pardir else rel
+
+
+def find_inkscape():
+    """Inkscape from the PATH, else from its usual folder on Windows (the installer does not set the PATH)."""
+    exe = shutil.which('inkscape')
+    if exe or os.name != 'nt':
+        return exe
+    for var, sub in (('ProgramFiles', ''), ('ProgramFiles(x86)', ''), ('LOCALAPPDATA', 'Programs')):
+        if os.environ.get(var):
+            exe = os.path.join(os.environ[var], sub, 'Inkscape', 'bin', 'inkscape.exe')
+            if os.path.exists(exe):
+                return exe
+    return None
+
+
 def export_png():
     """Render floorplan_map.svg to floorplan_map.png with Inkscape, if it is installed."""
-    exe = shutil.which('inkscape')
+    exe = find_inkscape()
     if not exe:
         print('note: inkscape not found, floorplan_map.png not updated')
         return
@@ -641,7 +663,7 @@ def update_readme(meta):
         rows.append(f"| {r['id']} | {r['name']} | {r['clear_width_m']:.2f} × {r['clear_depth_m']:.2f} | "
                     f"{r['floor_area_m2']:.1f} | {drv} |")
     txt = txt[:a + len(README_BEGIN)] + '\n' + '\n'.join(rows) + '\n' + txt[b:]
-    with open(README, 'w', encoding='utf-8') as f:
+    with open(README, 'w', encoding='utf-8', newline='\n') as f:
         f.write(txt)
 
 
@@ -781,7 +803,7 @@ def write_svg(g, floor, free, drivable, rooms, args):
     src = src[:i] + '\n' + under + src[i:]
     j = src.rindex('</svg>')
     src = src[:j] + over + src[j:]
-    with open(SVG_OUT, 'w', encoding='utf-8') as f:
+    with open(SVG_OUT, 'w', encoding='utf-8', newline='\n') as f:
         f.write(src)
 
 
