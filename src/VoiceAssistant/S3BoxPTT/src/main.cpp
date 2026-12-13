@@ -4,6 +4,11 @@
 // over a WebSocket. The spoken reply is streamed back and played on the
 // box speaker. Protocol: see remote_audio.py in the AIHub folder.
 //
+// The BOOT button switches the screen: robot eyes, robot camera, map
+// around the robot. For the camera and the map the assistant sends JPEG
+// pictures (box_view.py), only while one of them is shown, and the next
+// one only after the box showed the last one ("view_ack").
+//
 // Tasks:
 //   loop()        WiFi / WebSocket, button, sending microphone audio
 //   mic_task      reads the I2S microphone stream -> mic_buffer
@@ -54,6 +59,14 @@ static bool latched = false;                 // started by a tap: tap again to s
 static bool flushing = false;                // input released: sending what is still waiting
 static uint32_t flush_start_ms = 0;
 static uint32_t busy_until_ms = 0;
+
+// Screen and the picture being received: a "frame" message announces it,
+// then it arrives in binary pieces (nothing else in between).
+static Screen screen = Screen::Eyes;
+static size_t frame_expected = 0;            // bytes of the picture, 0 = none on the way
+static size_t frame_got = 0;
+static uint8_t *frame_dst = nullptr;         // nullptr = drop the picture
+static Screen frame_screen = Screen::Eyes;
 
 // ------------------------------------------------------------------
 // Audio level for the eye animation (0 ... 1)
@@ -364,6 +377,98 @@ static void send_hello()
     ws.sendTXT(text);
 }
 
+static const char *screen_name(Screen s)
+{
+    return s == Screen::Camera ? "camera" : s == Screen::Map ? "map" : "none";
+}
+
+// Tell the assistant what the screen shows: it sends pictures only for
+// the camera and the map.
+static void send_view()
+{
+    if (!server_ready) {
+        return;
+    }
+
+    int w = 0, h = 0;
+    display_size(w, h);
+
+    JsonDocument doc;
+
+    doc["type"] = "view";
+    doc["screen"] = w > 0 ? screen_name(screen) : "none";
+    doc["w"] = w;
+    doc["h"] = h;
+    doc["round"] = (bool)LCD_ROUND;
+
+    String text;
+    serializeJson(doc, text);
+    ws.sendTXT(text);
+}
+
+static void send_view_ack()
+{
+    if (server_ready) {
+        ws.sendTXT("{\"type\":\"view_ack\"}");
+    }
+}
+
+static void set_view_info(const char *text)
+{
+    display_status_lock();
+    snprintf(ui_status().view_info, sizeof(ui_status().view_info), "%s", text);
+    display_status_unlock();
+}
+
+// Eyes -> camera -> map -> eyes
+static void next_screen()
+{
+#if USE_DISPLAY
+    screen = screen == Screen::Eyes ? Screen::Camera : screen == Screen::Camera ? Screen::Map : Screen::Eyes;
+
+    Serial.printf("[SCREEN] %s\n", screen == Screen::Eyes ? "eyes" : screen_name(screen));
+
+    display_frame_clear();
+
+    display_status_lock();
+    ui_status().screen = screen;
+    ui_status().screen_since = millis();
+    ui_status().view_info[0] = 0;
+    display_status_unlock();
+
+    send_view();
+#endif
+}
+
+// Binary frame: a piece of the announced picture, or reply audio.
+static void handle_binary(const uint8_t *payload, size_t length)
+{
+    if (frame_expected == 0) {
+        queue_speaker_audio(payload, length);
+        return;
+    }
+
+    size_t n = min(length, frame_expected - frame_got);
+
+    if (frame_dst) {
+        memcpy(frame_dst + frame_got, payload, n);
+    }
+    frame_got += n;
+
+    if (frame_got < frame_expected) {
+        return;
+    }
+
+    if (frame_dst) {
+        display_frame_ready(frame_screen, frame_got);    // acknowledged when shown
+    } else {
+        send_view_ack();                                 // dropped: ask for the next one
+    }
+
+    frame_expected = 0;
+    frame_dst = nullptr;
+}
+
 static Mood parse_mood(const char *mood)
 {
     if (!strcmp(mood, "happy")) {
@@ -403,7 +508,8 @@ static void handle_message(const uint8_t *payload, size_t length)
         }
 
         server_ready = true;
-        Serial.println("[WS] Connected to the assistant. Hold the button to talk.");
+        Serial.printf("[WS] Connected to the assistant. Hold the button to talk%s\n",
+                      BOOT_SWITCHES_SCREEN ? ", BOOT switches the screen." : ".");
 
         if (doc["mood"].is<const char *>()) {
             set_mood(doc["mood"]);
@@ -414,6 +520,10 @@ static void handle_message(const uint8_t *payload, size_t length)
         ui_status().server_attempts = 0;
         ui_status().server_error[0] = 0;
         display_status_unlock();
+
+        if (screen != Screen::Eyes) {
+            send_view();                     // camera / map shown: pictures again
+        }
 
     } else if (!strcmp(type, "state")) {
 
@@ -442,6 +552,25 @@ static void handle_message(const uint8_t *payload, size_t length)
     } else if (!strcmp(type, "audio_start")) {
 
         Serial.printf("[WS] Reply: %.1f s\n", (doc["bytes"] | 0) / 2.0f / AUDIO_SAMPLE_RATE);
+
+    } else if (!strcmp(type, "frame")) {
+
+        const char *name = doc["screen"] | "";
+
+        frame_screen = !strcmp(name, "camera") ? Screen::Camera : !strcmp(name, "map") ? Screen::Map : Screen::Eyes;
+        frame_expected = doc["bytes"] | 0;
+        frame_got = 0;
+        frame_dst = frame_screen == screen ? display_frame_buffer(frame_expected) : nullptr;
+
+        if (frame_expected == 0) {
+            send_view_ack();
+        }
+
+    } else if (!strcmp(type, "view_info")) {
+
+        if (!strcmp(doc["screen"] | "", screen_name(screen))) {
+            set_view_info(doc["text"] | "");
+        }
 
     } else if (!strcmp(type, "error")) {
 
@@ -481,6 +610,11 @@ static void on_ws_event(WStype_t type, uint8_t *payload, size_t length)
         server_ready = false;
         server_state = ServerState::Idle;
         abort_recording();
+
+        frame_expected = 0;
+        frame_dst = nullptr;
+        display_frame_clear();
+        set_view_info("");
         break;
 
     case WStype_TEXT:
@@ -488,7 +622,7 @@ static void on_ws_event(WStype_t type, uint8_t *payload, size_t length)
         break;
 
     case WStype_BIN:
-        queue_speaker_audio(payload, length);
+        handle_binary(payload, length);
         break;
 
     default:
@@ -500,28 +634,60 @@ static void on_ws_event(WStype_t type, uint8_t *payload, size_t length)
 // Button and status display
 // ------------------------------------------------------------------
 
+struct Debounced {
+    bool stable = false;
+    bool last_raw = false;
+    uint32_t changed_ms = 0;
+
+    bool update(bool raw)
+    {
+        if (raw != last_raw) {
+            last_raw = raw;
+            changed_ms = millis();
+        }
+
+        if (millis() - changed_ms > 25) {
+            stable = raw;
+        }
+
+        return stable;
+    }
+};
+
+static bool boot_button_raw()
+{
+    return digitalRead(PTT_PIN) == (PTT_ACTIVE_LOW ? LOW : HIGH);
+}
+
+// Push-to-talk buttons: the external one, and BOOT unless it switches the screen
 static bool button_pressed()
 {
-    static bool stable = false;
-    static bool last_raw = false;
-    static uint32_t changed_ms = 0;
+    static Debounced button;
 
-    bool raw = digitalRead(PTT_PIN) == (PTT_ACTIVE_LOW ? LOW : HIGH);
+    bool raw = !BOOT_SWITCHES_SCREEN && boot_button_raw();
 
 #if PTT_PIN_EXT >= 0
-    raw = raw || digitalRead(PTT_PIN_EXT) == LOW;    // external button in parallel
+    raw = raw || digitalRead(PTT_PIN_EXT) == LOW;    // external button
 #endif
 
-    if (raw != last_raw) {
-        last_raw = raw;
-        changed_ms = millis();
-    }
+    return button.update(raw);
+}
 
-    if (millis() - changed_ms > 25) {
-        stable = raw;
-    }
+// BOOT as screen button: true once per press
+static bool screen_button_clicked()
+{
+#if BOOT_SWITCHES_SCREEN
+    static Debounced button;
+    static bool was_pressed = false;
 
-    return stable;
+    bool pressed = button.update(boot_button_raw());
+    bool clicked = pressed && !was_pressed;
+
+    was_pressed = pressed;
+    return clicked;
+#else
+    return false;
+#endif
 }
 
 #if HAS_TOUCH
@@ -759,6 +925,16 @@ void loop()
     }
 
     was_pressed = pressed;
+
+    // ---- BOOT button: next screen (eyes, camera, map) ----
+    if (screen_button_clicked()) {
+        next_screen();
+    }
+
+    // the picture is on the screen: ask for the next one
+    if (display_frame_done()) {
+        send_view_ack();
+    }
 
     // ---- touch screen (VoCat): hold or tap in the middle ----
 #if HAS_TOUCH

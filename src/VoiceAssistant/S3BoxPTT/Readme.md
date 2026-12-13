@@ -4,12 +4,14 @@ Turns an Espressif voice dev board into a wireless push-to-talk device for the R
 
 | Board | PlatformIO environment | Push-to-talk |
 |---|---|---|
-| ESP32-S3-BOX (original, 2021) | `esp32-s3-box` (default) | BOOT button, or external button GPIO41 → GND |
-| ESP32-S3-BOX-3 | `esp32-s3-box-3` | BOOT button, or external button GPIO41 → GND |
-| ESP-VoCat v1.0 | `esp-vocat-v1_0` | touch the middle of the screen, or BOOT |
-| ESP-VoCat v1.2 | `esp-vocat-v1_2` | touch the middle of the screen, or BOOT |
+| ESP32-S3-BOX (original, 2021) | `esp32-s3-box` (default) | external button GPIO41 → GND |
+| ESP32-S3-BOX-3 | `esp32-s3-box-3` | external button GPIO41 → GND |
+| ESP-VoCat v1.0 | `esp-vocat-v1_0` | touch the middle of the screen |
+| ESP-VoCat v1.2 | `esp-vocat-v1_2` | touch the middle of the screen |
 
 Press (or touch) and speak. The audio is streamed over WiFi to the assistant. The robot's spoken reply is streamed back and played on the device speaker.
+
+The **BOOT button** switches the screen: robot eyes → the robot's **live camera** → the **map** around the robot → eyes (section 5). To use BOOT as a push-to-talk button instead (for a box without an external button), set `BOOT_SWITCHES_SCREEN` to `0` in `include/config.h`.
 
 ```
 ESP32-S3-BOX                                   PC: voice_assistant.py --remote
@@ -46,7 +48,7 @@ S3BoxPTT\
 └── src\
     ├── main.cpp               WiFi, WebSocket, button, audio streaming
     ├── codec.cpp / .h         ES8311 (speaker) and ES7210 (mic) setup
-    ├── display.cpp / .h       status screen and animated robot eyes (LovyanGFX)
+    ├── display.cpp / .h       status screen, robot eyes, camera / map pictures (LovyanGFX)
     └── touch.cpp / .h         CST816S touch controller (ESP-VoCat)
 ```
 
@@ -95,8 +97,9 @@ The VoCat pins come from Espressif's official board definitions (`esp_boards` co
 | `MIC_GAIN_DB` | Microphone preamp gain, 0 to 37.5 dB (default 30). Lower it if speech is distorted, raise it if speech is not recognized |
 | `MIC_CHANNEL` | `0` = MIC1, `1` = MIC2, `2` = average of both (default) |
 | `SPEAKER_VOLUME` | 0 to 100 (default 80) |
-| `PTT_PIN`, `PTT_ACTIVE_LOW` | Push-to-talk button. Default GPIO0 (BOOT / CONFIG button). Any GPIO with a button to GND works |
-| `PTT_PIN_EXT` | Second push-to-talk input in parallel, for an external button to GND (internal pull-up). S3-BOX variants: GPIO41; `-1` = none |
+| `PTT_PIN`, `PTT_ACTIVE_LOW` | The BOOT / CONFIG button (GPIO0). Any GPIO with a button to GND works |
+| `BOOT_SWITCHES_SCREEN` | `1` (default): the button at `PTT_PIN` switches the screen (eyes, camera, map). `0`: it is a push-to-talk button, the screen always shows the eyes |
+| `PTT_PIN_EXT` | Push-to-talk input for an external button to GND (internal pull-up). S3-BOX variants: GPIO41; `-1` = none |
 | `TOUCH_PTT_RADIUS` | VoCat: size of the touch area in the middle of the screen (default 120 px radius) |
 | `TOUCH_TAP_MAX_MS` | VoCat: touches shorter than this count as a tap (default 400 ms) |
 | `PTT_RELEASE_TAIL_MS` | Recording continues this long after release (default 200 ms) |
@@ -106,6 +109,8 @@ The VoCat pins come from Espressif's official board definitions (`esp_boards` co
 | `LCD_INVERT` | Toggle if the colours look inverted (default: 0 on the S3-BOX, 1 on the VoCat) |
 | `LCD_BRIGHTNESS` | Backlight 0 to 255 (default 200) |
 | `SHOW_STATE_LABEL` | Small text under the eyes ("listening", "thinking", ...) |
+| `VIEW_JPEG_MAX_BYTES` | Largest camera / map picture accepted (default 64 KB, in PSRAM) |
+| `VIEW_FRAME_MS` | Screen refresh while the camera or the map is shown (default 66 ms, about 15 fps) |
 | `SLEEPY_AFTER_MS` | The eyes get sleepy after this long without interaction (default 2 min, 0 = never) |
 | `AUDIO_SAMPLE_RATE` | 16000. Must match `REMOTE_SAMPLE_RATE` in `voice_assistant.py`. The codec clock setup assumes 16 kHz |
 
@@ -160,11 +165,33 @@ The upload needs the serial port: close the serial monitor before uploading.
 
 3. **Talk to the robot.** The answer is played on the device.
 
-   - **S3-BOX / S3-BOX-3:** hold the BOOT / CONFIG button while speaking and release it when you are done. An **external button** works the same way: connect a normally-open push button between **GPIO41** and **GND** on the expansion header (check the pin labels on your box or dock). No resistor is needed, because the internal pull-up is used. Both buttons work in parallel.
+   - **S3-BOX / S3-BOX-3:** hold the **external button** while speaking and release it when you are done: connect a normally-open push button between **GPIO41** and **GND** on the expansion header (check the pin labels on your box or dock). No resistor is needed, because the internal pull-up is used. (With `BOOT_SWITCHES_SCREEN 0` the BOOT / CONFIG button works as push-to-talk too.)
    - **ESP-VoCat:** touch the **middle of the screen** (the area around the eyes):
      - **Hold**: the robot listens while your finger is on the screen and sends when you lift it.
      - **Tap** (shorter than 0.4 s): the robot keeps listening ("listening – tap to send"); **tap again** to send. Recording also stops after 30 s.
-     - The BOOT button works as a hold-to-talk button too. On v1.2 the green LED is on while the robot listens.
+     - On v1.2 the green LED is on while the robot listens.
+
+### Screens: eyes, camera, map
+
+Press **BOOT** to switch to the next screen:
+
+| Screen | Shows |
+|---|---|
+| Eyes | The animated robot eyes (below) |
+| Camera | The robot's live camera (mjpg-streamer on the robot's Raspberry Pi), up to 8 pictures per second |
+| Map | The floor plan around the robot (about 4 m across), north up: the paths and places of the exported map, the route the robot drives (orange), its target (yellow ring), its trail (green) and the robot with its heading. The line at the top says what the robot does ("Driving to kitchen") |
+
+On the camera and map screens, push-to-talk works as usual; a small label at the bottom shows "listening", "thinking" and "speaking". If there is no picture, the reason is shown (for example "robot camera offline" or "no map exported yet"). The pictures need an assistant with `box_view.py` (AIHub); with an older one the screen keeps saying "waiting for the camera...".
+
+**How the pictures get to the box.** The assistant makes them, not the robot: it reads the Pi's camera stream (or draws the map) and sends small JPEGs in exactly the screen size (320×240 or 360×360, about 8–12 KB) over the existing WebSocket connection. The box only decodes and shows them. To keep the WiFi free for the audio:
+
+- Nothing is sent while the eyes are shown. The assistant reads the camera stream only while a box (or the Live view tab of the window) shows it.
+- The box asks for the next picture only after it showed the last one, so a slow connection gets fewer pictures instead of a growing backlog; at most `BOX_VIEW_CAMERA_FPS` (8) per second, about 0.5–0.8 Mbit/s.
+- A map picture is only sent when something on it changed (the robot moved at least 2 cm or turned 3°, a new route, ...): nothing while the robot stands still.
+
+Why not let the box read the Pi's MJPEG stream directly? mjpg-streamer sends the full camera picture (typically 640×480, 30–60 KB) at the full frame rate to every viewer: several Mbit/s for a 320×240 screen, decoding would take most of the box's time, and the box would need the Pi's address. Through the assistant the box gets a quarter of the pixels, at a rate it can show.
+
+Frame rates, quality and the map section are set in the AIHub's `settings.py` (`BOX_VIEW_*`).
 
 ### The eyes
 
@@ -266,6 +293,10 @@ Each device opens one WebSocket connection to `ws://<PC>:8765`. Control messages
 | ← server | `{"type":"mood","mood":"grumpy"\|"neutral"\|"happy"}` | The robot's mood changed (shown by the eyes) |
 | ← server | `{"type":"busy"}` | Utterance rejected, the assistant is busy |
 | ← server | `{"type":"audio_start",...}`, binary PCM frames, `{"type":"audio_end"}` | Reply audio, sent at real-time pace (at most 0.4 s ahead) |
+| → server | `{"type":"view","screen":"camera"\|"map"\|"none","w":320,"h":240,"round":false}` | What the screen shows: pictures are sent for `camera` and `map` |
+| ← server | `{"type":"frame","screen":"camera","bytes":N,"w":320,"h":240}`, binary frames | One JPEG of N bytes in pieces of at most 8 KB; nothing else comes in between, so these binary frames are not audio |
+| → server | `{"type":"view_ack"}` | The picture is shown: send the next one |
+| ← server | `{"type":"view_info","screen":"camera","text":"..."}` | Why there is no picture (`""` = pictures are coming) |
 
 A **ptt** device gets the replies to its own questions. A **listener** device gets every reply, whoever asked.
 

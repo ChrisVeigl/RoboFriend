@@ -75,6 +75,7 @@ src\VoiceAssistant\AIHub\
 │   ├── robot_recording.py    recordings of the robot's distance sensor
 │   ├── robot_pi.py           the robot's Raspberry Pi: face, ears, sounds, camera tilt, live camera
 │   ├── live_tab.py           Live view tab of the window: robot camera, mood, ears, sounds, driving
+│   ├── box_view.py           camera and map pictures for the screens of the push-to-talk boxes
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
@@ -86,6 +87,7 @@ src\VoiceAssistant\AIHub\
 ├── robot_skill_test.py       test of driving by voice against the simulated robot
 ├── robot_recording_test.py   test of the sensor recording against the simulated robot
 ├── robot_pi_test.py          test of face, ears, sounds, look up/down and Live view against a fake Pi
+├── box_view_test.py          test of the camera / map pictures for the boxes (fake camera stream and robot)
 ├── requirements.txt
 ├── venv\                     Python virtual environment (created below, not in git)
 ├── voices\                   Piper voice files (downloaded, not in git)
@@ -325,6 +327,8 @@ python voice_assistant.py --remote-only       # remote devices only
 ```
 
 At startup the script prints the address the devices must use (`[REMOTE] Listening on ws://192.168.x.y:8765`). Remote and local input share one assistant, so only one question is handled at a time; a device that asks while the assistant is busy gets a "busy" answer. The devices also receive the robot's mood and show it with their eyes.
+
+The BOOT button of a box switches its screen between the eyes, the robot's **live camera** and the **map** around the robot. The assistant makes these pictures (`robofriend/box_view.py`): it reads the robot Pi's camera stream (section 4.6) or draws the map like the Robot tab, and sends small JPEGs in the box's screen size, only while a box shows the camera or the map, and the next one only after the box showed the last one. A map picture is only sent when the robot moved. Frame rate, JPEG quality and the size of the map section: `BOX_VIEW_*` in `settings.py`; `box_view_test.py` tests it without hardware.
 
 Allow Python through the Windows firewall for private networks when asked. If no prompt appeared, run this once from an administrator PowerShell:
 

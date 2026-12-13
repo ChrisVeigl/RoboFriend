@@ -52,10 +52,18 @@
 // Push-to-talk
 // ------------------------------------------------------------------
 
-// Hardware button: GPIO0 = the BOOT button on all boards. Hold to talk.
+// Hardware button: GPIO0 = the BOOT button on all boards.
 // Any other GPIO works too (wire it to GND, internal pull-up is used).
 #define PTT_PIN                 0
 #define PTT_ACTIVE_LOW          1
+
+// 1 = the button at PTT_PIN (BOOT) switches the screen: robot eyes ->
+//     robot camera -> map around the robot -> eyes. Push-to-talk is then
+//     the external button (PTT_PIN_EXT) or the touch screen.
+// 0 = it is a push-to-talk button (hold to talk), the screen shows the eyes.
+#ifndef BOOT_SWITCHES_SCREEN
+  #define BOOT_SWITCHES_SCREEN  1
+#endif
 
 // Optional second push-to-talk input, in parallel to PTT_PIN: an external
 // button between this GPIO and GND (internal pull-up, active low).
@@ -88,6 +96,14 @@
 
 // Eyes get sleepy after this long without interaction (0 = never)
 #define SLEEPY_AFTER_MS         120000
+
+// Camera and map screens: the pictures come from the assistant as JPEGs
+// (box_view.py), only while one of these screens is shown. Largest
+// picture accepted (bytes, allocated in PSRAM).
+#define VIEW_JPEG_MAX_BYTES     65536
+
+// Frame rate of the screen while the camera or the map is shown
+#define VIEW_FRAME_MS           66
 
 // LCD_ROTATION (0 ... 3, change if the picture is upside down) and
 // LCD_INVERT (1 if colours look inverted) have per-board defaults below;

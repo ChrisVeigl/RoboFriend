@@ -24,6 +24,12 @@ client -> server
   {"type": "start"}                    begin of an utterance (ptt only)
   <binary PCM frames>                  microphone audio (ptt only)
   {"type": "stop"}                     end of the utterance (ptt only)
+  {"type": "view", "screen": "camera" | "map" | "none", "w": 320, "h": 240}
+                                       what the device's screen shows: pictures
+                                       of the robot camera or of the map around
+                                       the robot are sent while it is not "none"
+                                       (box_view.py)
+  {"type": "view_ack"}                 the last picture is shown: send the next
 
 server -> client
   {"type": "welcome", "sample_rate": 16000, "channels": 1, "format": "s16le",
@@ -37,6 +43,11 @@ server -> client
    "format": "s16le", "bytes": N}
   <binary PCM frames>                  reply audio, paced at about real time
   {"type": "audio_end"}
+  {"type": "frame", "screen": "camera" | "map", "bytes": N, "w": W, "h": H}
+  <binary frames>                      a JPEG of N bytes in pieces of at most
+                                       8 KB, nothing else in between
+  {"type": "view_info", "screen": "...", "text": "..."}
+                                       why there is no picture ("" = fine)
 """
 
 import asyncio
@@ -115,6 +126,9 @@ class RemoteAudioServer:
 
         # robot_link.RobotLink, set by it; receives the robot's messages.
         self.robot = None
+
+        # box_view.DeviceViews, set by it; sends camera / map pictures.
+        self.views = None
 
         # Finished utterances: (float32 audio at sample_rate, client)
         self.recordings = queue.Queue(maxsize=2)
@@ -202,6 +216,21 @@ class RemoteAudioServer:
 
         return True
 
+    def send_frame(self, client, header, data, piece_bytes=8192):
+        """
+        Send a JSON header and then data in binary pieces, with nothing
+        else in between (devices take binary frames as audio otherwise).
+        Returns a concurrent.futures.Future (True = sent) or None.
+        """
+
+        if self._loop is None or client not in self._clients:
+            return None
+
+        messages = [json.dumps(header, separators=(",", ":"))]
+        messages += [bytes(data[i:i + piece_bytes]) for i in range(0, len(data), piece_bytes)]
+
+        return asyncio.run_coroutine_threadsafe(self._send(client, *messages), self._loop)
+
     def output_targets(self, reply_to=None):
         """Clients that should hear a reply: all listeners + the asker."""
 
@@ -262,11 +291,24 @@ class RemoteAudioServer:
     # asyncio side
     # --------------------------------------------------------
 
-    async def _send(self, ws, message):
-        """Send without raising; returns False if the client is gone."""
+    async def _send(self, ws, *messages):
+        """
+        Send one or more messages without raising; returns False if the
+        client is gone. Several messages go out together (one lock per
+        client), so a picture is never cut by reply audio.
+        """
+
+        info = self._clients.get(ws)
+        lock = info.get("send_lock") if info else None
 
         try:
-            await ws.send(message)
+            if lock is None:
+                for message in messages:
+                    await ws.send(message)
+            else:
+                async with lock:
+                    for message in messages:
+                        await ws.send(message)
             return True
         except Exception:  # noqa: BLE001  (ConnectionClosed and friends)
             return False
@@ -360,6 +402,7 @@ class RemoteAudioServer:
             "name": "%s:%s" % ws.remote_address[:2],
             "recording": None,
             "last_audio": 0.0,       # loop time of the last "start" or audio frame
+            "send_lock": asyncio.Lock(),
         }
 
         try:
@@ -451,6 +494,14 @@ class RemoteAudioServer:
                     if self.robot is not None:
                         self.robot.on_message(ws, msg)
 
+                elif kind in ("view", "view_ack") and ws in self._clients:
+
+                    if self.views is not None:
+                        if kind == "view":
+                            self.views.on_view(ws, msg)
+                        else:
+                            self.views.on_ack(ws)
+
                 elif ws not in self._clients or info["role"] != "ptt":
 
                     continue
@@ -516,3 +567,5 @@ class RemoteAudioServer:
                       + (" during a recording (dropped)." if info["recording"] is not None else "."))
                 if info["role"] == "robot" and self.robot is not None:
                     self.robot.on_disconnect(ws)
+                if self.views is not None:
+                    self.views.on_disconnect(ws)

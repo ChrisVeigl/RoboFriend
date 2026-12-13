@@ -202,6 +202,14 @@ def main():
         for ip in local_ip_addresses() or ["<this computer's IP>"]:
             print(f"[REMOTE] Listening on ws://{ip}:{args.remote_port}")
 
+        # camera and map pictures for the screens of the push-to-talk boxes
+        if remote_enabled and S.BOX_VIEW_ENABLED:
+            from robofriend.box_view import DeviceViews
+            DeviceViews(remote, pi=pi, link=robot, floorplan_dir=S.ROBOT_FLOORPLAN_DIR,
+                        camera_fps=S.BOX_VIEW_CAMERA_FPS, camera_quality=S.BOX_VIEW_CAMERA_QUALITY,
+                        map_fps=S.BOX_VIEW_MAP_FPS, map_quality=S.BOX_VIEW_MAP_QUALITY,
+                        map_span_m=S.BOX_VIEW_MAP_SPAN_M).start()
+
     # ---- assemble ----
     from robofriend import inputs
     from robofriend.assistant import Assistant

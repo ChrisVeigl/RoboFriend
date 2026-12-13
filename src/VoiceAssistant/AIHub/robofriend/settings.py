@@ -292,6 +292,17 @@ REMOTE_LOCAL_PLAYBACK = "local_input"
 
 REMOTE_AUDIO_LEAD_SECONDS = 0.4
 
+# Pictures for the screens of the push-to-talk boxes: the BOOT button of
+# the box switches between the robot eyes, the robot's live camera and the
+# map around the robot (box_view.py). Pictures are only sent while a box
+# shows the camera or the map, each after the box showed the last one.
+BOX_VIEW_ENABLED = True
+BOX_VIEW_CAMERA_FPS = 8           # at most this many camera pictures per second
+BOX_VIEW_CAMERA_QUALITY = 60      # JPEG quality 1..95 (320x240 at 60: about 8 to 12 KB)
+BOX_VIEW_MAP_FPS = 4              # map pictures: only when something changed, at most this often
+BOX_VIEW_MAP_QUALITY = 75
+BOX_VIEW_MAP_SPAN_M = 4.0         # metres of the map across the screen
+
 
 # ============================================================
 # ROBOT (PathFollower)

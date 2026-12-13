@@ -1,6 +1,7 @@
-// Display task: status screen while connecting, animated robot eyes when
-// connected. Everything is drawn into a full-screen sprite (PSRAM) and
-// pushed to the LCD in one go, so there is no flicker.
+// Display task: status screen while connecting; when connected the robot
+// eyes, the robot camera or the map (pictures from the assistant).
+// Everything is drawn into a full-screen sprite (PSRAM) and pushed to the
+// LCD in one go, so there is no flicker.
 
 #include "display.h"
 
@@ -16,6 +17,16 @@ volatile float ui_speaker_level = 0;
 
 static UiStatus status_;
 static SemaphoreHandle_t status_mutex_ = nullptr;
+
+// ---- pictures for the camera / map screen ----
+// loop() fills frame_buf_ and sets frame_ready_; the display task decodes
+// it into the picture sprite, clears frame_ready_ and sets frame_done_.
+static uint8_t *frame_buf_ = nullptr;
+static volatile size_t frame_len_ = 0;
+static volatile Screen frame_screen_ = Screen::Eyes;
+static volatile bool frame_ready_ = false;
+static volatile bool frame_done_ = false;
+static volatile bool frame_clear_ = false;
 
 UiStatus &ui_status() { return status_; }
 void display_status_lock() { xSemaphoreTake(status_mutex_, portMAX_DELAY); }
@@ -145,6 +156,10 @@ public:
 
 static BoxLcd lcd;
 static LGFX_Sprite canvas(&lcd);
+static LGFX_Sprite picture;          // last camera / map picture (PSRAM)
+static bool picture_ok = false;      // picture sprite allocated
+static bool has_picture = false;
+static Screen picture_screen = Screen::Eyes;
 
 // ------------------------------------------------------------------
 // Helpers
@@ -676,6 +691,100 @@ static void draw_eyes(const UiStatus &s, bool sleepy)
 }
 
 // ------------------------------------------------------------------
+// Camera and map screens
+// ------------------------------------------------------------------
+
+// A new picture from loop(): decode it if it belongs to the screen shown.
+static void take_frame(const UiStatus &s)
+{
+    if (frame_clear_) {
+        frame_clear_ = false;
+        has_picture = false;
+    }
+
+    if (!frame_ready_) {
+        return;
+    }
+
+    __sync_synchronize();                    // see the buffer as loop() wrote it
+
+    if (picture_ok && frame_screen_ == s.screen && s.screen != Screen::Eyes) {
+        if (picture.drawJpg(frame_buf_, frame_len_, 0, 0, picture.width(), picture.height())) {
+            has_picture = true;
+            picture_screen = frame_screen_;
+        }
+    }
+
+    frame_ready_ = false;
+    frame_done_ = true;
+}
+
+// Pill with a text, centred at (x, y)
+static void draw_pill(const char *text, int x, int y, uint16_t fg, uint16_t bg, const lgfx::IFont *font)
+{
+    canvas.setFont(font);
+    const int w = canvas.textWidth(text) + 20;
+    const int h = canvas.fontHeight() + 8;
+
+    canvas.fillRoundRect(x - w / 2, y - h / 2, w, h, h / 2, bg);
+    canvas.setTextDatum(lgfx::middle_center);
+    canvas.setTextColor(fg);
+    canvas.drawString(text, x, y);
+}
+
+static void draw_view(const UiStatus &s, uint32_t now)
+{
+    const int W = canvas.width();
+    const int H = canvas.height();
+    const uint16_t dark = rgb(20, 20, 20);
+    const bool camera = s.screen == Screen::Camera;
+
+    if (has_picture && picture_screen == s.screen) {
+        picture.pushSprite(&canvas, 0, 0);
+    } else {
+        canvas.fillScreen(BLACK);
+        canvas.setFont(&fonts::Font2);
+        canvas.setTextDatum(lgfx::middle_center);
+        canvas.setTextColor(rgb(110, 110, 110));
+        if (!picture_ok) {
+            canvas.drawString("no memory for pictures", W / 2, H / 2 + 30);
+        } else if (!s.view_info[0]) {
+            const char *dots = &"..."[3 - (now / 400) % 4];
+            char line[40];
+            snprintf(line, sizeof(line), camera ? "waiting for the camera%s" : "waiting for the map%s", dots);
+            canvas.drawString(line, W / 2, H / 2 + 30);
+        }
+    }
+
+    // why there is no picture (from the assistant)
+    if (s.view_info[0]) {
+        draw_pill(s.view_info, W / 2, H / 2, rgb(255, 190, 0), dark, &fonts::Font2);
+    }
+
+    // which screen: shown for a moment after switching
+    if (now - s.screen_since < 1200) {
+        draw_pill(camera ? "CAMERA" : "MAP", W / 2, H / 2 - 40, rgb(255, 255, 255), rgb(0, 120, 200),
+                  &fonts::Font4);
+    }
+
+    // what the assistant does, so push-to-talk works without the eyes
+    const char *label = nullptr;
+    uint16_t color = 0;
+
+    switch (s.face) {
+    case Face::Idle:      break;
+    case Face::Listening: label = s.latched ? "listening - tap to send" : "listening"; color = rgb(60, 255, 170); break;
+    case Face::Thinking:  label = "thinking"; color = rgb(255, 170, 0); break;
+    case Face::Speaking:  label = "speaking"; color = rgb(150, 210, 255); break;
+    case Face::Busy:      label = "busy - try again"; color = rgb(255, 60, 60); break;
+    }
+
+    if (label) {
+        draw_pill(label, W / 2, LCD_ROUND ? H * 0.84f : H - 16, color, dark, &fonts::Font2);
+    }
+}
+
+// ------------------------------------------------------------------
 // Task
 // ------------------------------------------------------------------
 
@@ -696,12 +805,18 @@ static void display_task(void *)
         UiStatus s = status_;
         display_status_unlock();
 
-        const bool eyes_mode = s.wifi_connected && s.server_connected && s.dac_ok && s.adc_ok;
+        const bool connected = s.wifi_connected && s.server_connected && s.dac_ok && s.adc_ok;
+        const bool eyes_mode = connected && s.screen == Screen::Eyes;
+        const bool view_mode = connected && s.screen != Screen::Eyes;
+
+        take_frame(s);
 
         if (eyes_mode) {
             bool sleepy = false;
             animate_eyes(s, now, dt, sleepy);
             draw_eyes(s, sleepy);
+        } else if (view_mode) {
+            draw_view(s, now);
         } else if (LCD_ROUND) {
             draw_status_round(s, now);
         } else {
@@ -710,8 +825,8 @@ static void display_task(void *)
 
         canvas.pushSprite(0, 0);
 
-        // ~30 fps for the eyes, ~12 fps for the status screen
-        const uint32_t frame_ms = eyes_mode ? 33 : 80;
+        // ~30 fps for the eyes, ~15 for camera / map, ~12 for the status screen
+        const uint32_t frame_ms = eyes_mode ? 33 : view_mode ? VIEW_FRAME_MS : 80;
         const uint32_t spent = millis() - now;
         vTaskDelay(pdMS_TO_TICKS(spent < frame_ms ? frame_ms - spent : 2));
     }
@@ -757,9 +872,57 @@ void display_begin()
     Serial.printf("[LCD] %dx%d, frame buffer %d bit %s\n", lcd.width(), lcd.height(), canvas.getColorDepth(),
                   canvas.getBuffer() ? (psramFound() ? "(PSRAM)" : "(RAM)") : "FAILED");
 
+    // Camera / map screens: one picture and one JPEG buffer, PSRAM only
+    // (without PSRAM they show "no memory for pictures").
+    if (psramFound()) {
+        picture.setColorDepth(16);
+        picture.setPsram(true);
+        picture_ok = picture.createSprite(lcd.width(), lcd.height()) != nullptr;
+        frame_buf_ = (uint8_t *)ps_malloc(VIEW_JPEG_MAX_BYTES);
+        picture_ok = picture_ok && frame_buf_ != nullptr;
+    }
+
+    Serial.printf("[LCD] Camera / map pictures: %s\n", picture_ok ? "OK" : "no memory");
+
     // Core 0, low priority: audio tasks and WiFi preempt it, loop() on
     // core 1 is not slowed down by drawing.
     xTaskCreatePinnedToCore(display_task, "display", 6144, nullptr, 1, nullptr, 0);
+}
+
+void display_size(int &w, int &h)
+{
+    w = lcd.width();
+    h = lcd.height();
+}
+
+uint8_t *display_frame_buffer(size_t len)
+{
+    if (!picture_ok || frame_ready_ || len == 0 || len > VIEW_JPEG_MAX_BYTES) {
+        return nullptr;
+    }
+    return frame_buf_;
+}
+
+void display_frame_ready(Screen screen, size_t len)
+{
+    frame_len_ = len;
+    frame_screen_ = screen;
+    __sync_synchronize();                    // buffer written before the flag
+    frame_ready_ = true;
+}
+
+bool display_frame_done()
+{
+    if (!frame_done_) {
+        return false;
+    }
+    frame_done_ = false;
+    return true;
+}
+
+void display_frame_clear()
+{
+    frame_clear_ = true;
 }
 
 #else  // USE_DISPLAY == 0
@@ -768,5 +931,15 @@ void display_begin()
 {
     status_mutex_ = xSemaphoreCreateMutex();
 }
+
+void display_size(int &w, int &h)
+{
+    w = h = 0;
+}
+
+uint8_t *display_frame_buffer(size_t) { return nullptr; }
+void display_frame_ready(Screen, size_t) {}
+bool display_frame_done() { return false; }
+void display_frame_clear() {}
 
 #endif
