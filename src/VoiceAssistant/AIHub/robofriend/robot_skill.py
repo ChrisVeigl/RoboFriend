@@ -14,12 +14,21 @@ After a drive was started by voice, the robot reports by itself when it
 arrives, when something blocks the way or when the drive fails. These
 sentences are fixed texts (settings.ROBOT_MESSAGES), spoken through
 Assistant.tick() - no language model request is needed for them.
+
+In front of a closed door (on every drive, also one started in the Robot
+tab) the robot opens the door itself if it has an opener, keeps it open
+while it drives through, and otherwise asks somebody to open it, again and
+again while the door stays closed. The opener runs in a thread of its own
+(start_doors): a conversation must not delay it while the robot is in the door.
 """
 
+import math
 import queue
+import threading
 import time
 
 from . import settings as S
+from .remote_audio import EVERYWHERE
 from .robot_map import RobotMap
 from .skills import SkillResult
 
@@ -61,8 +70,19 @@ class RobotSkill:
         self.enabled = True
 
         self.drive = None                    # voice drive in progress: {"name", "lang", "reply_to", "waiting"}
+        self.door = None                     # waiting at a closed door, see _door_event
+        self.passing = None                  # driving through a door it opened, see _keep_open
+        self.open_door = None                # callback(opener) -> True if the command was sent (Assistant)
+        self._door_events = queue.Queue()
+        self._door_lock = threading.Lock()
+        self._closing = threading.Event()
+        self.lang = S.DEFAULT_LANGUAGE       # language of the last conversation (Assistant)
         self._events = queue.Queue()         # robot events, from the server thread
-        link.on_event = self._events.put
+        link.on_event = self._on_event
+
+    def _on_event(self, data):
+        self._events.put(data)
+        self._door_events.put(data)
 
     # --------------------------------------------------------
     # For the language model
@@ -216,7 +236,8 @@ class RobotSkill:
             left = max(0, len(link.route()) - int(status.get("idx", 0))) * 0.05
             text = f"you are driving to {status.get('tgt') or 'a location'}, {left:.1f} m left, now {place}"
             if status.get("blk"):
-                text += "; right now you are waiting because something is in your way"
+                text += "; right now you are waiting because " + \
+                        ("a door is closed" if self.door else "something is in your way")
         elif state == "IDLE":
             text = f"you are standing {place}"
         else:
@@ -242,13 +263,191 @@ class RobotSkill:
         except queue.Empty:
             pass
 
+    def start_doors(self, open_door):
+        """Operate the door openers from now on. open_door(opener) -> True if the command was sent."""
+
+        self.open_door = open_door
+
+        def run():
+            while not self._closing.wait(0.1):
+                try:
+                    self.door_step()
+                except Exception as error:  # noqa: BLE001
+                    print("\n[ERROR] Door opener failed:", repr(error))
+
+        threading.Thread(target=run, name="doors", daemon=True).start()
+
+    def close(self):
+        self._closing.set()
+
+    def _door_info(self, number):
+        """Door `number` of the robot's map, or None if the map here is another one."""
+
+        if self.map.changed_on_disk():
+            self.map.reload()
+        doors = (self.map.nav or {}).get("doors", [])
+
+        # The number only means something in the map that is on the robot.
+        if isinstance(number, int) and 0 <= number < len(doors) and self.link.map_matches(self.map.nav_txt):
+            return doors[number]
+
+        return None
+
+    def _door_side(self, info):
+        """Distance (mm) of the robot from the door, positive on the side the door swings to; None if unknown."""
+
+        pose = self.link.pose()
+        if pose is None:
+            return None
+        (ax, ay), (nx, ny) = info["a"], info["n"]
+
+        return (pose[0] - ax) * nx + (pose[1] - ay) * ny
+
+    def _waiting(self):
+        return self.link.state == "FOLLOW" and bool(self.link.status.get("blk"))
+
+    def door_step(self):
+        """Follows the robot's events at doors and operates the openers. Call often (any thread)."""
+
+        if not self._door_lock.acquire(blocking=False):
+            return
+        try:
+            while True:
+                try:
+                    self._door_event(self._door_events.get_nowait())
+                except queue.Empty:
+                    break
+            if not self.link.connected:
+                self.door = self.passing = None
+            self._open_door()
+            self._keep_open()
+        finally:
+            self._door_lock.release()
+
+    def _door_event(self, data):
+        """Keeps track of whether the robot waits in front of a closed door."""
+
+        event = data.get("event")
+        now = time.monotonic()
+
+        if event == "waiting" and data.get("reason") == "door":
+            self.door = {"door": data.get("door"), "asked": 0, "next": now + S.ROBOT_DOOR_HELP_AFTER_SECONDS,
+                         "tof": data.get("tof_mm"), "tries": 0, "opened": False, "next_open": now}
+            self.passing = None
+        elif event == "resumed":
+            door, self.door = self.door, None
+            if door and door["opened"]:
+                info = self._door_info(door["door"])
+                side = self._door_side(info) if info else None
+                if side is not None:
+                    self.passing = {"info": info, "from_swing_side": side > 0, "until": now + 60,
+                                    "next": door["sent"] + S.ROBOT_DOOR_KEEP_OPEN_SECONDS}
+        elif event == "waiting":
+            self.door = None                                         # something else (maybe in the doorway)
+        elif event in ("goto", "arrived", "aborted", "override", "cliff"):
+            self.door = self.passing = None
+
+    def _open_door(self):
+        """The robot waits at a door with an opener: open it, once more if it stays closed."""
+
+        door = self.door
+        now = time.monotonic()
+
+        if door is None or self.open_door is None or door["tries"] >= S.ROBOT_DOOR_OPEN_TRIES \
+                or now < door["next_open"] or not self._waiting():
+            return
+
+        info = self._door_info(door["door"])
+        side = self._door_side(info) if info else None
+        if side is None or not info["opener"]:
+            door["tries"] = S.ROBOT_DOOR_OPEN_TRIES                  # nothing to operate: ask for help
+            return
+
+        # Never swing a door into the robot. The measured distance counts, the position may be off.
+        room = math.dist(info["a"], info["b"]) + S.ROBOT_DOOR_SWING_ROOM_MM
+        if side > 0 and not (isinstance(door["tof"], (int, float)) and door["tof"] >= room):
+            print(f"[DOOR] Not opened: the robot is too near ({door['tof']} mm, the door needs {room:.0f} mm)")
+            door["tries"] = S.ROBOT_DOOR_OPEN_TRIES
+            return
+
+        door["tries"] += 1
+        if self.open_door(info["opener"]):
+            door["opened"], door["sent"] = True, now
+            door["next_open"] = door["next"] = time.monotonic() + S.ROBOT_DOOR_OPEN_WAIT_SECONDS
+        else:
+            door["tries"] = S.ROBOT_DOOR_OPEN_TRIES                  # not reachable: ask for help
+
+    def _keep_open(self):
+        """The robot drives through a door it opened: send "open" again until it is out of the door's way."""
+
+        p = self.passing
+        now = time.monotonic()
+
+        if p is None:
+            return
+
+        side = self._door_side(p["info"])
+        clear = 600.0                                                # its back is through the doorway ...
+        if not p["from_swing_side"]:
+            clear += math.dist(p["info"]["a"], p["info"]["b"])       # ... and out of the swing of the door
+        gone = side is None or (-side if p["from_swing_side"] else side) > clear
+        if gone or now > p["until"] or not S.ROBOT_DOOR_KEEP_OPEN_SECONDS:
+            self.passing = None
+        elif now >= p["next"]:
+            p["next"] = now + S.ROBOT_DOOR_KEEP_OPEN_SECONDS
+            self.open_door(p["info"]["opener"])
+
+    def _door_text(self, number, lang):
+        """The request to open door `number` of the robot's map."""
+
+        key, values = "door", {}
+        door = self._door_info(number)
+
+        if door is not None:
+            side = self._door_side(door)
+            if door["name"]:
+                key, values = "door_named", {"door": door["name"]}
+            elif side is not None:
+                room = door["rooms"][1 if side > 0 else 0]                  # the one behind the door
+                room = " ".join(room.split("(")[0].replace("/", " ").split())       # as it is spoken
+                if room:
+                    key, values = "door_room", {"room": room}
+
+        texts = S.ROBOT_MESSAGES.get(key) or S.ROBOT_MESSAGES.get("door") or {}
+        text = texts.get(lang) or texts.get("en")
+
+        return text.format(**values) if text else None
+
+    def _ask_for_door(self):
+        """[(text, lang, reply_to)]: the request to open the door, if it is time for it."""
+
+        door = self.door
+
+        if door is None:
+            return []
+        if door["asked"] >= S.ROBOT_DOOR_HELP_MAX or time.monotonic() < door["next"]:
+            return []
+        if not self._waiting():                                      # not (any more)
+            return []
+        if self.open_door is not None and door["tries"] < S.ROBOT_DOOR_OPEN_TRIES:
+            return []                                                # the opener is tried first
+
+        door["asked"] += 1
+        door["next"] = time.monotonic() + S.ROBOT_DOOR_HELP_REPEAT_SECONDS
+        lang = self.drive["lang"] if self.drive else self.lang
+        text = self._door_text(door["door"], lang)
+
+        return [(text, lang, EVERYWHERE)] if text else []      # somebody near the robot has to hear it
+
     def announcements(self):
         """
         Sentences to speak now: [(text, lang, reply_to)]. Call regularly
-        (Assistant.tick). Only drives started by voice are announced.
+        (Assistant.tick). Only drives started by voice are announced, but
+        help with a closed door is asked for on every drive.
         """
 
         out = []
+        self.door_step()
 
         while True:
             try:
@@ -271,7 +470,7 @@ class RobotSkill:
                 if reason not in ("hub", "user", "reboot"):          # stopped on purpose: nothing to say
                     key = {"stalled": "stuck", "off_path": "lost",
                            "cannot_rejoin_too_far": "lost"}.get(reason, "failed")
-            elif event == "waiting" and not drive["waiting"]:
+            elif event == "waiting" and data.get("reason") != "door" and not drive["waiting"]:
                 drive["waiting"] = True
                 key = "blocked"
             elif event == "cliff":
@@ -286,4 +485,4 @@ class RobotSkill:
         if self.drive is not None and not self.link.connected:
             self.drive = None                                        # the robot is gone: nothing more to expect
 
-        return out
+        return out + self._ask_for_door()

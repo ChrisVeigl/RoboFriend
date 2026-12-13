@@ -73,17 +73,22 @@ switches them on and off, lets you draw your own, shows the sensor recordings, r
 guides, and exports the switched-on ones as `GUIDE` lines of `nav.txt` (format below). When
 `floorplan.svg` changes, it makes the map again and suggests the guides again, keeping your choices.
 
-**The suggestion** takes every straight wall face of at least 1 m that faces a room (slightly slanted
-facade walls included) and switches it on, unless drawn furniture stands between it and the drivable area:
-those pieces are listed switched off (grey). Furniture faces are listed switched off (orange). Then:
+**The suggestion** takes every straight wall face of at least 0.4 m that faces a room (slightly slanted
+facade walls included, also the short sections beside doors and at pillars) and switches it on, unless drawn furniture stands between it and the drivable area:
+those pieces are listed switched off (grey). Door openings drawn as dashed lines are left out. Where furniture hides parts of a longer wall, visible parts
+from 0.6 m are taken. Furniture faces from 1 m are listed switched off (orange). Faces under 0.4 m are left
+out because the robot uses no shorter lines (`LINE_MIN_LEN_M`): accepting shorter ones made the position
+worse in the simulation. A guide corrects the position only at right angles to its face. Its ends are not
+used as marks, so a short section helps most where it crosses the driving direction. Then:
 
 - switch **off** walls that are glass, have radiators, shelves or pictures standing out, or are usually hidden by things not in the plan;
 - switch **on** fixed furniture with a straight face reaching down to the sensor height (kitchen plinths, built-in cabinets);
 - draw guides where the plan has no face for them, on the **visible** face (for a kitchen run, the plinth under the worktop, not the worktop edge).
 
 **`guides.json`** holds all suggested and drawn guides (map frame, metres), one per line: `use` (on or
-off), `kind` (`wall`, `furniture` or `custom` = drawn), the ends `x1 y1 x2 y2`, the unit normal `nx ny`
-pointing into the room, and `blocked` (hidden by furniture). `plan` names the `floorplan.svg` and map the
+off), `kind` (`wall`, `furniture` or `custom` = drawn or moved by hand), the ends `x1 y1 x2 y2`, the unit normal `nx ny`
+pointing into the room, and `blocked` (hidden by furniture).
+`from` is the original face of a suggested guide whose ends were moved; it is not suggested again. `plan` names the `floorplan.svg` and map the
 suggestion was made from; when they change, the editor suggests again and carries `use` over to every
 face that is still there (same side, less than 6 cm away, overlapping by half). The file can still be
 edited by hand while the editor is closed.
@@ -118,8 +123,8 @@ and writes `map/guide_replay.png` (recorded track grey, corrected green, matched
 **What the simulation shows** (`python3 guide_replay_test.py`: drives of 50 to 60 m through the plan with
 chair legs, bins and a moved sideboard, odometry drifting about 1.5 m):
 
-- The mean position error drops from 0.6 to 0.8 m to 0.13 to 0.14 m, the heading error at the end from about 6° to below 0.6°.
-- Up to 1.5 m after a match the error across the way is 3 to 6 cm, along the way 8 to 10 cm. A side wall cannot tell how far the robot has driven; only crossing surfaces (corners, door jambs, a wall ahead) can.
+- The mean position error drops from 0.78 m to 0.10 m in this test. Over 12 other random drives it drops from 0.58 m to 0.12 m, and to 0.17 m if only walls from 1 m are used: short sections shorten the longest stretch without a guide from about 17 m to 10 m.
+- Up to 1.5 m after a match the error across the way is about 4 cm, along the way about 6 cm. A side wall cannot tell how far the robot has driven; only crossing surfaces (corners, door jambs, a wall ahead) can.
 - The sensor looks forward with a 45° field of view, so a wall 1 m to the side only comes into view about 2.4 m ahead, at a flat angle. Along many paths through open rooms no guide is in view for 15 m and more; there the odometry alone carries the pose.
 
 Whether the real sensor delivers clean enough lines at 2 to 3.5 m and at flat angles is what the real
@@ -151,7 +156,8 @@ The editor needs Python 3 with Tkinter (`sudo apt install python3-tk` if it is m
 | Add location | W | Press at the spot, optionally drag to give an arrival heading, then type the caption. |
 | Draw path | D | Click a start location, then points along the way, then the end location. Backspace removes the last point; Esc cancels. |
 | Auto path | A | Click a start location, then an end location. The editor plans a path on the drivable area that stays near the middle of passages, then straightens it. |
-| Draw guide wall | G | Press on one end of a fixed, straight face and drag along it to the other end. The arrow shows the room side (the side with more drivable floor); right-click → *Flip the room side* if it is wrong. |
+| Draw guide wall | G | Press on one end of a fixed, straight face and drag along it to the other end. The arrow shows the room side (the side with more drivable floor); right-click → *Flip the room side* if it is wrong. Clicking a guide wall selects it, and its end points can be dragged as in Select. Hold Shift to start a new wall on an end point of the selected one. |
+| Measure | M | Click, or press Space, to set the origin at the mouse pointer. The distance from there is shown while you move the mouse. Esc or a right-click ends measuring and returns to Select. |
 
 The selected location is drawn larger with a yellow ring. On a selected path the active bend point is a large yellow square, and both end locations are circled.
 
@@ -163,9 +169,12 @@ The editor switches to **Select** on its own when you press an existing item in 
 
 Path lines never switch the tool in Add location or Set homebase, so you can still place a location on a path.
 
-Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, Space switches the selected guide wall on or off, 0 fits the map to the window, + and − zoom. Ctrl+S saves, Ctrl+E exports.
+**Measuring.** The field at the right of the status bar shows lengths in cm: of the selected guide wall or path (on a bend point also the two segments beside it), of the line being drawn, and the distance from the origin with its x and y parts. While you draw or measure, the length also stands beside the mouse pointer. Space sets an origin in the other tools too, unless a guide wall is selected: there Space switches the wall on or off. Esc, a right-click or changing the tool ends measuring.
 
-- **Guide walls:** the toolbar button *Guide walls* shows them: teal = switched on (arrow to the room side, number), orange dashed = switched off, grey dashed = hidden behind drawn furniture, violet = new since the floor plan changed. Click one to select it; double-click it (or its entry in the list *Guide walls*, or press Space) to switch it on or off; right-click for more. *Reset…* suggests them again and forgets the choices. The *View* menu can hide the switched-off ones.
+Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, Space switches the selected guide wall on or off, 0 fits the building to the window (as at the start; it stays fitted when the window size changes, until you zoom or pan), + and − zoom. Ctrl+S saves, Ctrl+E exports.
+
+- **Guide walls:** the toolbar button *Guide walls* shows them: teal = switched on (arrow to the room side, number), orange dashed = switched off, grey dashed = hidden behind drawn furniture, violet = new since the floor plan changed. Click one to select it; double-click it (or its entry in the list *Guide walls*, or press Space) to switch it on or off; right-click for more. Drag the round end points of the selected one to move them: near the wall's own line an end slides along it, farther away it moves freely. *Reset…* suggests them again and forgets the choices. The *View* menu can hide the switched-off ones.
+- **Doors:** brown lines with their swing, `D` and a number. They are found in the plan by the swing arc and the open leaf, and are selected and switched like guide walls. Right-click: *Stop distance*, *Spoken name*, *Door opener*. See "Doors" in `../README.md`.
 - **Recordings:** the toolbar button *Recordings* lays the sensor recordings of `recordings/` over the plan, in the colours of "Correcting the plan with the robot's sensor". *Test with recordings* (under the guide list) replays them with the switched-on guide walls; see "Guide surfaces" above. Only recordings made with the map that is on the robot now are used (*View, Recordings: also those made with another map* takes the others too).
 
 - **Exact positions:** right-click a location, the homebase or a path point → *Set position…*, or use the *Position…* button under the location list. Either type map coordinates (metres), or type the distance you measured in the room with a tape measure from the point to the nearest wall or furniture: to the left or right, and below or above in the plan. Fill at most one per axis; for example, 120 cm to the left wall and 80 cm to the wall below. The *plan now* column shows the current distances in the plan, which is useful for checking a spot without moving it. The distance is measured straight along the plan axes from where the point is now, so drag it roughly into place first, and correct the floor plan first if the wall or furniture you measure from is drawn in the wrong place. Undo works as usual.
@@ -177,7 +186,7 @@ Other keys: Ctrl+Z / Ctrl+Y undo and redo, Del deletes the selection, Space swit
 | File | Content |
 |---|---|
 | `nav_project.json` | The editor project: homebase, locations and paths in **map** coordinates (metres, degrees). Commit this file. |
-| `guides.json` | All guide walls (suggested and drawn, on and off), map frame. Saved with the project (Ctrl+S) and on export. Commit this file. |
+| `guides.json` | All guide walls (suggested and drawn, on and off) and the doors, map frame. Saved with the project (Ctrl+S) and on export. Commit this file. |
 | `nav/nav.txt` | **Export for the robot** (File → Export for robot): the graph and the switched-on guide walls, in the **homebase frame**, millimetres. |
 | `nav/grid.bin` | Export for the robot: a 10 cm drivable grid, 6.6 KB. |
 
@@ -196,12 +205,12 @@ The map gets to the robot from the **Robot tab** of the voice assistant (`../../
 
 **Junctions.** A location named `wp` plus a number (`wp1`, `wp12`) counts as a plain junction of the paths. The robot can still drive there, but the Robot tab draws it small, without its name, and leaves it out of the *Go to* list.
 
-### `nav.txt` format (version 2)
+### `nav.txt` format (version 3)
 
 A plain text file with one record per line. The robot parses it line by line with `sscanf`, so no JSON library is needed and the file can be read in small pieces.
 
 ```
-NAV 2
+NAV 3                                      2 if there are no DOOR lines
 MAPPOSE <x_mm> <y_mm> <heading_deg>        homebase pose in the map frame (for grid.bin and display)
 NODE <id> <x_mm> <y_mm> <heading_deg|-> <name>
 EDGE <id> <from_id> <to_id> <n>            followed by n lines:
@@ -209,6 +218,10 @@ V <x_mm> <y_mm>                            polyline, from and to locations inclu
 GRID grid.bin                              optional
 GUIDE <x1> <y1> <x2> <y2> <nx> <ny>       guide surface: visible face of a wall from (x1, y1) to (x2, y2),
                                            (nx, ny) = unit normal pointing into the room
+DOOR <x1> <y1> <x2> <y2> <nx> <ny> <stop_mm> <opener>|<name>|<room>|<room>
+                                           closed door leaf from the hinge (x1, y1) to (x2, y2), (nx, ny) = the side
+                                           it swings to, waiting distance. The rest is for the hub only (may be empty):
+                                           device in skills.yaml, spoken name, room on the swing side, room behind
 END
 ```
 
@@ -216,7 +229,8 @@ END
 - **Nodes:** `NODE 0` is always `home` at `0 0 0`. Node ids run from 0 without gaps.
 - **Names:** the name is the rest of the line, so it may contain spaces. Lines starting with `#` are comments (of any length).
 - **Guides** (version 2): at least 10 cm long, the normal a unit vector at right angles to the face. Version 1 files (no `GUIDE` lines) are still read; `GUIDE` in a version 1 file is an error.
-- **Limits** (defined once in `src/nav_limits.h`; the firmware and the editor both read that file, and the editor checks them): 32 nodes (home included), 50 edges, 1024 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs), 64 guide surfaces.
+- **Doors** (version 3, firmware v0.8): the line is the face on the side the door swings to; the other face lies one leaf (5 cm) behind it. Stop distance 0 to 2000 mm, opener and name up to 24 bytes, rooms up to 32. The export writes version 2 while no door is switched on, so firmware v0.7 can still read it.
+- **Limits** (defined once in `src/nav_limits.h`; the firmware and the editor both read that file, and the editor checks them): 32 nodes (home included), 50 edges, 1024 path vertices, names of up to 15 bytes, routes of up to 75 m (1500 breadcrumbs), 64 guide surfaces, 24 doors.
 
 ### `grid.bin` format
 
@@ -312,19 +326,19 @@ y_map = y0 + x_odo·sin θ0 + y_odo·cos θ0
 "Clear" is the wall-to-wall distance along the dimension line drawn in the SVG. For irregular rooms (the open office, the lounge and the corridor) it is the size at that line only. `map.json` gives the bounding box as well. Storage (core) is not reachable because the open door leaf drawn in its doorway blocks the entrance.
 
 <!-- rooms-table:begin (generated by generate_map.py, do not edit) -->
-Robot radius 0.3 m, furniture is an obstacle. Total floor 360.5 m², drivable (centre) 166.9 m².
+Robot radius 0.3 m, furniture is an obstacle. Total floor 360.5 m², drivable (centre) 159.7 m².
 
 | id | Room | clear W × D (m) | floor m² | drivable (centre) m² |
 |---|---|---|---|---|
-| 1 | Open office | 11.22 × 6.78 | 90.8 | 36.6 |
+| 1 | Open office | 11.22 × 6.78 | 91.0 | 36.7 |
 | 2 | Meeting B4.02 | 5.28 × 5.28 | 27.8 | 12.6 |
-| 3 | Meeting B4.03 | 5.16 × 5.28 | 27.1 | 12.1 |
-| 4 | Corridor | 10.56 × 1.36 | 29.7 | 18.6 |
+| 3 | Meeting B4.03 | 5.16 × 5.28 | 27.1 | 12.0 |
+| 4 | Corridor | 10.56 × 1.36 | 29.8 | 18.6 |
 | 5 | Lift lobby | 2.38 × 3.46 | 9.1 | 6.1 |
-| 6 | Storage (core) | 3.12 × 1.58 | 4.8 | 0.0 (not reachable) |
+| 6 | Storage (core) | 2.86 × 1.58 | 4.7 | 0.0 (not reachable) |
 | 7 | WC / shower | 3.12 × 2.78 | 7.6 | 2.6 |
-| 8 | Side room | 4.60 × 1.64 | 7.5 | 4.3 |
-| 9 | Lounge / kitchen | 7.78 × 7.88 | 155.9 | 74.0 |
+| 8 | Side room | 4.60 × 1.64 | 7.5 | 4.2 |
+| 9 | Lounge / kitchen | 7.78 × 7.88 | 155.9 | 66.7 |
 <!-- rooms-table:end -->
 
 ## How the drawing is read

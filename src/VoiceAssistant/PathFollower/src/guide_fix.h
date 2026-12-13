@@ -14,6 +14,8 @@
 //      to the guide, so a heading error is not taken for a shift. The allowed distance ("gate") is GF_GATE_MM
 //      right after a correction and grows while no guide is seen, because the odometry drifts meanwhile.
 //      Lines without a guide, or with two possible guides, are dropped.
+//      A closed door (DOOR lines) counts as a guide too, with tighter limits (GF_DOOR_...): a door that is ajar
+//      must not turn the pose, so it corrects the position only. An open door gives no line at its place.
 //   4. The matched lines give a least-squares correction of x, y and heading about the robot. Half of it is
 //      applied, at most GF_MAX_STEP_MM / GF_MAX_STEP_DEG per step while tracking (more after a long stretch
 //      without guides). One wall corrects the heading and the distance to that wall; the position along it
@@ -45,6 +47,8 @@
 #define GF_MAX_LINES         4
 #define GF_RANSAC_ITERS      60
 #define GF_MATCH_ANGLE_DEG   8.0f     // lines and guides must be this parallel ...
+#define GF_DOOR_ANGLE_DEG    3.0f     // ... a door this parallel, however long ago the last correction was ...
+#define GF_DOOR_GATE_MM      300.0f   // ... and never farther away than this
 #define GF_GATE_MM           150.0f   // ... and this near, right after a correction
 #define GF_GATE_GROWTH       0.04f    // per mm driven since the last correction, the gate grows by this (mm)
 #define GF_ANGLE_GROWTH_DEG  0.0004f  // per mm driven, the angle limit grows by this (deg)
@@ -196,20 +200,23 @@ static int gfExtractLines(GuideFix& g, const NavPt* P, int n, GfLine* lines, uin
   return nl;
 }
 
-// Guide for the line points, or -1 (no guide) / -2 (ambiguous)
+// Guide for the line points, or -1 (no guide) / -2 (ambiguous). off = signed distance of the line from it,
+// after the line was turned parallel
 static int gfMatchLine(const NavGraph& nav, const NavPt* P, const uint16_t* idx, int n, float rx, float ry,
-                       float gate, float angleDeg) {
+                       float gate, float angleDeg, float& off) {
   float cx, cy, ux, uy;
   gfAxis(P, idx, n, cx, cy, ux, uy);
   float sinMax = sinf(angleDeg * (float)M_PI / 180.0f);
   float best = 1e9f, second = 1e9f;
   int bestK = -1;
-  for (int k = 0; k < nav.nGuides; k++) {
-    const NavGuide& G = nav.guides[k];
+  const float sinDoor = sinf(fminf(angleDeg, GF_DOOR_ANGLE_DEG) * (float)M_PI / 180.0f);
+  for (int k = 0; k < navSurfaces(nav); k++) {
+    const NavGuide G = navSurface(nav, k);
+    const bool door = navIsDoor(nav, k);
     float gx = G.bx - G.ax, gy = G.by - G.ay, L = sqrtf(gx * gx + gy * gy);
     gx /= L; gy /= L;
     float cr = ux * gy - uy * gx, dt = ux * gx + uy * gy;
-    if (fabsf(cr) > sinMax) continue;
+    if (fabsf(cr) > (door ? sinDoor : sinMax)) continue;
     float d0 = G.nx * G.ax + G.ny * G.ay;
     if (G.nx * rx + G.ny * ry - d0 < 50.0f) continue;     // seen from behind
     float a = atan2f(cr, dt);                              // turn the line onto the guide (|a| < 90 deg)
@@ -225,9 +232,9 @@ static int gfMatchLine(const NavGraph& nav, const NavPt* P, const uint16_t* idx,
       float t = (tx - G.ax) * gx + (ty - G.ay) * gy;
       if (t > -GF_OVERLAP_MARGIN_MM && t < L + GF_OVERLAP_MARGIN_MM) along++;
     }
-    float sd = fabsf((float)(s / n));
-    if (sd > gate || along < GF_OVERLAP_MIN * n) continue;
-    if (sd < best) { second = best; best = sd; bestK = k; }
+    float sOff = (float)(s / n), sd = fabsf(sOff);
+    if (sd > (door ? fminf(gate, GF_DOOR_GATE_MM) : gate) || along < GF_OVERLAP_MIN * n) continue;
+    if (sd < best) { second = best; best = sd; bestK = k; off = sOff; }
     else if (sd < second) second = sd;
   }
   if (bestK < 0) return -1;
@@ -293,7 +300,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
     g.nPts++; f.n++;
   }
 
-  if (g.st.frames % GF_UPDATE_EVERY != 0 || nav.nGuides == 0) return res;
+  if (g.st.frames % GF_UPDATE_EVERY != 0 || navSurfaces(nav) == 0) return res;
   g.st.updates++;
   if (g.nPts < GF_LINE_MIN_PTS) { g.st.fewPts++; return res; }
 
@@ -308,29 +315,33 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   float gate = fminf(GF_GATE_MAX_MM, GF_GATE_MM + g.uncMm + GF_GATE_GROWTH * grown);
   float angle = fminf(GF_ANGLE_MAX_DEG, GF_MATCH_ANGLE_DEG + g.uncDeg + GF_ANGLE_GROWTH_DEG * grown);
   int guideOf[GF_MAX_LINES];
+  float offOf[GF_MAX_LINES] = {0};
   int nm = 0;
+  bool byDoor = true;                                      // matched to doors only
   for (int l = 0; l < nl; l++) {
-    int k = gfMatchLine(nav, g.pts, lineIdx + lines[l].first, lines[l].n, x, y, gate, angle);
+    int k = gfMatchLine(nav, g.pts, lineIdx + lines[l].first, lines[l].n, x, y, gate, angle, offOf[l]);
     guideOf[l] = k;
     if (k == -1) g.st.noGuide++;
     else if (k == -2) g.st.ambiguous++;
-    else nm++;
+    else { nm++; byDoor = byDoor && navIsDoor(nav, k); }
   }
   if (!nm) return res;
 
   // least squares about the robot: per point n.(p + d + dth J (p - r)) = d0, every line weighs the same.
   // Unknowns: dx, dy (mm) and dth * 1000 (the lever arm in metres keeps the numbers alike).
+  // A door says nothing about the heading (no lever arm, the distance of the turned line).
   double H[3][3] = {{GF_PRIOR, 0, 0}, {0, GF_PRIOR, 0}, {0, 0, GF_PRIOR}}, b[3] = {0, 0, 0};
   for (int l = 0; l < nl; l++) {
     int k = guideOf[l];
     if (k < 0) continue;
-    const NavGuide& G = nav.guides[k];
+    const NavGuide G = navSurface(nav, k);
     float d0 = G.nx * G.ax + G.ny * G.ay;
+    const bool door = navIsDoor(nav, k);
     double w = 1.0 / lines[l].n;
     for (int i = 0; i < lines[l].n; i++) {
       const NavPt& p = g.pts[lineIdx[lines[l].first + i]];
-      double a[3] = {G.nx, G.ny, (G.nx * -(p.y - y) + G.ny * (p.x - x)) / 1000.0};
-      double e = -(G.nx * p.x + G.ny * p.y - d0);
+      double a[3] = {G.nx, G.ny, door ? 0.0 : (G.nx * -(p.y - y) + G.ny * (p.x - x)) / 1000.0};
+      double e = door ? -offOf[l] : -(G.nx * p.x + G.ny * p.y - d0);
       for (int r = 0; r < 3; r++) { b[r] += w * a[r] * e; for (int c = 0; c < 3; c++) H[r][c] += w * a[r] * a[c]; }
     }
   }
@@ -340,13 +351,14 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   for (int l = 0; l < nl; l++) {
     int k = guideOf[l];
     if (k < 0) continue;
-    const NavGuide& G = nav.guides[k];
+    const NavGuide G = navSurface(nav, k);
     float d0 = G.nx * G.ax + G.ny * G.ay;
+    const bool door = navIsDoor(nav, k);
     double e2 = 0;
     for (int i = 0; i < lines[l].n; i++) {
       const NavPt& p = g.pts[lineIdx[lines[l].first + i]];
-      double a2 = (G.nx * -(p.y - y) + G.ny * (p.x - x)) / 1000.0;
-      double r = (G.nx * p.x + G.ny * p.y - d0) + G.nx * q[0] + G.ny * q[1] + a2 * q[2];
+      double a2 = door ? 0.0 : (G.nx * -(p.y - y) + G.ny * (p.x - x)) / 1000.0;
+      double r = (door ? offOf[l] : G.nx * p.x + G.ny * p.y - d0) + G.nx * q[0] + G.ny * q[1] + a2 * q[2];
       e2 += r * r;
     }
     if (sqrt(e2 / lines[l].n) > GF_FIT_MAX_RMS_MM) { g.st.badFit++; return res; }
@@ -386,9 +398,12 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   g.st.matched += nm;
   g.lastMatch = g.driven;
   // what was not applied may still be there: keep the gate open for it
-  g.uncMm = 2.0f * (float)sqrt((full[0] - dx) * (full[0] - dx) + (full[1] - dy) * (full[1] - dy));
-  g.uncDeg = 2.0f * (float)(fabs(full[2] - dth) * 180.0 / M_PI);
-  g.uncAt = g.driven;
+  // (a door ahead corrects only along the way: then the gate stays as it is for the walls beside the robot)
+  if (!byDoor) {
+    g.uncMm = 2.0f * (float)sqrt((full[0] - dx) * (full[0] - dx) + (full[1] - dy) * (full[1] - dy));
+    g.uncDeg = 2.0f * (float)(fabs(full[2] - dth) * 180.0 / M_PI);
+    g.uncAt = g.driven;
+  }
   g.lastX += (float)dx; g.lastY += (float)dy;              // the jump is no driving
   return res;
 }

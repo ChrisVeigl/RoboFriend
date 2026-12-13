@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
   ws.connect();
   std::string hello = lastOf("hello");
   check(has(hello, "\"role\":\"robot\"") && has(hello, "\"token\":\"tok\\\"en\"") && has(hello, "\"nodes\":32") &&
-        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.7.0\"") && has(hello, "\"guides\":64"),
+        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.8.0\"") && has(hello, "\"guides\":64,\"doors\":24}"),
         "hello carries role, escaped token, firmware version and limits");
   tick(20);
   check(countOf("status") == 0 && countOf("event") == 0, "nothing else is sent before the hub answers");
@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
   check(navLoaded && nav.nNodes == 3 && nav.nEdges == 2 && navCrc == crcOf(navTxt), "the main loop loads the map graph");
   check(has(evBuf[(evSeq - 1) % EV_N], "nav_loaded"), "loading the map is reported as an event");
   tick(30);
-  { char want[96]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0,\"guides\":0}", (unsigned long)crcOf(navTxt));
+  { char want[96]; snprintf(want, sizeof want, "\"nav\":{\"ok\":1,\"crc\":%lu,\"nodes\":3,\"edges\":2,\"grid\":0,\"guides\":0,\"doors\":0}", (unsigned long)crcOf(navTxt));
     check(has(lastOf("status"), want), "status reports the stored map (CRC, size)"); }
   flush();
 
@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
       LittleFS.files["/nav.txt"] = gtxt; loadNavFiles(false);
       check(navLoaded && nav.nGuides == 1 && nav.version == 2, "a map with guide surfaces is loaded");
       tick(60);
-      check(has(lastOf("status"), "\"guides\":1}") && has(lastOf("status"), "\"gf\":{\"on\":1,"), "status reports the guide surfaces");
+      check(has(lastOf("status"), "\"guides\":1,\"doors\":0}") && has(lastOf("status"), "\"gf\":{\"on\":1,"), "status reports the guide surfaces");
       cmd("at home"); cmd("goto living room"); drive(4000);
       check(state == ST_IDLE && navAt == 1 && has(lastEvent(), "\"guide_fixes\":") && hyp(pose.x - 1000, pose.y) < ARRIVE_TOL_MM + 5,
             "with guide surfaces the robot arrives as well (the arrival event counts the corrections)");
@@ -447,6 +447,45 @@ int main(int argc, char** argv) {
     }
 
     // names from the editor may contain characters that need escaping in JSON
+    // doors: a closed one makes the robot wait at its stop distance, an open one does not
+    {
+      std::string dtxt = navTxt;                                  // home (0,0) - Living room (1000,0) - Kitchen (1000,1000)
+      dtxt.replace(dtxt.find("NAV 1"), 5, "NAV 3");
+      dtxt.replace(dtxt.find("END"), 3, "DOOR 550 800 1450 800 0 -1 500 door\nEND");
+      LittleFS.files["/nav.txt"] = dtxt; loadNavFiles(false);
+      check(navLoaded && nav.nDoors == 1 && nav.version == 3 && nav.doors[0].stop == 500, "a map with a door is loaded");
+      tick(60); check(has(lastOf("status"), "\"guides\":0,\"doors\":1}"), "status reports the doors");
+      // the sensor sees the closed door (70 mm in front of the axle) once the robot faces it
+      auto run = [&](bool closed, int ticks, float poseErr) {
+        for (int i = 0; i < ticks && state != ST_IDLE; i++) {
+          float ahead = (800 - (pose.y + poseErr)) / fmaxf(sinf(pose.th), 0.1f) - 70;
+          g_tofMinMm = sinf(pose.th) > 0.8f && ahead > 0 ? (closed ? ahead : ahead + 900) : 9999;   // open: a wall behind it
+          fakeNow += 20; g_tofLastMs = fakeNow; g_tofSeq++; runState();
+          pose.th += cmdW * 0.02f; pose.x += cmdV * cosf(pose.th) * 0.02f; pose.y += cmdV * sinf(pose.th) * 0.02f;
+        }
+      };
+      cmd("at home"); cmd("goto kitchen"); run(true, 3000, 0);
+      printf("   waits at y = %.0f mm, %.0f mm in front of the door: %s\n", pose.y, 800 - pose.y - 70, lastEvent().c_str());
+      check(state == ST_FOLLOW && has(lastEvent(), "\"reason\":\"door\",\"door\":0") && 800 - pose.y - 70 > 480 && 800 - pose.y - 70 < 600,
+            "the robot waits at the door's stop distance while it is closed");
+      run(false, 4000, 0);
+      check(state == ST_IDLE && navAt == 2, "the door opens: the robot drives on and arrives");
+      cmd("at home"); uint32_t ev0 = evSeq; cmd("goto kitchen"); run(false, 4000, 0);
+      bool waited = false; for (uint32_t e = ev0; e < evSeq; e++) waited |= has(evBuf[e % EV_N], "waiting");
+      check(state == ST_IDLE && navAt == 2 && !waited, "an open door with a wall 0.9 m behind it does not stop the robot");
+      for (float err : {-250.0f, 250.0f}) {                       // the robot is 25 cm off along the way
+        cmd("at home"); cmd("goto kitchen"); run(true, 3000, err);
+        float d = 800 - (pose.y + err) - 70;
+        printf("   pose off by %.0f mm: waits %.0f mm in front of the door\n", err, d);
+        check(state == ST_FOLLOW && d > 300 && d < 600, "with a wrong pose the measured distance still stops the robot in front of the door");
+        ws.text("{\"type\":\"stop\"}"); processLinkRequests();
+      }
+      g_tofMinMm = 9999;
+      std::string v2d = dtxt; v2d.replace(v2d.find("NAV 3"), 5, "NAV 2");
+      LittleFS.files["/nav.txt"] = v2d; loadNavFiles(false);
+      check(!navLoaded && nav.nDoors == 0, "DOOR lines need version 3 of nav.txt");
+    }
+
     std::string odd = "NAV 1\nNODE 0 0 0 0 home\nNODE 1 400 0 - Bad\"na\\me\nEDGE 0 0 1 2\nV 0 0\nV 400 0\nEND\n";
     LittleFS.files["/nav.txt"] = odd; loadNavFiles(false); cmd("at home"); cmd("goto 1"); tick(10);
     check(state == ST_FOLLOW && has(lastOf("status"), "\"tgt\":\"Bad\\\"na\\\\me\""), "location names are escaped in JSON");

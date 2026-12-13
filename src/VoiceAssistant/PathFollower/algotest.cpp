@@ -152,6 +152,40 @@ int main() {
     printf("   clutter + guide seen from behind: %d corrections, %lu lines without a guide\n", wrong, (unsigned long)g2.st.noGuide);
     check(wrong == 0, "clutter and a guide seen from its back side give no correction");
 
+    // a door 2 m ahead: closed it corrects the position along the way, ajar or open it must not
+    static NavGraph gd; navInit(gd);
+    for (const char* l : {"NAV 3", "NODE 0 0 0 0 home", "DOOR 2000 -450 2000 450 -1 0 1200 door", "END"}) navParseLine(gd, l);
+    check(navFinish(gd) && gd.nDoors == 1, "nav.txt version 3 with a DOOR line is read");
+    auto atDoor = [&](float openDeg, float& along, float& head) {      // robot at (800, 0) behind the odometry by 80 mm
+      static GuideFix g3; gfInit(g3);
+      float px = 880, py = 0, pth = 0; int nfix = 0;
+      float a = openDeg * DEG_TO_RAD;
+      for (int f = 0; f < 120; f++) {
+        float zx[64], zy[64], zz[64]; int n = 0;
+        for (int k = 0; k < 16; k++) {                                  // the leaf, hinge at y = -450, opening towards the robot
+          float s = 900.0f * (k + 0.5f) / 16, wx = 2000 - s * sinf(a), wy = -450 + s * cosf(a);
+          if (fabsf(wy) > (wx - 870) * 0.414f) continue;                // field of view 45 deg
+          zx[n] = wx - 800 + ((rand() % 21) - 10); zy[n] = wy + ((rand() % 21) - 10); zz[n] = 300; n++;
+        }
+        GfResult r = gfFrame(g3, gd, px, py, pth, zx, zy, zz, n, 70, GF_DEF_RANGE_MM);
+        if (r.applied) { px += r.dx; py += r.dy; pth += r.dth; nfix++; }
+      }
+      along = px - 800; head = pth * RAD_TO_DEG;
+      return nfix;
+    };
+    float al, hd;
+    int nf = atDoor(0, al, hd);
+    printf("   closed door: %d corrections, position off by %.0f mm (was 80), heading %.2f deg\n", nf, al, hd);
+    check(nf > 5 && fabsf(al) < 20 && fabsf(hd) < 0.7f, "a closed door ahead corrects the position along the way");
+    bool ajarOk = true;
+    for (float deg : {1.0f, 2.0f, 3.0f, 5.0f, 8.0f, 20.0f, 90.0f}) {
+      int k = atDoor(deg, al, hd);
+      printf("   door open by %2.0f deg: %d corrections, position off by %.0f mm (was 80), heading %.2f deg\n", deg, k, al, hd);
+      if (deg >= 5) ajarOk = ajarOk && k == 0;
+      else ajarOk = ajarOk && fabsf(al) < (deg < 3 ? 35 : 85) && fabsf(hd) < 0.5f;   // 3 deg = the limit: used now and then
+    }
+    check(ajarOk, "a door ajar by up to 3 deg does not turn the pose or make the position worse, from 5 deg on it is not used");
+
     // after the pose was set by hand, the old points are forgotten
     gfReset(g2);
     check(g2.nPts == 0 && g2.nFr == 0 && gfBlind(g2) == 0, "gfReset forgets the window");

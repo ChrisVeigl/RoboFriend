@@ -18,7 +18,8 @@ Devices and their fields
     tv                 on (bool), channel (1..9)
     radio              on (bool), station (text), volume (0..100)
     shutters           position (0 = open .. 100 = closed)
-    door               open (bool, read only); POST {"action": "open"} opens it for 5 s
+    door               open (bool, read only); POST {"action": "open"} opens it for 10 s
+                       (again from the start if it is sent while the door is open)
 """
 
 import argparse
@@ -31,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-DOOR_OPEN_SECONDS = 5
+DOOR_OPEN_SECONDS = 10
 
 STATIONS = ["FM4", "Oe1", "Radio Wien", "Jazz FM"]
 
@@ -52,10 +53,17 @@ def _clamp(value, low, high):
     return max(low, min(high, int(round(float(value)))))
 
 
+door_close_at = 0.0            # time.monotonic() at which the open door closes
+
+
 def _close_door_later():
-    time.sleep(DOOR_OPEN_SECONDS)
-    with lock:
-        devices["door"]["open"] = False
+    while True:
+        with lock:
+            left = door_close_at - time.monotonic()
+            if left <= 0:
+                devices["door"]["open"] = False
+                return
+        time.sleep(left)
 
 
 def apply_change(device_id, body):
@@ -71,8 +79,11 @@ def apply_change(device_id, body):
         if device_id == "door":
             if body.get("action") != "open":
                 return 400, {"error": 'door only supports {"action": "open"}'}
-            device["open"] = True
-            threading.Thread(target=_close_door_later, daemon=True).start()
+            global door_close_at
+            door_close_at = time.monotonic() + DOOR_OPEN_SECONDS
+            if not device["open"]:
+                device["open"] = True
+                threading.Thread(target=_close_door_later, daemon=True).start()
             return 200, device
 
         for key, value in body.items():

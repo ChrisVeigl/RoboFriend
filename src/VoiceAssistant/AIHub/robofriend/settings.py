@@ -327,11 +327,20 @@ ROBOT_SKILL_MOODS = ["neutral", "happy"]
 
 # What the robot says by itself during a drive that was started by voice.
 # {name} = the location. Remove an entry to keep the robot quiet about it.
+# The door_... sentences are also spoken on drives started in the Robot tab:
+# door_named: {door} = the name given to the door in the navigation editor,
+# door_room: {room} = the room behind the door, door: neither is known.
 ROBOT_MESSAGES = {
     "arrived": {"en": "I have arrived at {name}.",
                 "de": "Ich bin bei {name} angekommen."},
     "blocked": {"en": "Something is in my way. I will wait until it is gone.",
                 "de": "Da ist etwas im Weg. Ich warte, bis es frei ist."},
+    "door_named": {"en": "Could somebody please help me? Please open the {door} door.",
+                   "de": "Kann mir bitte jemand helfen? Bitte öffne die Tür: {door}."},
+    "door_room":  {"en": "Could somebody please help me? Please open the door to the {room}.",
+                   "de": "Kann mir bitte jemand helfen? Bitte öffne die Tür zu diesem Raum: {room}."},
+    "door":       {"en": "Could somebody please help me? Please open the door in front of me.",
+                   "de": "Kann mir bitte jemand helfen? Bitte öffne die Tür vor mir."},
     "edge":    {"en": "I stopped at an edge. Somebody has to steer me around it.",
                 "de": "Ich bin an einer Kante stehen geblieben. Jemand muss mich darum herum lenken."},
     "stuck":   {"en": "I am stuck, my wheels do not turn. I did not get to {name}.",
@@ -341,6 +350,28 @@ ROBOT_MESSAGES = {
     "failed":  {"en": "I had to stop. I did not get to {name}.",
                 "de": "Ich musste anhalten. Ich bin nicht bei {name} angekommen."},
 }
+
+# Doors with an opener (navigation editor, right-click the door: the name
+# of a device in config/skills.yaml with a command "open"). The robot opens
+# them itself when it waits in front of them.
+#   WAIT:      seconds the door gets to open, then it is tried once more,
+#              then the robot asks for help
+#   TRIES:     how often it is tried
+#   KEEP_OPEN: while the robot drives through, "open" is sent again every
+#              ... seconds, so that the door does not close on it
+#              (0 = send it only once)
+#   SWING_ROOM: a door that swings towards the robot is only opened if the
+#              robot is this much farther away (mm) than the door is wide
+ROBOT_DOOR_OPEN_WAIT_SECONDS = 8
+ROBOT_DOOR_OPEN_TRIES = 2
+ROBOT_DOOR_KEEP_OPEN_SECONDS = 4
+ROBOT_DOOR_SWING_ROOM_MM = 100
+
+# In front of a closed door: ask for help after this many seconds, again
+# every ... seconds while the door stays closed, at most ... times.
+ROBOT_DOOR_HELP_AFTER_SECONDS = 2
+ROBOT_DOOR_HELP_REPEAT_SECONDS = 20
+ROBOT_DOOR_HELP_MAX = 5
 
 
 # ============================================================
@@ -375,7 +406,8 @@ ROBOT_PI_MOODS = {
 
 # Sounds played on the robot (paths below src/Pi/data; one is picked at
 # random). Empty list = no sound.
-#   obstacle: the PathFollower stops in front of an obstacle
+#   obstacle: the PathFollower stops in front of an obstacle (not at a
+#             closed door: there it asks for help, see ROBOT_MESSAGES)
 #   happy:    a kind message while the robot is happy (giggle)
 #   grumpy:   a rude message while the robot is grumpy
 ROBOT_PI_SOUNDS = {

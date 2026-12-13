@@ -1,5 +1,5 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.7.0
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.8.0
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
@@ -12,7 +12,7 @@
  *           (2) obstacles   = points above the floor inside the robot corridor -> stop and wait
  *           (3) drop-offs   = floor rays that miss the floor (stairs, platform edge) -> stop
  *           (4) pose fix    = while driving, straight walls seen at wall height are matched to the guide
- *                             surfaces marked in the floor plan (GUIDE lines in /nav.txt) and correct the
+ *                             surfaces marked in the floor plan (GUIDE, DOOR lines in /nav.txt) and correct the
  *                             pose (x, y, heading) bit by bit; other objects are ignored (guide_fix.h).
  * Manual  : while driving a route, the numpad keys take over; the robot rejoins the path afterwards.
  *
@@ -61,7 +61,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.7.0"
+#define VERSION "0.8.0"
 
 // ============================================================================
 // CONFIGURATION
@@ -131,6 +131,10 @@
 #define DEF_OBST_STOP_MM          250.0f
 #define OBST_REACTION_S       0.4f
 #define OBST_HYST_MM          80.0f
+// Closed doors on the route (DOOR lines in /nav.txt): wait farther away, out of the way of a door that swings open.
+#define DOOR_LOOK_MM          3000.0f  // look for doors this far ahead on the route
+#define DOOR_POSE_TOL_MM      400.0f   // what is measured up to this far behind the door's place counts as the door
+#define DOOR_FACING_COS       0.82f    // only a door straight ahead (35 deg)
 #define TOF_STALE_MS          600
 
 // ---- Cliff / stairs ----
@@ -1164,7 +1168,8 @@ static void debounceReset(Debounce& d) {
   for (int i = 0; i < 5; i++) d.hist[i] = 9999;
 }
 
-static void obstacleUpdate(float vForward) {
+// doorStop > 0: a door is ahead, an obstacle up to doorMax away stops the robot at this distance already
+static void obstacleUpdate(float vForward, float doorStop = 0, float doorMax = 0) {
   uint32_t seq, last;
   float mo, mc;
   portENTER_CRITICAL(&g_mux);
@@ -1179,7 +1184,9 @@ static void obstacleUpdate(float vForward) {
   tofStale = (last == 0) || (millis() - last > TOF_STALE_MS);
 
   float vf = fmaxf(vForward, 0.0f);
-  debounceEval(dbObst, OBST_STOP_MM + vf * OBST_REACTION_S, OBST_HYST_MM);
+  float thr = OBST_STOP_MM + vf * OBST_REACTION_S;
+  if (doorStop > 0) thr = fmaxf(thr, fminf(doorStop + vf * OBST_REACTION_S, doorMax));
+  debounceEval(dbObst, thr, OBST_HYST_MM);
   debounceEval(dbCliff, CLIFF_STOP_MM + vf * OBST_REACTION_S, CLIFF_HYST_MM);
 }
 
@@ -1204,7 +1211,7 @@ static void guideTick() {
   if (seq == gfSeqSeen) return;
   gfSeqSeen = seq;
   bool driving = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || state == ST_MANUAL;
-  if (!driving || !cfg.guideOn || !navLoaded || nav.nGuides == 0 || !fm.fitted) return;
+  if (!driving || !cfg.guideOn || !navLoaded || navSurfaces(nav) == 0 || !fm.fitted) return;
 
   float zx[64], zy[64], zz[64];
   int n = 0;
@@ -1384,12 +1391,12 @@ static void loadNavFiles(bool announce) {
                          nav.error ? nav.error : "?", nav.errorLine);
   }
   free(buf);
-  if (!navLoaded) nav.nGuides = 0;                       // no guides of a broken file
+  if (!navLoaded) nav.nGuides = nav.nDoors = 0;          // no guides of a broken file
   guideReset();
   navAtFromPose();
   if (navLoaded && announce)
-    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"guides\":%d,\"grid\":%d,\"crc\":%lu}",
-         nav.nNodes, nav.nEdges, nav.nGuides, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc);
+    emit("{\"event\":\"nav_loaded\",\"nodes\":%d,\"edges\":%d,\"guides\":%d,\"doors\":%d,\"grid\":%d,\"crc\":%lu}",
+         nav.nNodes, nav.nEdges, nav.nGuides, nav.nDoors, navGridBytes > 0 ? 1 : 0, (unsigned long)navCrc);
 }
 
 // A location name inside a JSON string (names from the editor may contain quotes or backslashes)
@@ -1538,7 +1545,7 @@ static void finishArrival() {
 
   // Without guide surfaces, the robot assumes it stands exactly on the goal. With them, the corrected pose is
   // the better estimate and is kept.
-  bool guided = cfg.guideOn && navLoaded && nav.nGuides > 0;
+  bool guided = cfg.guideOn && navLoaded && navSurfaces(nav) > 0;
   if (SNAP_POSE_TO_MARK && !guided)
     setPose(goal.x, goal.y, goal.hasTh ? pose.th + wrapPi(goal.th - pose.th) : pose.th);
 
@@ -1558,6 +1565,17 @@ static void alignTick() {
   setBody(0, w);
 }
 
+// The door the route leads through next, if the robot is facing it and near enough to have to wait: its number,
+// or -1. *dist = distance to it according to the pose.
+static int doorAhead(float* dist) {
+  if (!navLoaded || !nav.nDoors) return -1;
+  NavPt c;
+  int k = navDoorAhead(nav, route, routeN, curIdx, navDir, pose.x, pose.y, DOOR_LOOK_MM, &c, dist);
+  if (k < 0 || nav.doors[k].stop <= 0 || *dist > nav.doors[k].stop + 2 * DOOR_POSE_TOL_MM) return -1;
+  float ahead = (c.x - pose.x) * cosf(pose.th) + (c.y - pose.y) * sinf(pose.th);
+  return ahead >= DOOR_FACING_COS * *dist ? k : -1;
+}
+
 static void followTick() {
   const int t = navTarget;
 
@@ -1570,7 +1588,11 @@ static void followTick() {
     else break;
   }
 
-  obstacleUpdate(fmaxf(rampV, 0.0f));
+  // A closed door on the route stops the robot farther away than other obstacles. The measured distance decides
+  // (the pose may be off); what is seen well behind the door's place, through the open door, does not count.
+  float dDoor = 0;
+  int door = doorAhead(&dDoor);
+  obstacleUpdate(fmaxf(rampV, 0.0f), door >= 0 ? nav.doors[door].stop : 0.0f, dDoor + DOOR_POSE_TOL_MM);
 
   // Path deviation supervision
   float dDev = hyp(pose.x - route[curIdx].x, pose.y - route[curIdx].y);
@@ -1623,8 +1645,11 @@ static void followTick() {
       v = 0; w = 0;
       if (!waitingPrinted) {
         waitingPrinted = true;
-        emit("{\"event\":\"waiting\",\"reason\":\"%s\",\"tof_mm\":%.0f}",
-             tofStale ? "tof_stale" : "obstacle", dbObst.hist[0]);
+        if (!tofStale && door >= 0 && fabsf(dbObst.hist[0] - dDoor) < DOOR_POSE_TOL_MM)
+          emit("{\"event\":\"waiting\",\"reason\":\"door\",\"door\":%d,\"tof_mm\":%.0f}", door, dbObst.hist[0]);
+        else
+          emit("{\"event\":\"waiting\",\"reason\":\"%s\",\"tof_mm\":%.0f}",
+               tofStale ? "tof_stale" : "obstacle", dbObst.hist[0]);
       }
     } else if (waitingPrinted) {
       waitingPrinted = false;
@@ -2125,9 +2150,9 @@ static void printTof() {
 static void printGuide() {
   const GfStats z = {};
   const GfStats& t = gf ? gf->st : z;
-  emit("{\"guide\":{\"on\":%d,\"surfaces\":%d,\"frames\":%lu,\"updates\":%lu,\"fixes\":%lu,\"lines\":%lu,"
+  emit("{\"guide\":{\"on\":%d,\"surfaces\":%d,\"doors\":%d,\"frames\":%lu,\"updates\":%lu,\"fixes\":%lu,\"lines\":%lu,"
        "\"matched\":%lu,\"no_line\":%lu,\"no_surface\":%lu,\"ambiguous\":%lu,\"bad_fit\":%lu,\"blind_mm\":%.0f,\"max_us\":%lu}}",
-       cfg.guideOn ? 1 : 0, navLoaded ? nav.nGuides : 0, (unsigned long)t.frames, (unsigned long)t.updates,
+       cfg.guideOn ? 1 : 0, navLoaded ? nav.nGuides : 0, navLoaded ? nav.nDoors : 0, (unsigned long)t.frames, (unsigned long)t.updates,
        (unsigned long)t.applied, (unsigned long)t.lines, (unsigned long)t.matched, (unsigned long)t.noLine,
        (unsigned long)t.noGuide, (unsigned long)t.ambiguous, (unsigned long)t.badFit, gf ? gfBlind(*gf) : 0.0f,
        (unsigned long)gfMaxUs);
@@ -2577,11 +2602,11 @@ static void sendHello() {
   jsonEsc(o, ROBOT_NAME);
   o += "\",\"token\":\"";
   jsonEsc(o, SERVER_TOKEN);
-  char b[200];
+  char b[240];
   snprintf(b, sizeof(b), "\",\"fw\":\"%s\",\"boot\":%lu,\"limits\":{\"nodes\":%d,\"edges\":%d,\"verts\":%d,\"name\":%d,"
-           "\"route_pts\":%d,\"marks\":%d,\"file\":%d,\"chunk\":%d,\"guides\":%d}}",
+           "\"route_pts\":%d,\"marks\":%d,\"file\":%d,\"chunk\":%d,\"guides\":%d,\"doors\":%d}}",
            VERSION, (unsigned long)bootId, NAV_MAX_NODES, NAV_MAX_EDGES, NAV_MAX_VERTS, NAV_MAX_NAME_BYTES, NAV_MAX_ROUTE_PTS,
-           MAX_MARKS, LINK_FILE_MAX, LINK_FILE_CHUNK, NAV_MAX_GUIDES);
+           MAX_MARKS, LINK_FILE_MAX, LINK_FILE_CHUNK, NAV_MAX_GUIDES, NAV_MAX_DOORS);
   o += b;
   linkSend(o);
 }
@@ -2607,12 +2632,12 @@ static void sendStatus() {
   char tg[NAME_JSON_LEN] = "", at[NAME_JSON_LEN] = "";
   if (navTgt) jsonName(tg, sizeof(tg), goal.name);
   if (navLoaded && navAt >= 0 && navAt < nav.nNodes) jsonName(at, sizeof(at), nav.nodes[navAt].name);
-  char b[760];
+  char b[780];
   snprintf(b, sizeof(b),
     "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
     "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
     "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
-    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"guides\":%d},"
+    "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"guides\":%d,\"doors\":%d},"
     "\"gf\":{\"on\":%d,\"n\":%lu,\"blind\":%.0f},"
     "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},\"rec\":%d,\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
@@ -2621,7 +2646,7 @@ static void sendStatus() {
     (unsigned long)pathVer, (unsigned long)hitVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
-    navGridBytes > 0 ? 1 : 0, navLoaded ? nav.nGuides : 0,
+    navGridBytes > 0 ? 1 : 0, navLoaded ? nav.nGuides : 0, navLoaded ? nav.nDoors : 0,
     cfg.guideOn ? 1 : 0, (unsigned long)(gf ? gf->st.applied : 0), gf ? gfBlind(*gf) : 0.0f, memFree, memBlk, memLow, g_tofRec ? 1 : 0, (unsigned long)(millis() / 1000));
   linkSendC(b);
 }

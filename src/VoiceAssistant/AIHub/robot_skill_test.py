@@ -12,7 +12,9 @@ as ready-made actions. The map exported by the navigation editor
 """
 
 import os
+import shutil
 import sys
+import tempfile
 import time
 import types
 
@@ -25,7 +27,7 @@ if "ollama" not in sys.modules:                  # the model is not asked here
 from robofriend import settings as S
 from robofriend.assistant import Assistant
 from robofriend.llm import Brain
-from robofriend.remote_audio import RemoteAudioServer
+from robofriend.remote_audio import EVERYWHERE, RemoteAudioServer
 from robofriend.robot_link import RobotLink
 from robofriend.robot_skill import RobotSkill
 from robot_link_test import SimThread, free_port, wait_for
@@ -55,6 +57,169 @@ class FakePersonality:
 class FakeMemory:
     def context(self, *args):
         return ""
+
+
+NAV_DOORS = """NAV 3
+MAPPOSE 0 0 0
+NODE 0 0 0 0 home
+NODE 1 4000 0 - lab
+EDGE 0 0 1 2
+V 0 0
+V 4000 0
+DOOR 2000 450 2000 -450 -1 0 1200 |IoT lab|Open office|Lounge / kitchen
+DOOR 3000 450 3000 -450 -1 0 1200 opener1||Storage (core)|Lounge / kitchen
+DOOR 3500 450 3500 -450 -1 0 1200
+END
+"""
+
+
+def test_doors():
+    """A closed door: the robot asks for help, on every drive, and again while the door stays closed."""
+
+    folder = tempfile.mkdtemp(prefix="robot_skill_test_")
+    os.makedirs(os.path.join(folder, "nav"))
+    with open(os.path.join(folder, "nav", "nav.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(NAV_DOORS)
+
+    class Link:                                  # a robot standing in front of a door
+        connected = responding = True
+        state, location, target = "FOLLOW", None, "lab"
+        status = {"s": "FOLLOW", "x": 800, "y": 0, "th": 0, "tgt": "lab", "blk": 1, "cal": 1, "tof": 1}
+        same_map = True
+        on_event = None
+        def pose(self): return self.status["x"], self.status["y"], 0
+        def map_matches(self, nav_txt): return self.same_map
+        def route(self): return []
+
+    link = Link()
+    skill = RobotSkill(link, folder)
+    after, repeat = S.ROBOT_DOOR_HELP_AFTER_SECONDS, S.ROBOT_DOOR_HELP_REPEAT_SECONDS
+    S.ROBOT_DOOR_HELP_AFTER_SECONDS, S.ROBOT_DOOR_HELP_REPEAT_SECONDS = 0.2, 0.2
+    opening = S.ROBOT_DOOR_OPEN_WAIT_SECONDS, S.ROBOT_DOOR_KEEP_OPEN_SECONDS
+    M = S.ROBOT_MESSAGES
+
+    def ask(door):
+        link.on_event({"event": "waiting", "reason": "door", "door": door, "tof_mm": 1200})
+        first = skill.announcements()
+        time.sleep(0.25)
+        return first, skill.announcements()
+
+    try:
+        first, then = ask(0)
+        check(first == [] and then == [(M["door_named"]["en"].format(door="IoT lab"), "en", EVERYWHERE)],
+              f"a closed door: after a moment the robot asks to open it, also without a voice drive: {then}")
+        check("door is closed" in skill.describe(), "asked where it is, the robot says that a door is closed")
+        check(skill.announcements() == [], "... not again at once")
+        time.sleep(0.25)
+        check(len(skill.announcements()) == 1, "... but again while the door stays closed")
+        n = 2
+        for _ in range(S.ROBOT_DOOR_HELP_MAX + 2):
+            time.sleep(0.21)
+            n += len(skill.announcements())
+        check(n == S.ROBOT_DOOR_HELP_MAX, f"... {S.ROBOT_DOOR_HELP_MAX} times at most")
+
+        skill.lang = "de"
+        _, then = ask(1)
+        check(then == [(M["door_room"]["de"].format(room="Lounge kitchen"), "de", EVERYWHERE)], f"a door without a name: the room behind it, in German: {then}")
+        link.status = dict(link.status, x=3800)
+        _, then = ask(1)
+        check(then[0][0] == M["door_room"]["de"].format(room="Storage"), "... from the other side the other room")
+        _, then = ask(2)
+        check(then[0][0] == M["door"]["de"], "nothing known about the door: the door in front of me")
+        link.same_map = False
+        _, then = ask(0)
+        check(then[0][0] == M["door"]["de"], "another map on the robot: no wrong name")
+        link.same_map = True
+
+        skill.drive = {"name": "lab", "lang": "en", "reply_to": "box", "waiting": False}
+        _, then = ask(0)
+        check(then == [(M["door_named"]["en"].format(door="IoT lab"), "en", EVERYWHERE)], "on a voice drive: in the language of the request")
+        audio = RemoteAudioServer(host="127.0.0.1", port=0, token=None)
+        audio._clients = {r: {"role": r, "name": r} for r in ("ptt", "listener", "robot")}
+        check(audio.output_targets(EVERYWHERE) == ["ptt", "listener"] and audio.output_targets(None) == ["listener"],
+              "the request goes to all boxes and listeners, other sentences do not")
+
+        link.on_event({"event": "waiting", "reason": "door", "door": 0})
+        link.on_event({"event": "resumed"})
+        skill.announcements()
+        time.sleep(0.25)
+        check(skill.announcements() == [], "the door opened before the robot asked: it says nothing")
+        skill.drive = None
+        link.on_event({"event": "waiting", "reason": "door", "door": 0})
+        skill.announcements()
+        link.status = dict(link.status, blk=0)
+        time.sleep(0.25)
+        check(skill.announcements() == [], "the robot is not waiting (an old event): it says nothing")
+
+        # ---- doors with an opener ----
+        S.ROBOT_DOOR_OPEN_WAIT_SECONDS, S.ROBOT_DOOR_KEEP_OPEN_SECONDS = 0.3, 0.3
+        sent, works = [], [True]
+        skill.open_door = lambda opener: (sent.append(opener), works[0])[1]
+        skill.lang = "en"
+
+        def robot(x, blk):
+            link.status = dict(link.status, x=x, blk=blk)
+
+        def wait_at(door, tof):
+            sent.clear()
+            link.on_event({"event": "waiting", "reason": "door", "door": door, "tof_mm": tof})
+
+        robot(1700, 1)                                              # door 1 at x = 3000, swings to smaller x
+        wait_at(1, 1200)
+        texts = skill.announcements()
+        check(sent == ["opener1"] and texts == [], "a door with an opener: the robot opens it and asks nobody")
+        time.sleep(0.2)
+        check(skill.announcements() == [] and len(sent) == 1, "... and gives it time to open")
+        robot(1700, 0)
+        link.on_event({"event": "resumed"})
+        for x in range(1800, 3800, 100):                            # 2 m in about 2 s
+            robot(x, 0)
+            skill.door_step()
+            time.sleep(0.1)
+        check(4 <= len(sent) <= 8, f"... keeps it open while it drives through ({len(sent)} times)")
+        n = len(sent)
+        for _ in range(5):
+            skill.door_step()
+            time.sleep(0.1)
+        check(len(sent) == n and skill.passing is None, "... and no longer when it is through")
+
+        robot(1700, 1)
+        wait_at(1, 1200)
+        texts = []
+        for _ in range(8):
+            texts += skill.announcements()
+            time.sleep(0.1)
+        check(len(sent) == 2 and len(texts) >= 1 and texts[0][0] == M["door_room"]["en"].format(room="Lounge kitchen"),
+              "the door stays closed: a second try, then the robot asks for help")
+
+        robot(2600, 1)
+        wait_at(1, 400)
+        skill.announcements()
+        time.sleep(0.25)
+        check(len(skill.announcements()) == 1 and sent == [], "too near to a door that swings towards the robot: not opened, it asks for help")
+        robot(3400, 1)
+        wait_at(1, 350)
+        skill.announcements()
+        check(sent == ["opener1"], "... from the other side that does not matter")
+
+        robot(1700, 1)
+        works[0] = False
+        wait_at(1, 1200)
+        skill.announcements()
+        time.sleep(0.25)
+        check(len(skill.announcements()) == 1 and len(sent) == 1, "the opener does not answer: the robot asks for help")
+        works[0] = True
+        wait_at(0, 1200)
+        skill.announcements()
+        check(sent == [], "a door without an opener is not operated")
+        link.same_map = False
+        wait_at(1, 1200)
+        skill.announcements()
+        check(sent == [], "another map on the robot: no door is opened")
+    finally:
+        S.ROBOT_DOOR_HELP_AFTER_SECONDS, S.ROBOT_DOOR_HELP_REPEAT_SECONDS = after, repeat
+        S.ROBOT_DOOR_OPEN_WAIT_SECONDS, S.ROBOT_DOOR_KEEP_OPEN_SECONDS = opening
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def main():
@@ -207,6 +372,8 @@ def main():
     wait_for(lambda: not link.connected)
     assistant.tick()
     check(skill.drive is None and spoken() == [], "a robot that disconnects ends the drive quietly")
+
+    test_doors()
 
     print("FAILED" if fails else "all tests passed")
     return 1 if fails else 0

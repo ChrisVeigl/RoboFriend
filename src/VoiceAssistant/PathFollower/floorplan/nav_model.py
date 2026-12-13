@@ -18,6 +18,9 @@ Guide surfaces (guides.json, GuideSet below): the walls the robot corrects its p
 drives. They are suggested from the floor plan (guide_replay.suggest) and switched on or off in the editor;
 the switched-on ones ("use": true) are exported as GUIDE lines.
 
+Doors (also in guides.json, GuideSet.doors) are found in the plan by their swing arc. A closed door is a guide
+surface as well, and the robot waits in front of it; they are exported as DOOR lines.
+
 Only numpy and Pillow are needed.
 """
 import heapq, json, math, os, re, struct, zlib
@@ -25,7 +28,8 @@ import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NAV_FORMAT_VERSION = 2          # 2: GUIDE lines (the firmware reads 1 and 2)
+NAV_FORMAT_VERSION = 2          # 2: GUIDE lines; written while no door is switched on (firmware v0.7 reads it)
+NAV_FORMAT_DOORS = 3            # 3: DOOR lines as well (from firmware v0.8)
 GUIDES_FILE = os.path.join(HERE, 'guides.json')
 MAP_DIR = os.path.join(HERE, 'map')
 PLAN_SVG = os.path.join(HERE, 'floorplan.svg')
@@ -42,7 +46,7 @@ def read_limits(path=LIMITS_HEADER):
             if m:
                 vals[m.group(1)] = int(m.group(2))
     need = ('NAV_MAX_NODES', 'NAV_MAX_EDGES', 'NAV_MAX_VERTS', 'NAV_MAX_NAME_BYTES', 'NAV_MAX_ROUTE_PTS',
-            'NAV_MAX_GUIDES')
+            'NAV_MAX_GUIDES', 'NAV_MAX_DOORS')
     missing = [k for k in need if k not in vals]
     if missing:
         raise RuntimeError(f'{path}: missing {", ".join(missing)}')
@@ -57,6 +61,11 @@ MAX_VERTS = _LIM['NAV_MAX_VERTS']            # polyline vertices of all edges to
 MAX_NAME_BYTES = _LIM['NAV_MAX_NAME_BYTES']
 MAX_ROUTE_M = _LIM['NAV_MAX_ROUTE_PTS'] * PATH_SPACING_MM / 1000.0
 MAX_GUIDES = _LIM['NAV_MAX_GUIDES']
+MAX_DOORS = _LIM['NAV_MAX_DOORS']
+DOOR_STOP_M = 1.2            # distance at which the robot waits in front of a closed door (a leaf is 0.8 to 1 m wide)
+DOOR_STOP_RANGE_M = (0.3, 2.0)
+DOOR_LEAF_M = 0.05           # thickness of a door leaf (NAV_DOOR_LEAF_MM in src/nav_map.h)
+MAX_OPENER_BYTES = 24        # also of a door's name
 
 
 def load_guides(path=GUIDES_FILE):
@@ -102,12 +111,14 @@ def map_is_stale(map_dir=MAP_DIR, svg=PLAN_SVG):
 
 
 def plan_stamp(map_dir=MAP_DIR, svg=PLAN_SVG):
-    """Names the floor plan and map the guide suggestion was made from (changes with either)."""
-    return '%08x-%08x' % (file_crc(svg) or 0, file_crc(os.path.join(map_dir, 'drivable.png')) or 0)
+    """Names the floor plan, the map and the rules the guide suggestion was made from (changes with any)."""
+    return '%08x-%08x-%d' % (file_crc(svg) or 0, file_crc(os.path.join(map_dir, 'drivable.png')) or 0, SUGGEST_VERSION)
 
 
 # ---------------------------------------------------------------- guide surfaces -------------------
+DOOR_KEYS = ('id', 'use', 'x1', 'y1', 'x2', 'y2', 'nx', 'ny', 'stop', 'opener', 'name')
 GUIDE_KEYS = ('id', 'use', 'kind', 'x1', 'y1', 'x2', 'y2', 'nx', 'ny', 'blocked')
+SUGGEST_VERSION = 3          # count up when guide_replay.suggest() finds other faces: the editor then suggests again
 
 
 def same_face(a, b, dist_m=0.06, overlap=0.5):
@@ -129,17 +140,55 @@ def same_face(a, b, dist_m=0.06, overlap=0.5):
     return common >= overlap * min(La, Lb)
 
 
+def read_doors(data):
+    """The doors of the parsed guides.json (none in files written before there were doors)."""
+    out = []
+    for d in data.get('doors', []):
+        item = dict(id=int(d.get('id', len(out))), use=bool(d.get('use')))
+        for k in ('x1', 'y1', 'x2', 'y2', 'nx', 'ny'):
+            item[k] = float(d[k])
+        item['stop'] = float(d.get('stop', DOOR_STOP_M))
+        item['opener'] = str(d.get('opener') or '')
+        item['name'] = str(d.get('name') or '')
+        out.append(item)
+    return out
+
+
+def same_door(a, b, dist_m=0.15):
+    """True if a and b are the same door: its middle (nearly) at the same place, swinging to the same side."""
+    return (a['nx'] * b['nx'] + a['ny'] * b['ny'] > 0.95
+            and math.hypot(a['x1'] + a['x2'] - b['x1'] - b['x2'], a['y1'] + a['y2'] - b['y1'] - b['y2']) / 2 <= dist_m)
+
+
+def door_faces(doors):
+    """Both faces of the switched-on doors as guide surfaces, marked with "door" (tighter matching limits)."""
+    out = []
+    for d in doors:
+        if not d['use']:
+            continue
+        for tag, back, sign in (('a', 0.0, 1), ('b', DOOR_LEAF_M, -1)):
+            ox, oy = -back * d['nx'], -back * d['ny']
+            out.append(dict(id=f'D{d["id"]}{tag}', use=True, kind='door', door=True, blocked=0.0,
+                            x1=d['x1'] + ox, y1=d['y1'] + oy, x2=d['x2'] + ox, y2=d['y2'] + oy,
+                            nx=sign * d['nx'], ny=sign * d['ny']))
+    return out
+
+
 class GuideSet:
     """
     All guide surfaces of guides.json (map frame, metres): the suggested ones ("wall", "furniture") and
     the ones drawn by hand ("custom"), each switched on ("use": true) or off. "plan" names the floor
     plan the suggestion was made from (plan_stamp): when the plan changes, the editor suggests again
     and keeps the choices made for the faces that are still there (merge).
+    doors: the doors of the plan. (x1, y1) = hinge, (x2, y2) = other end of the closed leaf, n = the side it
+    swings to, stop = waiting distance (m), opener = device in the hub's skills.yaml that opens it ('' = none),
+    name = what the robot calls it when it asks for help ('' = it names the room behind the door).
     """
 
     def __init__(self, path=GUIDES_FILE):
         self.path = path
         self.items = []
+        self.doors = []
         self.plan = None
 
     @classmethod
@@ -156,7 +205,10 @@ class GuideSet:
                 for k in ('x1', 'y1', 'x2', 'y2', 'nx', 'ny'):
                     item[k] = float(g[k])
                 item['blocked'] = float(g.get('blocked', 0))
+                if g.get('from'):                    # ends moved by hand: the face of the plan it was
+                    item['from'] = {k: float(g['from'][k]) for k in ('x1', 'y1', 'x2', 'y2', 'nx', 'ny')}
                 gs.items.append(item)
+            gs.doors = read_doors(data)
             gs.plan = data.get('plan')
         except (OSError, ValueError, KeyError, TypeError) as ex:
             raise ValueError(f'{os.path.basename(path)}: {ex}') from None
@@ -164,11 +216,20 @@ class GuideSet:
 
     def save(self, path=None):
         path = path or self.path
-        save_guides_file(self.items, path, self.plan)
+        save_guides_file(self.items, path, self.plan, self.doors)
         self.path = path
 
     def used(self):
         return [dict((k, g[k]) for k in ('id', 'x1', 'y1', 'x2', 'y2', 'nx', 'ny')) for g in self.items if g['use']]
+
+    def used_doors(self):
+        return [dict(d) for d in self.doors if d['use']]
+
+    def door(self, did):
+        for d in self.doors:
+            if d['id'] == did:
+                return d
+        return None
 
     def get(self, gid):
         for g in self.items:
@@ -177,11 +238,11 @@ class GuideSet:
         return None
 
     def snapshot(self):
-        return json.dumps(dict(items=self.items, plan=self.plan))
+        return json.dumps(dict(items=self.items, doors=self.doors, plan=self.plan))
 
     def restore(self, snap):
         d = json.loads(snap)
-        self.items, self.plan = d['items'], d['plan']
+        self.items, self.doors, self.plan = d['items'], d['doors'], d['plan']
 
     def renumber(self):
         for i, g in enumerate(self.items):
@@ -196,19 +257,44 @@ class GuideSet:
         self.items.append(g)
         return g
 
+    def move_end(self, gid, end, x, y, min_len_m=0.0):
+        """
+        Moves end 1 or 2 of a guide to (x, y); the normal stays at right angles, on the same side. A
+        suggested guide becomes one drawn by hand, which remembers its face of the plan in "from", so that
+        merge() does not bring that face back beside it. Returns False (unchanged) if it would get too short.
+        """
+        g = self.get(gid)
+        new = dict(x1=g['x1'], y1=g['y1'], x2=g['x2'], y2=g['y2'])
+        new[f'x{end}'], new[f'y{end}'] = round(x, 3), round(y, 3)
+        dx, dy = new['x2'] - new['x1'], new['y2'] - new['y1']
+        L = math.hypot(dx, dy)
+        if L < max(min_len_m, 0.01):
+            return False
+        left = (g['x2'] - g['x1']) * g['ny'] - (g['y2'] - g['y1']) * g['nx'] >= 0     # normal to the left of 1 -> 2
+        if g['kind'] != 'custom':
+            g['from'] = {k: g[k] for k in ('x1', 'y1', 'x2', 'y2', 'nx', 'ny')}
+            g['kind'] = 'custom'
+            g['blocked'] = 0.0
+        g.update(new)
+        g['nx'], g['ny'] = (round(v if left else -v, 4) for v in (-dy / L, dx / L))
+        return True
+
     def remove(self, gid):
         self.items = [g for g in self.items if g['id'] != gid]
 
     def merge(self, suggested, plan):
         """
         Replaces the suggested guides by a new suggestion (made from the floor plan `plan`), keeping the
-        on/off choice of every face that is still there and all guides drawn by hand.
+        on/off choice of every face that is still there and all guides drawn or moved by hand.
         Returns dict(kept, new, gone): faces found again, new faces, faces no longer in the plan.
         """
         old = [g for g in self.items if g['kind'] != 'custom']
         custom = [g for g in self.items if g['kind'] == 'custom']
         out, new, matched = [], [], set()
+        moved = [g['from'] for g in custom if g.get('from')]
         for s in suggested:
+            if any(same_face(m, s) for m in moved):
+                continue                             # the user moved the ends of this one: theirs counts
             s = dict(s)
             for i, o in enumerate(old):
                 if i not in matched and o['kind'] == s['kind'] and same_face(o, s):
@@ -224,15 +310,39 @@ class GuideSet:
         return dict(kept=len(out) - len(new), new=len(new), gone=len(old) - len(matched), new_ids=new)
 
 
-def save_guides_file(items, path, plan=None):
-    """Writes guides.json: one guide per line, so a diff shows what changed."""
+    def merge_doors(self, suggested):
+        """
+        Replaces the doors by those found in the plan, keeping the choices (on/off, stop, opener, name) made for the
+        ones that are still there. Returns dict(kept, new, gone, new_ids).
+        """
+        left, out, new = list(self.doors), [], []
+        for s in suggested:
+            s = dict(s, id=len(out))
+            old = next((d for d in left if same_door(d, s)), None)
+            if old:
+                left.remove(old)
+                s.update(use=old['use'], stop=old['stop'], opener=old['opener'], name=old['name'])
+            else:
+                new.append(s['id'])
+            out.append(s)
+        self.doors = out
+        return dict(kept=len(out) - len(new), new=len(new), gone=len(left), new_ids=new)
+
+
+def save_guides_file(items, path, plan=None, doors=()):
+    """Writes guides.json: one guide or door per line, so a diff shows what changed."""
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write('{\n "version": 1,\n "frame": "map frame of map/map.json, metres; n = normal into the room",\n')
         if plan:
             f.write(f' "plan": {json.dumps(plan)},\n')
         f.write(' "guides": [\n')
-        f.write(',\n'.join('  ' + json.dumps({k: g[k] for k in GUIDE_KEYS if k in g}) for g in items))
-        f.write('\n ]\n}\n')
+        f.write(',\n'.join('  ' + json.dumps({k: g[k] for k in GUIDE_KEYS + ('from',) if k in g}) for g in items))
+        f.write('\n ]')
+        if doors:
+            f.write(',\n "doors": [\n')
+            f.write(',\n'.join('  ' + json.dumps({k: d[k] for k in DOOR_KEYS}, ensure_ascii=False) for d in doors))
+            f.write('\n ]')
+        f.write('\n}\n')
 
 
 # ---------------------------------------------------------------- map ------------------------------
@@ -482,6 +592,12 @@ class Project:
             return self.guide_set.used()
         return load_guides(self.guides_file)
 
+    def used_doors(self):
+        """The switched-on doors exported with the map. Raises ValueError for a broken file."""
+        if self.guide_set is not None:
+            return self.guide_set.used_doors()
+        return GuideSet.load(self.guides_file).used_doors()
+
     def check(self, nav_map):
         """List of (level, text) problems. level = 'error' blocks the export, 'warn' does not."""
         msgs = []
@@ -504,9 +620,9 @@ class Project:
         if len(self.paths) > MAX_EDGES:
             msgs.append(('error', f'{len(self.paths)} paths; the robot holds {MAX_EDGES}.'))
         try:
-            guides = self.used_guides()
+            guides, doors = self.used_guides(), self.used_doors()
         except ValueError as ex:
-            guides = []
+            guides, doors = [], []
             msgs.append(('error', f'Guide surfaces: {ex}'))
         if len(guides) > MAX_GUIDES:
             msgs.append(('error', f'{len(guides)} guide walls switched on; the robot holds {MAX_GUIDES}.'))
@@ -516,6 +632,16 @@ class Project:
             if L < 0.1 or abs(ux * g['nx'] + uy * g['ny']) > 0.2 or not 0.5 < math.hypot(g['nx'], g['ny']) < 1.5:
                 msgs.append(('error', f'Guide wall {g["id"]}: shorter than 10 cm, or its normal n is not '
                                       f'a unit vector at right angles to it.'))
+        if len(doors) > MAX_DOORS:
+            msgs.append(('error', f'{len(doors)} doors switched on; the robot holds {MAX_DOORS}.'))
+        for d in doors:
+            lo, hi = DOOR_STOP_RANGE_M
+            if not lo <= d['stop'] <= hi:
+                msgs.append(('error', f'Door D{d["id"]}: the stop distance must be {lo * 100:.0f} to {hi * 100:.0f} cm.'))
+            for what, text in (('name', d['name']), ('opener', d['opener'])):
+                if len(text.encode('utf-8')) > MAX_OPENER_BYTES or any(ch in text for ch in '|\n\r\t'):
+                    msgs.append(('error', f'Door D{d["id"]}: the {what} has more than {MAX_OPENER_BYTES} bytes, '
+                                          'a line break or a "|".'))
         nverts = sum(len(p['via']) + 2 for p in self.paths)
         if nverts > MAX_VERTS:
             msgs.append(('error', f'{nverts} path vertices; the robot holds {MAX_VERTS}. Straighten some paths.'))
@@ -617,13 +743,17 @@ class Project:
         ids = {0: 0}
         for i, w in enumerate(self.waypoints, 1):
             ids[w['id']] = i                                  # dense node numbers 0..n
+        doors = self.used_doors()
         lines = ['# RoboFriend navigation map - written by nav_editor.py, do not edit by hand',
                  '# Frame: homebase. x = direction the robot faces on the homebase, y = to its left.',
                  '# Units: millimetres, headings in degrees counter-clockwise ("-" = no heading).',
                  '# NODE <id> <x> <y> <heading> <name>      id 0 = homebase',
                  '# EDGE <id> <from> <to> <n>  followed by n lines "V <x> <y>" (from and to included)',
                  '# GUIDE <x1> <y1> <x2> <y2> <nx> <ny>  wall face for the pose fix, unit normal into the room',
-                 f'NAV {NAV_FORMAT_VERSION}',
+                 *(['# DOOR <x1> <y1> <x2> <y2> <nx> <ny> <stop> <opener>|<name>|<room>|<room>  closed leaf, normal to the '
+                    'side it swings to; for the hub: opener, spoken name, rooms on the swing side and behind']
+                   if doors else []),
+                 f'NAV {NAV_FORMAT_DOORS if doors else NAV_FORMAT_VERSION}',
                  'MAPPOSE %.0f %.0f %.2f' % (h['x'] * 1000, h['y'] * 1000, h['th_deg'])]
         lines.append('NODE 0 0 0 0 home')
         for w in self.waypoints:
@@ -641,6 +771,14 @@ class Project:
             ny = -math.sin(t) * g['nx'] + math.cos(t) * g['ny']
             lines.append('GUIDE %.0f %.0f %.0f %.0f %.4f %.4f' % (*self.to_home(g['x1'], g['y1']),
                                                                  *self.to_home(g['x2'], g['y2']), nx, ny))
+        for d in doors:
+            nx = math.cos(t) * d['nx'] + math.sin(t) * d['ny']
+            ny = -math.sin(t) * d['nx'] + math.cos(t) * d['ny']
+            rooms = [_short(nav_map.room_at((d['x1'] + d['x2']) / 2 + k * d['nx'], (d['y1'] + d['y2']) / 2 + k * d['ny']))
+                     for k in (0.4, -0.45)]
+            lines.append('DOOR %.0f %.0f %.0f %.0f %.4f %.4f %.0f %s' % (
+                *self.to_home(d['x1'], d['y1']), *self.to_home(d['x2'], d['y2']), nx, ny, d['stop'] * 1000,
+                '|'.join([d['opener'], d['name']] + rooms)))
         written = []
         if with_grid:
             gfile = self.export_grid(nav_map, os.path.join(out_dir, 'grid.bin'), grid_res_m)
@@ -668,6 +806,12 @@ class Project:
             f.write(b'NAVG' + struct.pack('<HHHHI', 1, w, h, int(round(k * nav_map.res * 1000)), 0))
             f.write(bits.tobytes())
         return fn
+
+
+def _short(room, max_bytes=32):
+    """A room name for a line of nav.txt: one line, no "|", not too long."""
+    text = ' '.join((room or '').replace('|', ' ').split())
+    return text.encode('utf-8')[:max_bytes].decode('utf-8', 'ignore').strip()
 
 
 def _wrap_deg(a):

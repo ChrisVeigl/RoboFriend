@@ -10,3 +10,4 @@
 #define NAV_MAX_NAME_BYTES 15     // location names (UTF-8 bytes, without the terminating 0)
 #define NAV_MAX_ROUTE_PTS  1500   // breadcrumbs of one route (50 mm apart: 75 m)
 #define NAV_MAX_GUIDES     64     // guide surfaces (walls the position is corrected against while driving)
+#define NAV_MAX_DOORS      24     // doors (guide surfaces while they are closed; the robot waits in front of them)

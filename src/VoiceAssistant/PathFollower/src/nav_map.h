@@ -29,7 +29,8 @@
 #include <ctype.h>
 
 #include "nav_limits.h"
-#define NAV_FORMAT_VERSION 2      // version 1 (no guide surfaces) is read as well
+#define NAV_FORMAT_VERSION 3      // versions 1 (no guide surfaces) and 2 (no doors) are read as well
+#define NAV_DOOR_LEAF_MM   50.0f  // thickness of a door leaf
 static_assert(NAV_MAX_NODES <= 127 && NAV_MAX_EDGES <= 127, "node and edge ids are stored in (u)int8_t");
 static_assert(NAV_MAX_VERTS <= 65535, "vertex indices are uint16_t");
 
@@ -38,13 +39,17 @@ struct NavNode { char name[NAV_MAX_NAME_BYTES + 1]; float x, y, th; bool hasTh; 
 struct NavEdge { uint8_t a, b; uint16_t first, n; float len; };  // vertices verts[first .. first+n-1], a -> b
 // Guide surface: the visible face of a wall from (ax, ay) to (bx, by), unit normal (nx, ny) pointing into the room
 struct NavGuide { float ax, ay, bx, by, nx, ny; };                // mm, mm, mm, mm, unit
+// Door: the closed leaf from (ax, ay) to (bx, by), its face on the side the door swings to; unit normal (nx, ny)
+// to that side. stop = distance from the door at which the robot waits while the door is closed (0 = no own distance).
+struct NavDoor  { float ax, ay, bx, by, nx, ny, stop; };          // mm, mm, mm, mm, unit, mm
 
 struct NavGraph {
   NavNode  nodes[NAV_MAX_NODES];
   NavEdge  edges[NAV_MAX_EDGES];
   NavPt    verts[NAV_MAX_VERTS];
   NavGuide guides[NAV_MAX_GUIDES];
-  uint8_t  nNodes, nEdges, nGuides;
+  NavDoor  doors[NAV_MAX_DOORS];
+  uint8_t  nNodes, nEdges, nGuides, nDoors;
   uint8_t  version;                // of the file (NAV line)
   uint16_t nVerts;
   float    mapX, mapY, mapTh;      // homebase pose in the map frame (mm, mm, rad)
@@ -66,11 +71,34 @@ static inline bool navFail(NavGraph& g, const char* why) {
   return false;
 }
 
+// All faces the position can be corrected against: the guide surfaces, then both faces of every (closed) door
+static inline int navSurfaces(const NavGraph& g) { return g.nGuides + 2 * g.nDoors; }
+static inline bool navIsDoor(const NavGraph& g, int k) { return k >= g.nGuides; }
+static inline NavGuide navSurface(const NavGraph& g, int k) {
+  if (k < g.nGuides) return g.guides[k];
+  const NavDoor& d = g.doors[(k - g.nGuides) / 2];
+  if ((k - g.nGuides) % 2 == 0) return {d.ax, d.ay, d.bx, d.by, d.nx, d.ny};
+  const float t = NAV_DOOR_LEAF_MM;                        // the other face, one leaf behind
+  return {d.ax - t * d.nx, d.ay - t * d.ny, d.bx - t * d.nx, d.by - t * d.ny, -d.nx, -d.ny};
+}
+
+// Checks a face from (ax, ay) to (bx, by); on success (nx, ny) is the exact unit normal on the side it pointed to
+static const char* navFaceNormal(float ax, float ay, float bx, float by, float& nx, float& ny) {
+  float ux = bx - ax, uy = by - ay, L = sqrtf(ux * ux + uy * uy), nl = sqrtf(nx * nx + ny * ny);
+  if (!(L >= 100.0f)) return "guide_too_short";
+  ux /= L; uy /= L;
+  if (!(nl >= 0.5f && nl <= 1.5f) || fabsf(ux * nx + uy * ny) > 0.2f * nl) return "bad_guide_normal";
+  float px = -uy, py = ux;
+  if (px * nx + py * ny < 0) { px = -px; py = -py; }
+  nx = px; ny = py;
+  return nullptr;
+}
+
 // Feed nav.txt one line at a time (with or without the line end). Returns false on the first error.
 static bool navParseLine(NavGraph& g, const char* raw) {
   g.line++;
   if (g.error) return false;
-  char buf[96];
+  char buf[200];
   size_t n = strlen(raw);
   while (n && (raw[n - 1] == '\n' || raw[n - 1] == '\r' || raw[n - 1] == ' ')) n--;
   const char* t = raw;
@@ -146,13 +174,18 @@ static bool navParseLine(NavGraph& g, const char* raw) {
     if (g.version < 2) return navFail(g, "unknown_keyword");
     if (sscanf(s + 6, "%f %f %f %f %f %f", &ax, &ay, &bx, &by, &nx, &ny) != 6) return navFail(g, "bad_GUIDE");
     if (g.nGuides >= NAV_MAX_GUIDES) return navFail(g, "too_many_guides");
-    float ux = bx - ax, uy = by - ay, L = sqrtf(ux * ux + uy * uy), nl = sqrtf(nx * nx + ny * ny);
-    if (L < 100.0f) return navFail(g, "guide_too_short");
-    ux /= L; uy /= L;
-    if (nl < 0.5f || nl > 1.5f || fabsf(ux * nx + uy * ny) > 0.2f * nl) return navFail(g, "bad_guide_normal");
-    float px = -uy, py = ux;                               // exact normal, on the side the file gives
-    if (px * nx + py * ny < 0) { px = -px; py = -py; }
-    g.guides[g.nGuides++] = {ax, ay, bx, by, px, py};
+    if (const char* why = navFaceNormal(ax, ay, bx, by, nx, ny)) return navFail(g, why);
+    g.guides[g.nGuides++] = {ax, ay, bx, by, nx, ny};
+    return true;
+  }
+  if (!strncmp(s, "DOOR ", 5)) {                           // opener|name|room|room follow: only the hub needs them
+    float ax, ay, bx, by, nx, ny, stop;
+    if (g.version < 3) return navFail(g, "unknown_keyword");
+    if (sscanf(s + 5, "%f %f %f %f %f %f %f", &ax, &ay, &bx, &by, &nx, &ny, &stop) != 7) return navFail(g, "bad_DOOR");
+    if (g.nDoors >= NAV_MAX_DOORS) return navFail(g, "too_many_doors");
+    if (navFaceNormal(ax, ay, bx, by, nx, ny)) return navFail(g, "bad_door_geometry");
+    if (!(stop >= 0.0f && stop <= 2000.0f)) return navFail(g, "bad_door_stop");
+    g.doors[g.nDoors++] = {ax, ay, bx, by, nx, ny, stop};
     return true;
   }
   if (!strncmp(s, "GRID", 4)) { g.hasGrid = true; return true; }
@@ -368,6 +401,32 @@ static int navRouteFromPose(const NavGraph& g, float x, float y, int to, NavPt* 
   int n = navCrumbEnd(cr);
   if (n > 0) { if (lenOut) *lenOut = cr.total; if (startDist) *startDist = hypotf(c.x - x, c.y - y); }
   return n;
+}
+
+// First door the route leads through, from point idx on in direction dir (+1/-1), within `look` mm along the route.
+// Returns the door or -1; *dist = straight distance from (x, y) to the place where the route crosses the door.
+static int navDoorAhead(const NavGraph& g, const NavPt* route, int n, int idx, int dir, float x, float y,
+                        float look, NavPt* cross, float* dist) {
+  if (!g.nDoors) return -1;
+  const float side = 100.0f;                               // the route may pass this far beside the leaf's ends
+  float s = 0;
+  for (int i = idx; i >= 0 && i < n && i + dir >= 0 && i + dir < n && s <= look; i += dir) {
+    const NavPt& p = route[i]; const NavPt& q = route[i + dir];
+    for (int k = 0; k < g.nDoors; k++) {
+      const NavDoor& d = g.doors[k];
+      float a = d.nx * (p.x - d.ax) + d.ny * (p.y - d.ay), b = d.nx * (q.x - d.ax) + d.ny * (q.y - d.ay);
+      if ((a > 0) == (b > 0)) continue;                    // both points on the same side
+      float f = a / (a - b), cx = p.x + f * (q.x - p.x), cy = p.y + f * (q.y - p.y);
+      float lx = d.bx - d.ax, ly = d.by - d.ay, L = hypotf(lx, ly);
+      float t = ((cx - d.ax) * lx + (cy - d.ay) * ly) / L;
+      if (t < -side || t > L + side) continue;
+      if (cross) *cross = {cx, cy};
+      if (dist) *dist = hypotf(cx - x, cy - y);
+      return k;
+    }
+    s += hypotf(q.x - p.x, q.y - p.y);
+  }
+  return -1;
 }
 
 // ---- optional coarse grid (grid.bin) -----------------------------------------------------------------

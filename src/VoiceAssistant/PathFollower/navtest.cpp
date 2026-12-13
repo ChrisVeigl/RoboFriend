@@ -120,13 +120,17 @@ static void syntheticTests() {
     CHECK(hypotf(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) <= 51.01f, "from pose: spacing at %d", i);
 
   const char* bad[] = {
-      "NAV 3\nNODE 0 0 0 0 home\nEND\n",                                    // version
+      "NAV 4\nNODE 0 0 0 0 home\nEND\n",                                    // version
       "NAV 1\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 0 1\nEND\n",              // GUIDE in version 1
       "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 0\nEND\n",                // GUIDE: a number missing
       "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 50 0 0 1\nEND\n",                // GUIDE: too short
       "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 1 0\nEND\n",              // GUIDE: normal along the wall
       "NAV 2\nNODE 0 0 0 0 home\nGUIDE 0 0 1000 0 0 3\nEND\n",              // GUIDE: normal not a unit vector
       "NODE 0 0 0 0 home\n",                                                  // no header
+      "NAV 2\nNODE 0 0 0 0 home\nDOOR 0 0 900 0 0 1 1200\nEND\n",            // DOOR in version 2
+      "NAV 3\nNODE 0 0 0 0 home\nDOOR 0 0 900 0 0 1\nEND\n",                 // DOOR: no stop distance
+      "NAV 3\nNODE 0 0 0 0 home\nDOOR 0 0 900 0 1 0 1200\nEND\n",            // DOOR: normal along the leaf
+      "NAV 3\nNODE 0 0 0 0 home\nDOOR 0 0 900 0 0 1 9000\nEND\n",            // DOOR: stop distance too large
       "NAV 1\nNODE 0 0 0 0 home\nNODE 2 1 1 - A\nEND\n",                     // id gap
       "NAV 1\nNODE 0 0 0 0 home\nNODE 1 1 1 - A\nEDGE 0 0 1 3\nV 0 0\nV 1 1\nEND\n",   // missing vertex
       "NAV 1\nNODE 0 0 0 0 home\nEDGE 0 0 5 2\nV 0 0\nV 1 1\nEND\n",         // unknown node
@@ -140,11 +144,28 @@ static void syntheticTests() {
         g.nGuides == 2 && g.version == 2, "two guides read");
   CHECK(fabsf(g.guides[0].nx) < 1e-6f && fabsf(g.guides[0].ny + 1) < 1e-6f && fabsf(g.guides[1].nx + 1) < 1e-6f,
         "guide normals are made exact, on the side the file gives");
+  {
+    CHECK(parseText(g, "NAV 3\nNODE 0 0 0 0 home\nGUIDE 0 1000 3000 1000 0 -1\nDOOR 2000 -400 2000 500 -1 0 1200 front_door|a rather long name here|The first room's name|The second room's name\nEND\n") &&
+          g.nDoors == 1 && g.nGuides == 1 && navSurfaces(g) == 3, "a door is read, with the names for the hub behind it");
+    NavGuide f1 = navSurface(g, 1), f2 = navSurface(g, 2);
+    CHECK(!navIsDoor(g, 0) && navIsDoor(g, 1) && f1.ax == 2000 && f1.nx == -1 && f2.ax == 2050 && f2.nx == 1, "both faces of the door");
+    NavPt way[41]; for (int i = 0; i < 41; i++) way[i] = {i * 100.0f, 50.0f};
+    NavPt c; float d = 0;
+    CHECK(navDoorAhead(g, way, 41, 5, 1, 480, 60, 3000, &c, &d) == 0 && fabsf(c.x - 2000) < 1 && fabsf(d - 1520) < 2, "the door ahead on the route");
+    CHECK(navDoorAhead(g, way, 41, 5, 1, 500, 50, 1000, &c, &d) < 0, "a door farther away than asked for is not found");
+    CHECK(navDoorAhead(g, way, 41, 21, 1, 2100, 50, 3000, &c, &d) < 0 && navDoorAhead(g, way, 41, 21, -1, 2100, 50, 3000, &c, &d) == 0,
+          "a door behind the robot only counts on the way back");
+    for (auto& p : way) p.y = 900;
+    CHECK(navDoorAhead(g, way, 41, 0, 1, 0, 900, 5000, &c, &d) < 0, "a route past the door does not lead through it");
+  }
   CHECK(parseText(g, "NAV 1\nNODE 0 0 0 0 home\nEND\n") && g.nGuides == 0 && g.version == 1, "version 1 is still read");
   {
     std::string t = "NAV 2\nNODE 0 0 0 0 home\n";
     for (int i = 0; i <= NAV_MAX_GUIDES; i++) t += "GUIDE 0 " + std::to_string(i * 100) + " 1000 " + std::to_string(i * 100) + " 0 1\n";
     CHECK(!parseText(g, (t + "END\n").c_str()), "more than NAV_MAX_GUIDES guides refused");
+    t = "NAV 3\nNODE 0 0 0 0 home\n";
+    for (int i = 0; i <= NAV_MAX_DOORS; i++) t += "DOOR 0 " + std::to_string(i * 100) + " 1000 " + std::to_string(i * 100) + " 0 1 1200\n";
+    CHECK(!parseText(g, (t + "END\n").c_str()), "more than NAV_MAX_DOORS doors refused");
   }
   // disconnected node
   CHECK(parseText(g, "NAV 1\nNODE 0 0 0 0 home\nNODE 1 500 0 - Island\nEND\n"), "island file");

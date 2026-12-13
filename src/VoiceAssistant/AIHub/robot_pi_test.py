@@ -347,6 +347,11 @@ def main():
     time.sleep(0.3)
     check(fake.posted().count("/sound/play/data/random/horn.wav") == 1, "an edge is not an obstacle: no horn")
 
+    link.add({"event": "waiting", "reason": "door", "door": 0, "tof_mm": 1200})
+    assistant.tick()
+    time.sleep(0.3)
+    check(fake.posted().count("/sound/play/data/random/horn.wav") == 1, "a closed door: no horn (the robot asks for help)")
+
     brain.tone = "neutral"
     brain.notes.clear()
     fake.camera_pos = 100

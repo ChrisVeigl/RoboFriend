@@ -24,6 +24,7 @@ import tempfile
 import numpy as np
 
 import guide_replay as gr
+import nav_model as nm
 import scan_overlay as so
 
 fails = 0
@@ -287,6 +288,16 @@ def unit_tests():
     q, _ = gr.solve([((on - robot) @ R.T + robot, n0, d0)], robot)
     check(abs(q[2] + ang) < math.radians(0.2), 'a wall turned by 2 degrees: heading corrected by -2 degrees')
 
+    # a door 1.5 m ahead (x = 1.5), seen 10 cm too near and ajar by 2 degrees: position corrected, heading not
+    g = gr.Guides(nm.door_faces([dict(id=0, use=True, x1=1.5, y1=-0.45, x2=1.5, y2=0.45, nx=-1.0, ny=0.0, stop=1.2, opener='', name='')]))
+    t = np.linspace(-0.45, 0.45, 20)
+    leaf = lambda deg: np.column_stack([1.4 - (t + 0.45) * math.sin(math.radians(deg)), -0.45 + (t + 0.45) * math.cos(math.radians(deg))])
+    robot = np.zeros(2)
+    k = gr.match_line(leaf(2), g, robot)
+    check(k == 0 and gr.match_line(leaf(5), g, robot) == 'no_guide', 'a door matches when ajar by 2 degrees, not by 5')
+    q, _ = gr.solve([(gr.door_points(leaf(2), g.n[0], g.d[0], g.u[0], robot), g.n[0], g.d[0])], robot)
+    check(abs(q[0] - 0.1) < 0.03 and abs(q[2]) < math.radians(0.1), 'a door corrects the distance to it, not the heading')
+
 
 def main():
     keep = '--keep' in sys.argv
@@ -297,6 +308,11 @@ def main():
     items = gr.suggest()
     check(sum(g['use'] for g in items) >= 20 and all(g['kind'] == 'wall' for g in items if g['use']),
           f'{sum(g["use"] for g in items)} wall faces are suggested as guides')
+    size = [math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1']) for g in items]
+    short = [L for g, L in zip(items, size) if g['use'] and L < 1.0]
+    check(len(short) >= 5 and min(size) >= gr.LINE_MIN_LEN_M - 0.01
+          and all(L > 0.99 for g, L in zip(items, size) if g['kind'] == 'furniture'),
+          f'{len(short)} of them are short wall sections (0.4 to 1 m); no short furniture faces')
     res = ov.res
     bad = 0
     for g in items:

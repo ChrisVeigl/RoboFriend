@@ -22,7 +22,7 @@ import time
 from . import settings as S
 from .robot_skill import TARGET as ROBOT_TARGET
 from .text_utils import contains_phrase, matches_pattern
-from .remote_audio import resample
+from .remote_audio import EVERYWHERE, resample
 
 
 # Placeholder names the model sometimes uses for an unknown speaker: never
@@ -57,6 +57,8 @@ class Assistant:
         self._obstacle_seq = robot.last_event_seq() if robot is not None else -1
         self._horn_time = 0.0
         brain.robot_skill = robot_skill
+        if robot_skill is not None and skills is not None:
+            robot_skill.start_doors(self._open_door)
         self.mute = mute
         self.local_playback = local_playback
 
@@ -343,6 +345,9 @@ class Assistant:
                 self.end_conversation("pause")
 
     def shutdown(self):
+
+        if self.robot_skill is not None:
+            self.robot_skill.close()
         if self.lock.acquire(timeout=30):
             try:
                 self.end_conversation("exit")
@@ -439,8 +444,26 @@ class Assistant:
         elif mood == "grumpy" and tone == "rude":
             self.pi.play_event("grumpy")
 
+    def _open_door(self, opener):
+        """
+        The robot waits in front of a door with an opener (robot_skill.py, from
+        its own thread): the command "open" of this device in skills.yaml. It is
+        part of a drive the robot agreed to, so its mood does not matter here.
+        """
+
+        if not self.skills_enabled:
+            return False
+
+        result = self.skills.execute(opener, "open")
+        self.emit("action", text=f"Door opener {opener}: " + ("OK" if result.ok else result.detail))
+
+        return result.ok
+
     def _obstacle_horn(self):
-        """Horn when the PathFollower stops in front of an obstacle (its events)."""
+        """
+        Horn when the PathFollower stops in front of an obstacle (its events).
+        Not at a closed door: there it asks for help (robot_skill.py).
+        """
 
         if self.robot is None:
             return
@@ -454,7 +477,7 @@ class Assistant:
             if data is None:
                 continue
             event = str(data.get("event", ""))
-            if (event == "waiting" or event.endswith("_blocked")) and data.get("reason") != "cliff" \
+            if (event == "waiting" or event.endswith("_blocked")) and data.get("reason") not in ("cliff", "door") \
                     and time.monotonic() - self._horn_time > S.ROBOT_PI_OBSTACLE_SOUND_SECONDS:
                 self._horn_time = time.monotonic()
                 self.pi.play_event("obstacle")
@@ -513,6 +536,8 @@ class Assistant:
             self.end_conversation("pause")
 
         self.last_activity = time.time()
+        if self.robot_skill is not None:
+            self.robot_skill.lang = lang                # for what it says by itself
         self.emit("user", text=text, lang=lang, source=source, speaker=self.speaker)
 
         # ---- camera tilt ("look up", "look down") --------------------
@@ -674,7 +699,8 @@ class Assistant:
 
     def speak(self, text, lang, reply_to=None):
         """
-        reply_to: the remote device that asked (None = local input).
+        reply_to: the remote device that asked (None = local input), or
+        EVERYWHERE (all remote devices and the local speakers).
         The reply goes to that device, to all remote listeners, and to the
         local speakers as configured (REMOTE_LOCAL_PLAYBACK, --mute).
         """
@@ -688,7 +714,7 @@ class Assistant:
         local = not self.mute and (
             self.remote is None
             or self.local_playback == "always"
-            or (self.local_playback == "local_input" and reply_to is None))
+            or (self.local_playback == "local_input" and reply_to in (None, EVERYWHERE)))
 
         if not targets and not local:
             return

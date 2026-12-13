@@ -1,4 +1,4 @@
-# Indoor Navigation Robot (ESP32) v0.7.0
+# Indoor Navigation Robot (ESP32) v0.8.0
 
 A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its position while it drives against walls marked in the floor plan ("guide walls") that the ToF sensor sees.
 
@@ -58,7 +58,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 - **Replay** uses pure-pursuit path following. A mark that lies behind the robot is reached by turning around and following the route in reverse.
 - **Heading.** The gyro rate about the vertical is integrated. The vertical comes from the accelerometer, so the MPU6050 may be mounted in any position. While the robot stands still (no encoder ticks, no drive command, for 0.5 s) the heading is held and the gyro bias is re-estimated, so it does not drift on the homebase.
 - **ToF floor model.** At boot, RANSAC fits a plane through the 8x8 range points. That gives sensor height and tilt, so every zone can be turned into a point in the robot frame (forward, left, height above floor). It also decides which row order the sensor uses.
-- **Obstacles:** points between 30 mm and 400 mm above the floor inside the robot corridor. Stop and wait, resume when clear.
+- **Obstacles:** points between 30 mm and 400 mm above the floor inside the robot corridor. Stop and wait, resume when clear. In front of a closed door of the map the robot already waits 120 cm away; see "Doors".
 - **Drop-offs:** a floor ray that lands more than 45 mm below floor level, or returns no echo where the floor was seen at start-up, is a drop-off. The robot stops while the last visible floor point is still at least 200 mm away.
 - **Position correction:** while driving, straight walls in the sensor data are matched to the guide walls of the map and correct the pose; see "Guide walls".
 
@@ -324,6 +324,21 @@ Dead reckoning drifts (roughly 1-3 % of the distance, plus a heading error that 
 
 **What to watch on the robot.** Drive along a corridor with `guide` before and after: `fixes` should grow, `ambiguous` and `bad_fit` stay small. Many `no_surface` lines near a guide wall mean the wall is not where the plan says (or the homebase is off): check it with a sensor recording (navigation editor, *Recordings*). If the robot jumps sideways near a wall, switch that guide wall off.
 
+### Doors
+
+Doors are normally closed, and then they are good guide surfaces: a door straight ahead corrects the position **along** the way, which walls beside the robot cannot do. They come from the floor plan (`DOOR` lines in `nav.txt`, needs firmware v0.8), and the robot treats them differently from walls:
+
+- **Closed:** both faces are used like guide walls, but because a door may be **ajar**, they correct only the position, never the heading, and the limits are tighter: at most 3° off and 30 cm away, also after a long stretch without a correction. A door that is ajar by 5° or more is ignored; below about 3° it shifts the position by 2 to 3 cm at most. After a correction by a door alone, the allowed distance to the walls stays as wide as it was: a door ahead does not tell how far the robot is off to the side.
+- **Open:** nothing is seen at its place, so nothing is corrected, and the robot drives through. A door is never an obstacle for the planning of paths.
+- **Waiting.** When the route leads through a door and something is measured there, the robot stops at the door's **stop distance** (default 120 cm, measured from the sensor) instead of the normal obstacle distance, and reports `{"event":"waiting","reason":"door","door":<number>}`. That keeps it out of the way of a door that swings towards it. It goes on by itself when the way is clear. The measured distance decides, so the stop also works when the position is off along the way; if the robot believes it is nearer to the door than it is, it stops up to 10 cm later at an error of 25 cm. From about 40 cm on the normal obstacle distance may be all that is left.
+- If a route turns towards a door from less than the stop distance (a location right beside it), the robot waits where it is when it faces the door.
+- **Glass doors** are not seen by the sensor: neither as a guide nor as an obstacle. Switch them off in the editor and do not let the robot drive towards them while they are closed.
+- The sensor looks forward only. The robot does not notice a door that closes **on it from the side** while it drives through.
+
+**Asking for help.** When the robot waits in front of a closed door, the AI hub asks somebody to open it, by speech (`../AIHub/Readme.md`, "Closed doors"). The robot uses the *Spoken name* of the door set in the editor, else the name of the room behind it.
+
+The name of a **door opener** can be stored with a door (a device in the hub's `skills.yaml`). When the robot waits in front of this door, the hub sends it the command `open`, and again while the robot drives through (`../AIHub/Readme.md`, "Doors with an opener").
+
 ## Marking the guide walls
 
 Everything happens in the **navigation editor**; no command-line options are needed:
@@ -337,7 +352,7 @@ python3 nav_editor.py
 
 1. **After changing the floor plan in Inkscape**, just start the editor (or switch back to it, if it is open). It sees that `floorplan.svg` has changed and offers to make the map again (`generate_map.py`, about 10 seconds; also *File, Make the map again from floorplan.svg*). Then it suggests the guide walls again and **keeps your choices**: a face that is still in the plan (even moved by a few centimetres) stays on or off as you set it, guide walls you drew yourself are kept, new faces are marked *NEW* in the list and in violet on the map, and the status line says how many faces are new or gone. On the very first start it makes the suggestion from scratch.
 
-2. **Look at the suggestion.** On the map (toolbar button *Guide walls*), **teal** lines are switched on, with an arrow to the room side and their number; **orange dashed** lines are switched off (faces of furniture); **grey dashed** lines are walls hidden behind drawn furniture. Zoom in to see the arrows and numbers of the switched-off ones too. Every straight wall face of at least 1 m that faces a drivable room is suggested and switched on. The list *Guide walls* on the right shows the switched-on ones first, with their length and room; clicking an entry shows it on the map. *View, Guide walls: also the switched-off ones* hides the orange and grey ones.
+2. **Look at the suggestion.** On the map (toolbar button *Guide walls*), **teal** lines are switched on, with an arrow to the room side and their number; **orange dashed** lines are switched off (faces of furniture); **grey dashed** lines are walls hidden behind drawn furniture. Zoom in to see the arrows and numbers of the switched-off ones too. Every straight wall face of at least 0.4 m that faces a drivable room is suggested and switched on, also the short sections beside doors. The list *Guide walls* on the right shows the switched-on ones first, with their length and room; clicking an entry shows it on the map. *View, Guide walls: also the switched-off ones* hides the orange and grey ones.
 
 3. **Switch guide walls on or off**: double-click the line on the map or the entry in the list, press Space, or right-click it. Undo (Ctrl+Z) works.
    - Switch **off** walls that are glass or have glass parts at 10 to 60 cm, walls with radiators, shelves, boxes or pictures standing out, walls that are usually hidden behind things not in the plan (sofas, plants, stacked chairs), and walls the plan does not show where they really are.
@@ -345,14 +360,16 @@ python3 nav_editor.py
    - Two guide walls closer than 10 cm side by side (both faces of a thin wall, a plinth just in front of a wall) make a line ambiguous; keep one.
    - At most 64 can be switched on (`NAV_MAX_GUIDES`, `src/nav_limits.h`); the counter under the list and the *Check* box show how many are.
 
-4. **Draw a guide wall yourself** where the plan has none (a plinth under a worktop, a cabinet that is not drawn as one face): tool *Draw guide wall* (G), zoom in, press on one end of the **visible face** (the face the robot sees at 10 to 60 cm, for a kitchen run the plinth, not the worktop edge) and drag to the other end. The arrow points to the side with more drivable floor; if it points into the wall, right-click the line and choose *Flip the room side*. Make it at least 0.5 m long; the robot needs 0.4 m of it in view. Drawn guide walls can be deleted (Del); suggested ones can only be switched off, because the next suggestion would bring them back.
+   **Doors** (brown, `D0`, `D1`, ... at the top of the list) are found in the plan by their swing arc and are switched on. Switch them on or off like walls; switch off glass doors and doors that always stand open. Right-click a door for its *Stop distance*, *Spoken name* (used when the robot asks somebody to open it) and *Door opener*. The selected door shows dashed lines where the robot waits on both sides. These settings are kept when the floor plan changes. Doors the plan does not show with an arc and an open leaf (sliding doors) are not found; add the two shapes to the plan.
+
+4. **Draw a guide wall yourself** where the plan has none (a plinth under a worktop, a cabinet that is not drawn as one face): tool *Draw guide wall* (G), zoom in, press on one end of the **visible face** (the face the robot sees at 10 to 60 cm, for a kitchen run the plinth, not the worktop edge) and drag to the other end. The arrow points to the side with more drivable floor; if it points into the wall, right-click the line and choose *Flip the room side*. Make it at least 0.5 m long; the robot needs 0.4 m of it in view. To **move the ends** of any guide wall, click it and drag one of its round end points. Near the wall's own line the end slides along it; farther away it moves freely. A suggested wall moved this way is kept when the floor plan changes, like a drawn one; if you delete it, the next suggestion brings the original back. Drawn guide walls can be deleted (Del); suggested ones can only be switched off, because the next suggestion would bring them back.
 
 5. **Check with real drives (recommended).** Record a few drives along corridors and walls (Robot tab, *Service*, *Start recording*); the hub saves them in `floorplan/recordings/`.
    - The toolbar button *Recordings* lays what the sensor saw over the plan: red = seen at wall height, orange = low objects, magenta = something the plan does not show, blue = the sensor looked through something drawn, grey = the way of the robot. A guide wall should have a red line right on it. Red lines beside a wall mean the plan (or the homebase) is off there.
    - *Test with recordings* (under the list) replays the recordings with the guide walls switched on now, as the robot would. The map then shows the measured way (grey dashed), the corrected way (black) and the sensor points matched to a guide wall (cyan); a message lists per recording how often the position was corrected, the longest stretch without a guide wall, and how far the wall points lie from the guide walls without and with the correction (no ground truth needed: a better position puts the walls where they are drawn). Switch off a guide wall that pulls the track away from where the robot really drove; switch on more walls, or draw some, where the stretches without a guide wall are long. *View, Clear the test result* removes it.
    - Only recordings made with the map that is on the robot now are used: if the homebase was moved since, they no longer fit. *View, Recordings: also those made with another map* takes them anyway.
 
-6. **Export and upload.** *Export for robot* (Ctrl+E) saves the guide walls and writes `nav.txt` with one `GUIDE` line per switched-on guide wall, converted to the homebase frame; the export message says how many. Then *Upload map to robot* in the Robot tab (page *Drive*); the robot reports `Map loaded: ... guide walls`.
+6. **Export and upload.** *Export for robot* (Ctrl+E) saves the guide walls and writes `nav.txt` with one `GUIDE` line per switched-on guide wall and one `DOOR` line per door, converted to the homebase frame; the export message says how many. Then *Upload map to robot* in the Robot tab (page *Drive*); the robot reports `Map loaded: ... guide walls`.
 
 After a change of the guide walls, export and upload again. Moving or renaming locations does not affect them.
 

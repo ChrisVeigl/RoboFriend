@@ -26,9 +26,11 @@ DEFAULT_PROJECT = os.path.join(HERE, 'nav_project.json')
 DEFAULT_EXPORT = os.path.join(HERE, 'nav')
 
 TOOLS = [('select', 'Select / edit', 's'), ('home', 'Set homebase', 'h'), ('waypoint', 'Add location', 'w'),
-         ('draw', 'Draw path', 'd'), ('auto', 'Auto path', 'a'), ('guide', 'Draw guide wall', 'g')]
+         ('draw', 'Draw path', 'd'), ('auto', 'Auto path', 'a'), ('guide', 'Draw guide wall', 'g'),
+         ('measure', 'Measure', 'm')]
 HELP = {
     'select': 'Drag locations or path points. Double-click a path to add a point. Right-click for more. '
+              'Click a guide wall, then drag its round end points to move them. Right-click a door for its settings. '
               'Drag empty space to pan, wheel to zoom.',
     'home': 'Press where the homebase is and drag in the direction the robot faces.',
     'waypoint': 'Press at the location, optionally drag to give a heading, then type a caption. '
@@ -38,13 +40,19 @@ HELP = {
     'auto': 'Click a start location, then an end location: the path is planned on the drivable area. '
             'Dragging a location or clicking a path switches to Select.',
     'guide': 'Zoom in, press on one end of a straight, fixed face (wall, built-in cabinet) and drag along it to the '
-             'other end. The arrow shows the room side; right-click the guide wall to flip it.',
+             'other end. The arrow shows the room side; right-click the guide wall to flip it. Click a guide wall to select '
+             'it and drag its round end points to move them (Shift: draw a new one from there).',
+    'measure': 'Click, or press Space, to set the origin at the mouse pointer: the distance from there is shown while '
+               'you move the mouse. Esc or a right-click ends measuring.',
 }
 SNAP_PX = 14
+FIT_MARGIN_PX = 24           # room around the building, for the metre scale at the edges
 COL = dict(path='#1565c0', path_sel='#ff6f00', bad='#e53935', node='#6a1b9a', home='#ef6c00',
            route='#00c853', text='#1a237e', guide_on='#00897b', guide_off='#f57c00', guide_blocked='#9e9e9e',
-           guide_new='#d500f9', test_raw='#757575', test_corr='#212121', test_match='#00e5ff')
-MIN_GUIDE_DRAW_M = 0.3       # shorter faces give too few sensor points
+           guide_new='#d500f9', door='#6d4c41', door_off='#a1887f', measure='#c2185b', test_raw='#757575', test_corr='#212121', test_match='#00e5ff')
+MIN_GUIDE_DRAW_M = 0.4       # the robot uses no shorter lines (GF_LINE_MIN_LEN_MM in src/guide_fix.h)
+GUIDE_END_PX = 10            # this near to an end point of the selected guide wall: drag it
+GUIDE_ALONG_PX = 8           # an end point dragged this near to the wall's line stays on it
 
 
 class Editor:
@@ -74,6 +82,7 @@ class Editor:
         self.rec_img = None          # (RGBA picture of the recordings on the map grid, files it was made of)
         self.test = None             # result of "Test with recordings": dict(results, stats, skipped)
         self.guides_dirty = False
+        self.new_doors = set()
         self.new_guides = set()      # ids of guide walls that came with the last change of the floor plan
         try:
             self.guides = nm.GuideSet.load()
@@ -86,9 +95,11 @@ class Editor:
         self.pending = None          # path being drawn: dict(a=node, via=[...])
         self.auto_start = None
         self.route_pts = None
-        self.cursor = None
+        self.cursor = None           # mouse position on the map (m)
+        self.origin = None           # where the distance to the mouse is measured from (m), None = off
         self._bg_cache = {}
         self._redraw_job = None
+        self._fitted = True          # the map follows the window size, until the user zooms or pans
         self.proj.guide_set = self.guides
         self._build_ui()
         self.root.update_idletasks()
@@ -189,7 +200,7 @@ class Editor:
         ttk.Button(bf, text='Straighten', command=self.straighten_path).pack(side='left')
         ttk.Button(bf, text='Delete', command=self.delete_selected).pack(side='left')
 
-        lf = ttk.LabelFrame(side, text='Guide walls (position fix while driving)', padding=4)
+        lf = ttk.LabelFrame(side, text='Guide walls and doors (position fix while driving)', padding=4)
         lf.pack(fill='both', expand=True)
         self.guide_list = tk.Listbox(lf, height=6, exportselection=False)
         self.guide_list.pack(fill='both', expand=True)
@@ -224,11 +235,14 @@ class Editor:
         self.check_text.tag_config('warn', foreground='#e65100')
         self.check_text.tag_config('ok', foreground='#2e7d32')
 
-        self.status = ttk.Label(r, text='', anchor='w', padding=(6, 2), relief='sunken')
-        self.status.pack(fill='x', side='bottom')
+        sf = ttk.Frame(r); sf.pack(fill='x', side='bottom')
+        self.measure_info = ttk.Label(sf, text='', anchor='e', padding=(6, 2), relief='sunken', foreground=COL['measure'])
+        self.measure_info.pack(side='right')                  # first: it keeps its room beside a long status text
+        self.status = ttk.Label(sf, text='', anchor='w', padding=(6, 2), relief='sunken')
+        self.status.pack(side='left', fill='x', expand=True)
 
         c = self.canvas
-        c.bind('<Configure>', lambda e: self.redraw())
+        c.bind('<Configure>', self.on_resize)
         c.bind('<ButtonPress-1>', self.on_press)
         c.bind('<B1-Motion>', self.on_drag)
         c.bind('<ButtonRelease-1>', self.on_release)
@@ -247,7 +261,7 @@ class Editor:
             r.bind(seq, lambda e, f=fn: (None if self._typing(e) else f()))
         for key, _, sc in TOOLS:
             r.bind(sc, lambda e, k=key: (None if self._typing(e) else self.set_tool(k)))
-        r.bind('<space>', lambda e: None if self._typing(e) or e.widget is self.guide_list else self.toggle_guide())
+        r.bind('<space>', lambda e: None if self._typing(e) or e.widget is self.guide_list else self.on_space())
         r.bind('<FocusIn>', self.on_focus)
         r.bind('0', lambda e: None if self._typing(e) else self.fit())
         r.bind('+', lambda e: None if self._typing(e) else self.zoom_at(*self._center(), 1.25))
@@ -262,12 +276,31 @@ class Editor:
         return self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2
 
     # ================================================================= view ========================
+    def on_resize(self, e):
+        if self._fitted:                                      # also the first real size of the window after the start
+            self.fit()
+        else:
+            self.redraw()
+
+    def used_area(self):
+        """(x0, y0, x1, y1) in m: the building and everything placed on the map, without the empty margins."""
+        rows, cols = (self.map.occupancy == 0).nonzero()      # walls and furniture
+        if len(rows):
+            pts = [self.map.xy(cols.min(), rows.max()), self.map.xy(cols.max(), rows.min())]
+        else:
+            pts = [(0.0, 0.0), (self.map.W * self.map.res, self.map.H * self.map.res)]
+        pts += [(n['x'], n['y']) for n in self.proj.nodes()]
+        pts += [v for p in self.proj.paths for v in p['via']]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        return min(xs), min(ys), max(xs), max(ys)
+
     def fit(self):
         W = max(100, self.canvas.winfo_width()); H = max(100, self.canvas.winfo_height())
-        mw, mh = self.map.W * self.map.res, self.map.H * self.map.res
-        self.s = min(W / mw, H / mh) * 0.97
-        self.vx = mw / 2 - W / 2 / self.s
-        self.vy = mh / 2 + H / 2 / self.s
+        x0, y0, x1, y1 = self.used_area()
+        self.s = max(1.0, min((W - 2 * FIT_MARGIN_PX) / (x1 - x0), (H - 2 * FIT_MARGIN_PX) / (y1 - y0)))
+        self.vx = (x0 + x1) / 2 - W / 2 / self.s
+        self.vy = (y0 + y1) / 2 + H / 2 / self.s
+        self._fitted = True
         self.redraw()
 
     def w2s(self, x, y):
@@ -278,6 +311,7 @@ class Editor:
 
     def zoom_at(self, X, Y, f):
         x, y = self.s2w(X, Y)
+        self._fitted = False
         self.s = min(800.0, max(5.0, self.s * f))
         self.vx = x - X / self.s; self.vy = y + Y / self.s
         self.redraw()
@@ -287,6 +321,7 @@ class Editor:
 
     def pan_move(self, e):
         x0, y0, vx, vy = self._pan
+        self._fitted = False
         self.vx = vx - (e.x - x0) / self.s; self.vy = vy + (e.y - y0) / self.s
         self.redraw(fast=True)
 
@@ -354,6 +389,7 @@ class Editor:
         if self.show_grid.get():
             self.draw_grid()
         self.draw_guides()
+        self.draw_doors()
         self.draw_test()
         self.draw_paths()
         if self.route_pts:
@@ -361,6 +397,7 @@ class Editor:
                           capstyle='round', joinstyle='round', stipple='gray50')
         self.draw_nodes()
         self.draw_pending()
+        self.draw_measure()
 
     def draw_grid(self):
         c = self.canvas; W, H = c.winfo_width(), c.winfo_height()
@@ -465,6 +502,95 @@ class Editor:
             if d.get('q'):
                 c.create_line(sx, sy, *self.w2s(*d['q']), fill=col, width=3, arrow='last')
 
+    # ================================================================= measuring ===================
+    def drawn_lengths(self):
+        """Lengths (m) of the line being drawn: (the part at the mouse, all of it), or None."""
+        if self.pending:
+            pts = [self.node_xy(self.pending['a'])] + self.pending['via'] + ([self.cursor] if self.cursor else [])
+            return (math.dist(pts[-2], pts[-1]) if len(pts) > 1 else 0.0), nm.polyline_length(pts)
+        d = self.drag
+        if d and d['kind'] == 'guide_new' and d.get('q'):
+            L = math.dist(d['p'], d['q'])
+            return L, L
+        return None
+
+    def selected_length(self):
+        """The length of the selected guide wall or path as text, or None."""
+        g = self.selected_door()
+        if g:
+            return f'door D{g["id"]}: {_cm(math.hypot(g["x2"] - g["x1"], g["y2"] - g["y1"]))}'
+        g = self.selected_guide()
+        if g:
+            return f'guide wall {g["id"]}: {_cm(math.hypot(g["x2"] - g["x1"], g["y2"] - g["y1"]))}'
+        if self.sel and self.sel[0] in ('path', 'vertex'):
+            p = self.get_path(self.sel[1])
+            if p:
+                pts = self.proj.path_points(p)
+                text = f'path {p["id"]}: {_cm(nm.polyline_length(pts))}'
+                if self.sel[0] == 'vertex' and self.sel[2] + 2 < len(pts):
+                    i = self.sel[2] + 1                        # its place in pts (0 = the first location)
+                    text += f' (beside the point: {_cm(math.dist(pts[i - 1], pts[i]))}, {_cm(math.dist(pts[i], pts[i + 1]))})'
+                return text
+        return None
+
+    def draw_measure(self):
+        """The measuring field of the status bar, and the lengths beside the mouse pointer."""
+        c = self.canvas
+        c.delete('measure')
+        field, tip = [], []
+        drawn = self.drawn_lengths()
+        if drawn:
+            tip.append(_cm(drawn[0]))
+            field.append(f'line: {_cm(drawn[0])}' + (f', path so far: {_cm(drawn[1])}' if self.pending else ''))
+        else:
+            field.append(self.selected_length())
+            g = self.selected_guide()
+            if g and self.drag and self.drag['kind'] == 'guide_end' and self.drag['moved']:
+                tip.append(_cm(math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1'])))
+        if self.origin:
+            ox, oy = self.w2s(*self.origin)
+            if self.cursor:
+                L = math.dist(self.origin, self.cursor)
+                dx, dy = ((b - a) * 100 for a, b in zip(self.origin, self.cursor))
+                field.append(f'from the origin: {_cm(L)} (x {dx:+.0f}, y {dy:+.0f})')
+                tip.append(('from the origin: ' if drawn else '') + _cm(L))
+                c.create_line(ox, oy, *self.w2s(*self.cursor), fill=COL['measure'], width=2, dash=(6, 3), tags='measure')
+            for a, b in (((ox - 9, oy), (ox + 9, oy)), ((ox, oy - 9), (ox, oy + 9))):
+                c.create_line(*a, *b, fill=COL['measure'], width=3, tags='measure')
+        if tip and self.cursor:
+            X, Y = self.w2s(*self.cursor)
+            right, low = X < c.winfo_width() - 190, Y > 50      # stay inside the map
+            t = c.create_text(X + (16 if right else -16), Y + (-12 if low else 16), text='\n'.join(tip),
+                              anchor=('s' if low else 'n') + ('w' if right else 'e'), fill=COL['measure'],
+                              font=('TkDefaultFont', 11, 'bold'), tags='measure')
+            x0, y0, x1, y1 = c.bbox(t)
+            c.create_rectangle(x0 - 4, y0 - 2, x1 + 4, y1 + 2, fill='white', outline=COL['measure'], tags='measure')
+            c.tag_raise(t)
+        self.measure_info.config(text='   |   '.join(f for f in field if f))
+
+    def set_origin(self):
+        """Starts measuring at the mouse pointer."""
+        if self.cursor is None:
+            self.set_status('Move the mouse onto the map first, then press Space to measure from there.'); return
+        self.origin = self.cursor
+        self.draw_measure()
+
+    def end_measuring(self):
+        """Esc or a right-click: removes the origin and leaves the Measure tool. False if not measuring."""
+        if self.origin is None and self.tool.get() != 'measure':
+            return False
+        self.origin = None
+        if self.tool.get() == 'measure':
+            self.set_tool('select')
+        self.set_status('Measuring ended.'); self.redraw()
+        return True
+
+    def on_space(self):
+        if self.tool.get() != 'measure' and (self.selected_guide() or self.selected_door()):
+            self.toggle_guide()
+        else:
+            self.set_origin()
+
     # ================================================================= helpers =====================
     def node_xy(self, nid):
         n = self.proj.node(nid)
@@ -543,7 +669,11 @@ class Editor:
 
     def tool_changed(self):
         self.pending = None; self.auto_start = None
+        if self.tool.get() != 'measure':
+            self.origin = None                                # another tool ends measuring
         self.help.config(text=HELP[self.tool.get()])
+        if self.tool.get() == 'measure':
+            self.canvas.focus_set()                           # Space must not go to a list
         self.redraw()
 
     def ask_name(self, title, initial=''):
@@ -573,14 +703,23 @@ class Editor:
         room = self.map.room_at(x, y)
         txt += f'   |   {room or "-"}   |   {"drivable" if self.map.is_drivable(x, y) else "not drivable"}'
         self.set_status(txt)
+        self.canvas.config(cursor='fleur' if self.tool.get() in ('select', 'guide') and self.hit_guide_end(e.x, e.y) else 'crosshair')
         if self.pending:
             self.redraw(fast=True)
+        else:
+            self.draw_measure()
 
     def on_press(self, e):
         self.canvas.focus_set()
         x, y = self.s2w(e.x, e.y)
         t = self.tool.get()
-        if t == 'select':
+        shift = getattr(e, 'state', 0) & 1
+        end = self.hit_guide_end(e.x, e.y) if t == 'select' or t == 'guide' and not shift else None
+        if end:                                           # an end point of the selected guide wall
+            g = self.guides.get(self.sel[1])
+            self.drag = dict(kind='guide_end', end=end, x=e.x, y=e.y, moved=False,
+                             p1=(g['x1'], g['y1']), p2=(g['x2'], g['y2']))
+        elif t == 'select':
             v = self.hit_vertex(e.x, e.y)
             n0 = self.hit_node(e.x, e.y)
             if v and n0 is not None:                      # both under the cursor: the closer one wins
@@ -595,11 +734,11 @@ class Editor:
                     self.sel = ('node', n); self.drag = dict(kind='node', moved=False)
                 else:
                     hp = self.hit_path(e.x, e.y)
-                    hg = None if hp else self.hit_guide(e.x, e.y)
+                    hg = None if hp else self.hit_surface(e.x, e.y)
                     if hp:
                         self.sel = ('path', hp[0]); self.drag = None
                     elif hg is not None:
-                        self.sel = ('guide', hg); self.report_guide(hg)
+                        self.sel = hg; self.report_selected()
                         self.drag = dict(kind='pan', x=e.x, y=e.y, vx=self.vx, vy=self.vy)
                     else:
                         self.sel = None; self.drag = dict(kind='pan', x=e.x, y=e.y, vx=self.vx, vy=self.vy)
@@ -626,7 +765,10 @@ class Editor:
                 self.pending['via'].append((x, y))
             self.redraw()
         elif t == 'guide':
-            self.drag = dict(kind='guide_new', p=(x, y), q=None)
+            # a click selects the guide wall there, a drag draws a new one (also from the corner of another)
+            self.drag = dict(kind='guide_new', p=(x, y), q=None, x=e.x, y=e.y, hit=self.hit_surface(e.x, e.y))
+        elif t == 'measure':
+            self.cursor = (x, y); self.set_origin()
         elif t == 'auto':
             n = self.hit_node(e.x, e.y)
             if n is not None:                                 # click = use it, drag = move the location
@@ -657,14 +799,21 @@ class Editor:
 
     def on_drag(self, e):
         d = self.drag
-        if not d:
-            return
         x, y = self.s2w(e.x, e.y)
+        if not d or d['kind'] != 'pan':
+            self.cursor = (x, y)                              # Tk sends no <Motion> while the button is down
+        if not d:
+            self.draw_measure(); return
         if d['kind'] == 'pan':
+            self._fitted = False
             self.vx = d['vx'] - (e.x - d['x']) / self.s; self.vy = d['vy'] + (e.y - d['y']) / self.s
             self.redraw(fast=True); return
+        if d['kind'] == 'guide_new' and not d['q'] and math.hypot(e.x - d['x'], e.y - d['y']) < 5:
+            return                                            # still a click
         if d['kind'] in ('home_new', 'wp_new', 'guide_new'):
             d['q'] = (x, y); self.redraw(fast=True); return
+        if d['kind'] == 'guide_end':
+            self.drag_guide_end(d, e); return
         if d['kind'] == 'maybe_node':                         # dragging a location: switch to select and move it
             if math.hypot(e.x - d['x'], e.y - d['y']) < 5:
                 return
@@ -692,6 +841,11 @@ class Editor:
             self.node_click(d['n']); return
         if d['kind'] == 'guide_new':
             p, q = d['p'], d.get('q')
+            if not q and d['hit'] is not None:
+                self.sel = d['hit']
+                self.sync_list_selection(); self.redraw(); self.report_selected(); return
+            if not q:
+                self.sel = None; self.sync_list_selection()   # a click beside the walls
             if not q or math.hypot(q[0] - p[0], q[1] - p[1]) < MIN_GUIDE_DRAW_M:
                 self.set_status(f'A guide wall must be at least {MIN_GUIDE_DRAW_M * 100:.0f} cm long: '
                                 'press on one end and drag to the other.')
@@ -726,16 +880,18 @@ class Editor:
             self.changed()
         elif d.get('moved'):
             self.changed()
+            if d['kind'] == 'guide_end':
+                self.report_guide(self.sel[1])
 
     def on_double(self, e):
         # Tk sends only this event (not <ButtonPress-1>) for a quick second click: treat it as a normal
         # click unless it is a double-click on a path line in the select tool (= add a point)
         hp = self.hit_path(e.x, e.y)
-        if self.tool.get() == 'select' and not hp and self.hit_node(e.x, e.y) is None \
+        if self.tool.get() in ('select', 'guide') and not hp and self.hit_node(e.x, e.y) is None \
                 and not self.hit_vertex(e.x, e.y):
-            hg = self.hit_guide(e.x, e.y)
+            hg = self.hit_surface(e.x, e.y)
             if hg is not None:                                # double-click on a guide wall: on / off
-                self.sel = ('guide', hg); self.toggle_guide(); return
+                self.sel = hg; self.toggle_guide(); return
         if self.tool.get() != 'select' or not hp or self.hit_node(e.x, e.y) is not None \
                 or self.hit_vertex(e.x, e.y):
             self.on_press(e)
@@ -748,6 +904,8 @@ class Editor:
         self.changed()
 
     def on_right(self, e):
+        if self.end_measuring():
+            return
         m = tk.Menu(self.root, tearoff=0)
         n = self.hit_node(e.x, e.y)
         v = self.hit_vertex(e.x, e.y)
@@ -774,6 +932,13 @@ class Editor:
             m.add_command(label='Straighten', command=self.straighten_path)
             m.add_separator()
             m.add_command(label='Delete path', command=self.delete_selected)
+        elif self.hit_door(e.x, e.y) is not None:
+            self.sel = ('door', self.hit_door(e.x, e.y)); self.report_selected()
+            d = self.selected_door()
+            m.add_command(label="Don't use this door" if d['use'] else 'Use this door', command=self.toggle_guide)
+            m.add_command(label='Stop distance…', command=self.door_stop_dialog)
+            m.add_command(label='Spoken name…', command=self.door_name_dialog)
+            m.add_command(label='Door opener…', command=self.door_opener_dialog)
         elif self.hit_guide(e.x, e.y) is not None:
             gid = self.hit_guide(e.x, e.y)
             g = self.guides.get(gid)
@@ -1020,6 +1185,11 @@ class Editor:
         elif s[0] == 'vertex':
             self.push_undo(); del self.get_path(s[1])['via'][s[2]]
             self.sel = ('path', s[1]); self.changed(); return
+        elif s[0] == 'door':                          # comes from the plan, like the suggested guide walls
+            if self.selected_door() and self.selected_door()['use']:
+                self.toggle_guide()
+            self.set_status(f'Door D{s[1]} comes from the floor plan: it is switched off, not deleted.')
+            return
         elif s[0] == 'guide':
             g = self.guides.get(s[1])
             if g is None:
@@ -1034,6 +1204,8 @@ class Editor:
         self.changed()
 
     def cancel(self):
+        if not self.pending and self.auto_start is None and not self.drag and self.end_measuring():
+            return
         self.pending = None; self.auto_start = None; self.drag = None
         self.set_status('Cancelled.'); self.redraw()
 
@@ -1078,6 +1250,14 @@ class Editor:
                 self.path_list.itemconfig('end', foreground=COL['bad'])
             self._path_ids.append(p['id'])
         self.guide_list.delete(0, 'end'); self._guide_ids = []
+        for d in self.guides.doors:
+            here = [self.map.room_at((d['x1'] + d['x2']) / 2 + k * d['nx'], (d['y1'] + d['y2']) / 2 + k * d['ny']) or '-'
+                    for k in (0.4, -0.4)]
+            self.guide_list.insert('end', f'{"✓" if d["use"] else "   "} D{d["id"]}  {d["name"] or "door"}  {here[0]} / {here[1]}  '
+                                          f'stop {d["stop"] * 100:.0f} cm' + (f'  opener: {d["opener"]}' if d['opener'] else '')
+                                          + ('  NEW' if d['id'] in self.new_doors else ''))
+            self.guide_list.itemconfig('end', foreground=COL['door'] if d['use'] else '#9e9e9e')
+            self._guide_ids.append(('door', d['id']))
         kinds = dict(wall='wall', furniture='furniture', custom='drawn')
         for g in sorted(self.guides.items, key=lambda g: (not g['use'], g['id'])):
             L = math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1'])
@@ -1087,10 +1267,11 @@ class Editor:
                                           f'{L:.1f} m  {room or "-"}{new}')
             if not g['use']:
                 self.guide_list.itemconfig('end', foreground='#9e9e9e' if g.get('blocked') else '#ef6c00')
-            self._guide_ids.append(g['id'])
+            self._guide_ids.append(('guide', g['id']))
         on = sum(1 for g in self.guides.items if g['use'])
-        self.guide_info.config(text=f'{on} of {len(self.guides.items)} switched on (the robot holds {nm.MAX_GUIDES}). '
-                                    'Double-click or Space: on / off. Teal = on, orange = off.')
+        self.guide_info.config(text=f'{on} of {len(self.guides.items)} walls switched on (the robot holds {nm.MAX_GUIDES}), '
+                                    f'{len(self.guides.used_doors())} of {len(self.guides.doors)} doors. '
+                                    'Double-click or Space: on / off. Teal = on, orange = off, brown = door.')
         names = [n['name'] for n in self.proj.nodes()]
         self.route_from['values'] = names; self.route_to['values'] = names
         self.sync_list_selection()
@@ -1101,8 +1282,8 @@ class Editor:
         self.guide_list.selection_clear(0, 'end')
         if not self.sel:
             return
-        if self.sel[0] == 'guide' and self.sel[1] in getattr(self, '_guide_ids', []):
-            i = self._guide_ids.index(self.sel[1]); self.guide_list.selection_set(i); self.guide_list.see(i)
+        if self.sel in getattr(self, '_guide_ids', []):
+            i = self._guide_ids.index(self.sel); self.guide_list.selection_set(i); self.guide_list.see(i)
             return
         if self.sel[0] == 'node' and self.sel[1] in getattr(self, '_node_ids', []):
             i = self._node_ids.index(self.sel[1]); self.node_list.selection_set(i); self.node_list.see(i)
@@ -1117,21 +1298,21 @@ class Editor:
     def list_select_guide(self, e):
         s = self.guide_list.curselection()
         if s:
-            gid = self._guide_ids[s[0]]
-            self.sel = ('guide', gid); self.node_list.selection_clear(0, 'end'); self.path_list.selection_clear(0, 'end')
-            g = self.guides.get(gid)
+            self.sel = self._guide_ids[s[0]]; self.node_list.selection_clear(0, 'end'); self.path_list.selection_clear(0, 'end')
+            g = self.selected_door() or self.selected_guide()
             if not self.show_guides.get():
                 self.show_guides.set(True)
             if not g['use']:
                 self.show_guides_off.set(True)
             self.show_point((g['x1'] + g['x2']) / 2, (g['y1'] + g['y2']) / 2)
-            self.report_guide(gid)
+            self.report_selected()
 
     def show_point(self, x, y):
         """Pan so that (x, y) is in view (it stays where it is if it already is)."""
         W, H = self.canvas.winfo_width(), self.canvas.winfo_height()
         sx, sy = self.w2s(x, y)
         if not (0.1 * W < sx < 0.9 * W and 0.1 * H < sy < 0.9 * H):
+            self._fitted = False
             self.vx = x - W / 2 / self.s; self.vy = y + H / 2 / self.s
         self.redraw()
 
@@ -1150,7 +1331,8 @@ class Editor:
             t.insert('end', ('✗ ' if lvl == 'error' else '! ') + m + '\n', lvl)
         n = len(self.proj.nodes()); e = len(self.proj.paths)
         ng = sum(1 for g in self.guides.items if g['use'])
-        t.insert('end', f'{n}/{nm.MAX_NODES} locations, {e}/{nm.MAX_EDGES} paths, {ng}/{nm.MAX_GUIDES} guide walls',
+        t.insert('end', f'{n}/{nm.MAX_NODES} locations, {e}/{nm.MAX_EDGES} paths, {ng}/{nm.MAX_GUIDES} guide walls, '
+                        f'{len(self.guides.used_doors())}/{nm.MAX_DOORS} doors',
                  'ok' if not msgs else None)
         if not ng:
             t.insert('end', '\n! No guide walls: the robot drives on odometry alone.', 'warn')
@@ -1202,6 +1384,135 @@ class Editor:
                               arrow='last', arrowshape=(6, 7, 3))
                 tx, ty = self.w2s(mx + g['nx'] * L * 1.8, my + g['ny'] * L * 1.8)
                 c.create_text(tx, ty, text=str(g['id']), fill=col, font=('TkDefaultFont', 8, 'bold'))
+        g = self.selected_guide()
+        if g:                                                 # handles to drag, above all walls
+            for k in ('1', '2'):
+                sx, sy = self.w2s(g['x' + k], g['y' + k])
+                c.create_oval(sx - 6, sy - 6, sx + 6, sy + 6, fill='white', outline=COL['path_sel'], width=2)
+
+    # ---- doors ----
+    def draw_doors(self):
+        """The closed leaf, the swing (thin) and, for the selected one, where the robot waits on both sides."""
+        if not self.show_guides.get():
+            return
+        c = self.canvas
+        for d in self.guides.doors:
+            sel = self.sel == ('door', d['id'])
+            if not d['use'] and not self.show_guides_off.get() and not sel:
+                continue
+            col = COL['door' if d['use'] else 'door_off']
+            hinge, shut = (d['x1'], d['y1']), (d['x2'], d['y2'])
+            L = math.dist(hinge, shut)
+            a, b = self.w2s(*hinge), self.w2s(*shut)
+            if sel:
+                c.create_line(*a, *b, fill='#ffeb3b', width=14, capstyle='round')
+            elif d['id'] in self.new_doors:
+                c.create_line(*a, *b, fill=COL['guide_new'], width=11, capstyle='round')
+            c.create_line(*a, *b, fill=col, width=6 if d['use'] else 3, dash=None if d['use'] else (5, 3))
+            swing = []
+            for i in range(13):
+                t = math.pi / 2 * i / 12
+                swing += self.w2s(*(h + math.cos(t) * (s - h) + math.sin(t) * L * n
+                                    for h, s, n in zip(hinge, shut, (d['nx'], d['ny']))))
+            c.create_line(*swing, *a, fill=col, width=1)
+            if sel or self.s > 25:
+                tx, ty = self.w2s((hinge[0] + shut[0]) / 2 + d['nx'] * 0.3, (hinge[1] + shut[1]) / 2 + d['ny'] * 0.3)
+                c.create_text(tx, ty, text=f'D{d["id"]}', fill=col, font=('TkDefaultFont', 8, 'bold'))
+            if sel and d['use']:
+                for off in (d['stop'], -nm.DOOR_LEAF_M - d['stop']):
+                    c.create_line(*self.w2s(hinge[0] + d['nx'] * off, hinge[1] + d['ny'] * off),
+                                  *self.w2s(shut[0] + d['nx'] * off, shut[1] + d['ny'] * off), fill=col, width=2, dash=(3, 3))
+
+    def hit_door(self, X, Y):
+        """Id of the nearest shown door within the snap distance, or None."""
+        if not self.show_guides.get():
+            return None
+        near = [(_seg_dist((X, Y), self.w2s(d['x1'], d['y1']), self.w2s(d['x2'], d['y2'])), d['id'])
+                for d in self.guides.doors if d['use'] or self.show_guides_off.get()]
+        best = min(near, default=(math.inf, None))
+        return best[1] if best[0] <= SNAP_PX * 0.7 else None
+
+    def hit_surface(self, X, Y):
+        """The door or guide wall there as a selection, ('door', id) or ('guide', id), or None."""
+        d = self.hit_door(X, Y)
+        if d is not None:
+            return 'door', d
+        g = self.hit_guide(X, Y)
+        return None if g is None else ('guide', g)
+
+    def selected_door(self):
+        return self.guides.door(self.sel[1]) if self.sel and self.sel[0] == 'door' else None
+
+    def report_selected(self):
+        d = self.selected_door()
+        if d is None:
+            if self.selected_guide():
+                self.report_guide(self.sel[1])
+            return
+        opener = f', opener "{d["opener"]}"' if d['opener'] else ''
+        name = f' "{d["name"]}"' if d['name'] else ''
+        self.set_status(f'Door D{d["id"]}{name}: {"ON" if d["use"] else "off"}, the robot waits {d["stop"] * 100:.0f} cm in front of '
+                        f'it while it is closed{opener}. Double-click or Space: on / off. Right-click: settings.')
+
+    def door_stop_dialog(self):
+        d = self.selected_door()
+        lo, hi = (v * 100 for v in nm.DOOR_STOP_RANGE_M)
+        v = simpledialog.askfloat(f'Door D{d["id"]}', 'Stop distance in front of the closed door, in cm\n'
+                                  f'({lo:.0f} to {hi:.0f}; a door that swings towards the robot needs its width and some room):',
+                                  initialvalue=round(d['stop'] * 100), minvalue=lo, maxvalue=hi, parent=self.root)
+        if v is not None:
+            self.push_undo(guides=True); d['stop'] = round(v / 100, 3)
+            self.changed(); self.report_selected()
+
+    def door_name_dialog(self):
+        self.door_text_dialog('name', 'What the robot calls this door when it asks somebody to open it, e.g. "IoT lab":\n'
+                              '"Please open the IoT lab door."\nEmpty = it names the room behind the door.')
+
+    def door_opener_dialog(self):
+        self.door_text_dialog('opener', 'Name of the device in the hub\'s skills.yaml that opens this door, '
+                              'empty = none.\nThe robot opens the door with it (command "open") when it waits there.')
+
+    def door_text_dialog(self, key, question):
+        d = self.selected_door()
+        v = simpledialog.askstring(f'Door D{d["id"]}', question, initialvalue=d[key], parent=self.root)
+        if v is None:
+            return
+        v = ' '.join(v.replace('|', ' ').split())
+        if len(v.encode('utf-8')) > nm.MAX_OPENER_BYTES:
+            messagebox.showwarning(f'Door D{d["id"]}', f'Use at most {nm.MAX_OPENER_BYTES} bytes.', parent=self.root); return
+        self.push_undo(guides=True); d[key] = v
+        self.changed(); self.report_selected()
+
+    def hit_guide_end(self, X, Y):
+        """1 or 2 if (X, Y) is on that end point of the selected guide wall, else None."""
+        g = self.selected_guide()
+        if g is None or not self.show_guides.get():
+            return None
+        d1, d2 = (math.hypot(sx - X, sy - Y) for sx, sy in (self.w2s(g['x1'], g['y1']), self.w2s(g['x2'], g['y2'])))
+        if min(d1, d2) > GUIDE_END_PX:
+            return None
+        return 1 if d1 < d2 else 2
+
+    def drag_guide_end(self, d, e):
+        """Moves an end point of the selected guide wall; near the wall's own line it slides along it."""
+        g = self.selected_guide()
+        if g is None or not d['moved'] and math.hypot(e.x - d['x'], e.y - d['y']) < 4:
+            return
+        (ax, ay), (bx, by) = (d['p2'], d['p1']) if d['end'] == 1 else (d['p1'], d['p2'])    # a stays, b moves
+        x, y = bx + (e.x - d['x']) / self.s, by - (e.y - d['y']) / self.s
+        L = math.hypot(bx - ax, by - ay)
+        ux, uy = (bx - ax) / L, (by - ay) / L
+        if abs((y - ay) * ux - (x - ax) * uy) * self.s <= GUIDE_ALONG_PX:
+            t = (x - ax) * ux + (y - ay) * uy
+            x, y = ax + ux * t, ay + uy * t
+        if not d['moved']:
+            self.push_undo(guides=True); d['moved'] = True
+        if self.guides.move_end(g['id'], d['end'], x, y, MIN_GUIDE_DRAW_M):
+            self.set_status(f'Guide wall {g["id"]}: {math.hypot(g["x2"] - g["x1"], g["y2"] - g["y1"]):.2f} m, '
+                            f'end point at x {x:.2f} m, y {y:.2f} m')
+        else:
+            self.set_status(f'A guide wall must be at least {MIN_GUIDE_DRAW_M * 100:.0f} cm long.')
+        self.redraw(fast=True)
 
     def hit_guide(self, X, Y):
         """Id of the nearest shown guide wall within the snap distance, or None."""
@@ -1239,11 +1550,18 @@ class Editor:
             return
         L = math.hypot(g['x2'] - g['x1'], g['y2'] - g['y1'])
         kind = dict(wall='wall from the plan', furniture='furniture face from the plan', custom='drawn by hand')
+        if g.get('from'):
+            kind['custom'] = 'wall from the plan, moved by hand'
         hidden = '; partly hidden behind furniture' if g.get('blocked') else ''
         self.set_status(f'Guide wall {g["id"]}: {kind.get(g["kind"], g["kind"])}, {L:.2f} m{hidden}, '
                         f'{"ON" if g["use"] else "off"}. Double-click or Space: on / off.')
 
     def toggle_guide(self, gid=None):
+        d = self.selected_door()
+        if gid is None and d:
+            self.push_undo(guides=True)
+            d['use'] = not d['use']
+            self.changed(); self.report_selected(); return
         g = self.guides.get(gid) if gid is not None else self.selected_guide()
         if g is None:
             self.set_status('Select a guide wall first (click it on the map or in the list).')
@@ -1270,30 +1588,33 @@ class Editor:
         if not forget and self.guides.items and self.guides.plan == stamp:
             return None
         try:
-            suggested = gr.suggest()
+            suggested, doors = gr.suggest(), gr.suggest_doors()
         except (Exception, SystemExit) as ex:
             messagebox.showerror('Guide walls', f'Cannot suggest guide walls:\n{ex}', parent=self.root)
             return None
         first = not self.guides.items or forget
         if forget:
             self.guides.items = [g for g in self.guides.items if g['kind'] == 'custom']
+            self.guides.doors = []
         info = self.guides.merge(suggested, stamp)
-        if not first and not info['new'] and not info['gone'] and not self.guides_dirty:
+        dinfo = self.guides.merge_doors(doors)
+        if not first and not any(i[k] for i in (info, dinfo) for k in ('new', 'gone')) and not self.guides_dirty:
             self.guides.save()                    # the same faces: only the name of the plan changes in the file
             return None
         self.guides_dirty = True
         on = sum(1 for g in self.guides.items if g['use'])
         if first:
-            self.new_guides = set()
+            self.new_guides = set(); self.new_doors = set()
             return (f'Guide walls suggested from the floor plan: {len(suggested)} faces, {on} switched on '
-                    f'(walls in view of the drivable area). Check them, then save.')
-        self.new_guides = set(info['new_ids'])
-        return (f'Floor plan changed: guide walls suggested again. {info["kept"]} kept as they were, '
-                f'{info["new"]} new (marked in the list and on the map), {info["gone"]} no longer in the plan.')
+                    f'(walls in view of the drivable area), and {len(doors)} doors. Check them, then save.')
+        self.new_guides = set(info['new_ids']); self.new_doors = set(dinfo['new_ids'])
+        return (f'Guide walls suggested again. {info["kept"]} kept as they were, '
+                f'{info["new"]} new (marked in the list and on the map), {info["gone"]} no longer in the plan. '
+                f'Doors: {dinfo["kept"]} kept, {dinfo["new"]} new, {dinfo["gone"]} gone.')
 
     def reset_guides(self):
-        if not messagebox.askyesno('Guide walls', 'Suggest the guide walls again from the floor plan and forget '
-                                   'which ones were switched on or off?\n\nWalls drawn by hand are kept. '
+        if not messagebox.askyesno('Guide walls', 'Suggest the guide walls and doors again from the floor plan and forget '
+                                   'which ones were switched on or off, the stop distances and the door openers?\n\nWalls drawn or moved by hand are kept. '
                                    'Undo brings the old choice back.', parent=self.root):
             return
         self.push_undo(guides=True)
@@ -1431,7 +1752,7 @@ class Editor:
                                 'Make one in the Robot tab of the AI hub: "Start recording", drive along some '
                                 'walls, "Stop". Then test here.', parent=self.root)
             return
-        items = [dict(g) for g in self.guides.items]
+        items = [dict(g) for g in self.guides.items] + nm.door_faces(self.guides.doors)
         if not any(g['use'] for g in items):
             messagebox.showinfo('Test with recordings', 'Switch some guide walls on first.', parent=self.root)
             return
@@ -1538,7 +1859,7 @@ class Editor:
 
     def save_guides(self):
         self.guides.save()
-        self.guides_dirty = False; self.new_guides.clear()
+        self.guides_dirty = False; self.new_guides.clear(); self.new_doors.clear()
         self.update_title()
 
     def save_as(self):
@@ -1569,6 +1890,9 @@ class Editor:
         n_guides = len(self.guides.used())
         detail += (f'\n\n{n_guides} guide walls' if n_guides else
                    '\n\nNo guide walls: the robot drives on odometry alone.')
+        n_doors = len(self.guides.used_doors())
+        if n_doors:
+            detail += f'\n{n_doors} doors (the robot needs firmware v0.8 for this map)'
         detail += f'\n\nFolder: {shown}'
         if warns:
             detail += '\n\nWarnings:\n' + '\n'.join(warns)
@@ -1609,6 +1933,10 @@ def _rebuild_map(map_dir=nm.MAP_DIR):
     if r.returncode:
         raise RuntimeError('generate_map.py failed:\n' + (r.stderr or r.stdout).strip()[-1500:])
     return r.stdout
+
+
+def _cm(metres):
+    return f'{metres * 100:.0f} cm'
 
 
 def _seg_dist(p, a, b):

@@ -32,9 +32,9 @@ enough clean lines along the guides before the method is written into the firmwa
 
 Files:
     guides.json           the guide surfaces, map frame (metres), each with "use": true / false.
-                          --suggest writes it from the wall faces of the plan (straight, at least 1 m
+                          --suggest writes it from the wall faces of the plan (straight, at least 0.4 m
                           long, not hidden behind drawn furniture, near the drivable area). Furniture
-                          faces are listed too, switched off. Edit "use" to pick; add your own entries
+                          faces from 1 m are listed too, switched off. Edit "use" to pick; add your own entries
                           (x1 y1 x2 y2 on the visible face, n = unit normal pointing into the room).
     map/guides.png        the guides with their ids on the plan (blue = used, orange = not used)
     map/guide_replay.png  per recording: raw track (grey), corrected track (green), the points of the
@@ -67,10 +67,16 @@ REPLAY_PNG = os.path.join(MAP_DIR, 'guide_replay.png')
 REPORT = os.path.join(MAP_DIR, 'guide_report.json')
 
 # ---- guide suggestion ----
-MIN_GUIDE_M = 1.0            # shorter faces give few points
+MIN_WALL_M = 0.4             # shortest wall section (beside a door, a pillar): a line must be LINE_MIN_LEN_M long
+MIN_WALL_PART_M = 0.6        # shortest visible part of a wall that is partly hidden behind furniture
+MIN_FURNITURE_M = 1.0        # shorter furniture faces are mostly chairs and table ends
 SEE_FROM_M = 2.5             # a drivable place must be this near straight in front of the face
 FRONT_FLOOR_M = 0.3           # in front of a face there must be floor ...
 FRONT_FLOOR_SHARE = 0.7       # ... over this share of that strip (not a sliver between facade lines)
+DASH_M = 0.4                 # gaps that follow each other this closely: a dashed line (door opening), not a wall
+                             # (dashes give one every 0.3 m on the 2 cm grid, slanted walls one every 0.5 m)
+DOOR_WIDTH_M = (0.6, 1.5)    # width of a door leaf (radius of its swing arc)
+DOOR_REACH_M = 1.0           # a door with no drivable place this near on either side is left out
 MERGE_CELLS = 2              # faces of one wall that step by a cell or two are one guide
 
 # ---- replay ----
@@ -86,6 +92,8 @@ LINE_MAX_GAP_M = 0.25
 MAX_LINES = 4
 RANSAC_ITERS = 60
 MATCH_ANGLE_DEG = 8.0            # lines and guides must be this parallel ...
+DOOR_ANGLE_DEG = 3.0             # ... a door (it may be ajar) this parallel, at any time ...
+DOOR_GATE_M = 0.3                # ... and never farther away than this
 GATE_M = 0.15                    # ... and this near, right after a correction. The odometry drifts while
 GATE_GROWTH = 0.04               # no guide is seen: per metre driven since the last correction the gate grows by
 ANGLE_GROWTH_DEG = 0.4           # this much, up to
@@ -261,12 +269,43 @@ def _strip(mask, res, gd, depth):
     return out
 
 
+def _cut(gd, t0, t1):
+    """The part of guide gd between the shares t0 and t1 of its length."""
+    out = dict(gd)
+    for k, t in (('1', t0), ('2', t1)):
+        for v in 'xy':
+            out[v + k] = round(gd[v + '1'] + (gd[v + '2'] - gd[v + '1']) * t, 3)
+    return out
+
+
+def _solid_parts(wall, res, gd, min_len_m):
+    """
+    The solid parts of a wall face. The openings of some doors are drawn as dashed lines, in line with
+    the wall beside them; faces() joins the dashes.
+    """
+    solid = _strip(wall, res, dict(gd, nx=-gd['nx'], ny=-gd['ny']), 3 * res).any(axis=1)
+    n = len(solid)
+    starts = np.flatnonzero(~solid & np.r_[True, solid[:-1]])      # where the gaps begin
+    dashed = np.zeros(n, bool)
+    for a, b in zip(starts, starts[1:]):
+        if (b - a) * res <= DASH_M:
+            half = (b - a) // 2                                     # with about half a dash at each end
+            dashed[max(0, a - half):b + half + 1] = True
+    if not dashed.any():
+        return [gd]
+    return [_cut(gd, a / n, (b + 1) / n) for a, b in _runs(~dashed, 0) if (b + 1 - a) * res >= min_len_m - 1e-6]
+
+
 def suggest():
     """Candidate guides of the plan (list of dicts with id and use)."""
     meta, res, wall, furn, floor, drivable = plan_masks()
     out = []
     for kind, solid, open_ in (('wall', wall, floor), ('furniture', furn & ~wall, floor & ~furn)):
-        for gd in faces(solid, open_, res, MIN_GUIDE_M, kind):
+        shortest = MIN_WALL_M if kind == 'wall' else MIN_FURNITURE_M
+        found = faces(solid, open_, res, shortest, kind)
+        if kind == 'wall':
+            found = [part for gd in found for part in _solid_parts(wall, res, gd, shortest)]
+        for gd in found:
             room = _strip(open_, res, gd, FRONT_FLOOR_M)
             if not room.size or room.mean() < FRONT_FLOOR_SHARE:
                 continue                         # a sliver between facade lines, not a room
@@ -291,13 +330,12 @@ def suggest():
                 st = state[part[0]] if len(part) else 2
                 if st == 2 or (kind == 'furniture' and st == 1):
                     continue
-                if len(part) * res < MIN_GUIDE_M * (0.5 if st == 1 else 1.0):
+                # a short wall counts if (nearly) all of it is visible; of a longer one, a gap between two
+                # desks is not worth a guide
+                whole = len(part) >= 0.8 * n
+                if len(part) * res < (shortest if whole else max(shortest, MIN_WALL_PART_M)) - 1e-6:
                     continue
-                t0, t1 = part[0] / n, (part[-1] + 1) / n
-                piece = dict(gd)
-                for k, t in (('1', t0), ('2', t1)):
-                    piece['x' + k] = round(gd['x1'] + (gd['x2'] - gd['x1']) * t, 3)
-                    piece['y' + k] = round(gd['y1'] + (gd['y2'] - gd['y1']) * t, 3)
+                piece = _cut(gd, part[0] / n, (part[-1] + 1) / n)
                 piece['blocked'] = float(st == 1)
                 piece['use'] = bool(kind == 'wall' and st == 0)
                 out.append(piece)
@@ -307,22 +345,65 @@ def suggest():
     return [{key: gd[key] for key in order} for gd in out]
 
 
-def save_guides(guides, path):
-    nm.save_guides_file(guides, path, nm.plan_stamp())
+def suggest_doors():
+    """
+    The doors of the plan (see nm.GuideSet.doors), all switched on. The plan shows a door by its open leaf (a
+    straight line from the hinge) and the quarter circle of its swing: the closed leaf goes from the hinge to
+    the other end of the arc.
+    """
+    with open(os.path.join(MAP_DIR, 'map.json'), encoding='utf-8') as f:
+        res = json.load(f)['grid']['resolution_m']
+    g = gm.Grid(res)
+    drivable = np.array(Image.open(os.path.join(MAP_DIR, 'drivable.png'))) > 127
+    arcs, lines = [], []
+    for e in gm.load_elements(gm.SVG_IN):
+        P = np.array([g.u2m(*q) for q in e['pts']], float).reshape(-1, 2)
+        if e['curved'] and not e['closed'] and len(P) >= 5:
+            arcs.append(P)
+        elif not e['curved'] and len(P) == 2:
+            lines.append(P)
+    out = []
+    for P in arcs:
+        a, b = P[0], P[-1]
+        for hinge in (np.array([a[0], b[1]]), np.array([b[0], a[1]])):           # the corners of its box
+            r = np.hypot(*(P - hinge).T)
+            if not DOOR_WIDTH_M[0] <= r.mean() <= DOOR_WIDTH_M[1] or np.ptp(r) > 0.06:
+                continue
+            for open_end, shut in ((a, b), (b, a)):
+                if not any(min(max(np.hypot(*(L[0] - hinge)), np.hypot(*(L[1] - open_end))),
+                               max(np.hypot(*(L[1] - hinge)), np.hypot(*(L[0] - open_end)))) < 0.06 for L in lines):
+                    continue
+                v = shut - hinge
+                n = np.array([-v[1], v[0]]) / np.hypot(*v)
+                if n @ (open_end - hinge) < 0:
+                    n = -n
+                d = dict(id=len(out), use=True, x1=round(float(hinge[0]), 3), y1=round(float(hinge[1]), 3),
+                         x2=round(float(shut[0]), 3), y2=round(float(shut[1]), 3), nx=round(float(n[0]), 4) + 0.0,
+                         ny=round(float(n[1]), 4) + 0.0, stop=nm.DOOR_STOP_M, opener='', name='')
+                if not any(_strip(drivable, res, dict(d, nx=s * d['nx'], ny=s * d['ny']), DOOR_REACH_M).any() for s in (1, -1)):
+                    continue
+                if not any(nm.same_door(d, o) for o in out):
+                    out.append(d)
+    return out
+
+
+def save_guides(guides, path, doors=()):
+    nm.save_guides_file(guides, path, nm.plan_stamp(), doors)
 
 
 def load_guides(path):
     with open(path, encoding='utf-8') as f:
         data = json.load(f)
-    return data['guides']
+    return data['guides'] + nm.door_faces(nm.read_doors(data))
 
 
 class Guides:
-    """The used guides as arrays (map frame, metres)."""
+    """The used guides (walls, and the faces of doors: nm.door_faces) as arrays (map frame, metres)."""
 
     def __init__(self, items):
         items = [g for g in items if g.get('use')]
         self.ids = [g['id'] for g in items]
+        self.door = [bool(g.get('door')) for g in items]
         self.a = np.array([[g['x1'], g['y1']] for g in items], float).reshape(-1, 2)
         b = np.array([[g['x2'], g['y2']] for g in items], float).reshape(-1, 2)
         v = b - self.a
@@ -424,11 +505,12 @@ def match_line(S, guides, robot, gate=GATE_M, angle_deg=MATCH_ANGLE_DEG):
     w, V = np.linalg.eigh(np.cov((S - c).T))
     u = V[:, 1]
     sin_max = math.sin(math.radians(angle_deg))
+    sin_door = math.sin(math.radians(min(angle_deg, DOOR_ANGLE_DEG)))
     cands = []
     for k in range(len(guides)):
         gu = guides.u[k]
         cross, dot = u[0] * gu[1] - u[1] * gu[0], u[0] * gu[0] + u[1] * gu[1]
-        if abs(cross) > sin_max:
+        if abs(cross) > (sin_door if guides.door[k] else sin_max):
             continue
         if robot @ guides.n[k] - guides.d[k] < 0.05:
             continue                                         # seen from behind
@@ -441,7 +523,7 @@ def match_line(S, guides, robot, gate=GATE_M, angle_deg=MATCH_ANGLE_DEG):
         R = S - robot
         T = np.column_stack([cs * R[:, 0] - sn * R[:, 1], sn * R[:, 0] + cs * R[:, 1]]) + robot
         s = float((T @ guides.n[k]).mean() - guides.d[k])
-        if abs(s) > gate:
+        if abs(s) > (min(gate, DOOR_GATE_M) if guides.door[k] else gate):
             continue
         t = (T - guides.a[k]) @ gu
         if ((t > -OVERLAP_MARGIN_M) & (t < guides.L[k] + OVERLAP_MARGIN_M)).mean() < OVERLAP_MIN:
@@ -453,6 +535,21 @@ def match_line(S, guides, robot, gate=GATE_M, angle_deg=MATCH_ANGLE_DEG):
     if len(cands) > 1 and cands[1][0] - cands[0][0] < AMBIGUOUS_M:
         return 'ambiguous'
     return cands[0][1]
+
+
+def door_points(S, n, d, u, robot):
+    """
+    The points S of a line matched to a door, replaced by points straight in front of the robot with the same
+    distance to the door: a door may be ajar, so it corrects the position but says nothing about the heading.
+    """
+    c = S - S.mean(0)
+    v = np.linalg.eigh(c.T @ c)[1][:, 1]
+    a = math.atan2(v[0] * u[1] - v[1] * u[0], v @ u)     # turn the line about the robot until it is parallel
+    a -= math.pi * round(a / math.pi)
+    R = S - robot
+    T = np.column_stack([math.cos(a) * R[:, 0] - math.sin(a) * R[:, 1], math.sin(a) * R[:, 0] + math.cos(a) * R[:, 1]]) + robot
+    off = float((T @ n).mean() - d)
+    return np.repeat((robot - (robot @ n - d - off) * n)[None], len(S), axis=0)
 
 
 def solve(matches, robot):
@@ -517,13 +614,17 @@ def replay(frames, guides, mappose, seed=1):
                 grown = driven - unc_at
                 gate = min(GATE_MAX_M, GATE_M + unc_m + GATE_GROWTH * grown)
                 angle = min(ANGLE_MAX_DEG, MATCH_ANGLE_DEG + unc_deg + ANGLE_GROWTH_DEG * grown)
-                matches = []
+                matches, by_door = [], True
                 for idx in lines:
                     g = match_line(P[idx], guides, robot, gate, angle)
                     if isinstance(g, str):
                         stats[g] += 1
                     else:
-                        matches.append((P[idx], guides.n[g], guides.d[g]))
+                        S = P[idx]
+                        if guides.door[g]:
+                            S = door_points(S, guides.n[g], guides.d[g], guides.u[g], robot)
+                        matches.append((S, guides.n[g], guides.d[g]))
+                        by_door = by_door and guides.door[g]
                 if matches:
                     q, rms = solve(matches, robot)
                     if max(rms) > FIT_MAX_RMS_M:
@@ -544,9 +645,11 @@ def replay(frames, guides, mappose, seed=1):
                             q[:2] *= step_m / t
                         q[2] = max(-step_th, min(step_th, q[2]))
                         # The part not applied yet may still be there: keep the gate open for it.
-                        unc_m = 2 * math.hypot(full[0] - q[0], full[1] - q[1])
-                        unc_deg = 2 * math.degrees(abs(full[2] - q[2]))
-                        unc_at = driven
+                        # A door ahead corrects only along the way: the gate stays as it is for the side walls.
+                        if not by_door:
+                            unc_m = 2 * math.hypot(full[0] - q[0], full[1] - q[1])
+                            unc_deg = 2 * math.degrees(abs(full[2] - q[2]))
+                            unc_at = driven
                         rot = _T(0, 0, q[2])
                         T = _T(robot[0] + q[0], robot[1] + q[1], 0) @ rot @ _T(-robot[0], -robot[1], 0)
                         C = T @ C
@@ -698,7 +801,7 @@ def run(files, guides_path=GUIDES_FILE, force=False, quiet=False, picture=REPLAY
         items = load_guides(guides_path)
     else:
         say(f'{gm.show_path(guides_path)} not found: using the suggested guides (see --suggest).')
-        items = suggest()
+        items = suggest() + nm.door_faces(suggest_doors())
     guides = Guides(items)
     results, out, skipped = replay_all(files, items, force)
     rep = dict(guides_used=len(guides), recordings=out, skipped=skipped)
@@ -743,17 +846,18 @@ def main():
     globals()['RANGE_MM'] = args.range * 1000
 
     if args.suggest:
-        items = suggest()
+        items, doors = suggest(), suggest_doors()
         target = args.guides
         if os.path.exists(target) and not args.overwrite:
             target = os.path.join(HERE, 'guides_suggested.json')
             print(f'{gm.show_path(args.guides)} exists and is kept (--overwrite replaces it).')
-        save_guides(items, target)
-        guides_picture(items, GUIDES_PNG)
+        save_guides(items, target, doors)
+        guides_picture(items + nm.door_faces(doors), GUIDES_PNG)
         used = sum(1 for g in items if g['use'])
         print(f'{len(items)} candidate surfaces, {used} switched on (walls), '
               f'{sum(1 for g in items if g["kind"] == "wall" and not g["use"])} walls hidden by furniture, '
-              f'{sum(1 for g in items if g["kind"] == "furniture")} furniture faces (off).')
+              f'{sum(1 for g in items if g["kind"] == "furniture")} furniture faces (off), '
+              f'{len(doors)} doors.')
         print(f'Written: {gm.show_path(target)}, {gm.show_path(GUIDES_PNG)}')
         return 0
 

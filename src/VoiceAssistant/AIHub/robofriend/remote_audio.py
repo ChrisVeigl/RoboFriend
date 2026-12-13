@@ -92,6 +92,10 @@ def local_ip_addresses():
     return [a for a in addresses if not a.startswith("127.")]
 
 
+# speak(..., reply_to=EVERYWHERE): on all devices and the local speakers (a call for help)
+EVERYWHERE = "everywhere"
+
+
 class RemoteAudioServer:
 
     def __init__(
@@ -232,11 +236,14 @@ class RemoteAudioServer:
         return asyncio.run_coroutine_threadsafe(self._send(client, *messages), self._loop)
 
     def output_targets(self, reply_to=None):
-        """Clients that should hear a reply: all listeners + the asker."""
+        """
+        Clients that should hear a reply: all listeners + the asker.
+        reply_to = EVERYWHERE: all push-to-talk devices too.
+        """
 
         targets = [
             ws for ws, info in list(self._clients.items())
-            if info["role"] == "listener"
+            if info["role"] == "listener" or (reply_to == EVERYWHERE and info["role"] == "ptt")
         ]
 
         if reply_to is not None and reply_to in self._clients \

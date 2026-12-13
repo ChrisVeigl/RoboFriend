@@ -41,7 +41,7 @@ except ImportError:                      # the map works without the picture
 
 COLORS = {
     "bg": "#dddddd", "path": "#1565c0", "node": "#6a1b9a", "home": "#ef6c00", "route": "#ff6f00",
-    "trail": "#2e7d32", "robot": "#d81b60", "robot_old": "#888888", "scan": "#00838f", "guide": "#00897b",
+    "trail": "#2e7d32", "robot": "#d81b60", "robot_old": "#888888", "scan": "#00838f", "guide": "#00897b", "door": "#6d4c41",
     "taught": "#8d6e63", "target": "#ffd600", "rec_track": "#37474f",
 }
 REC_COLORS = ((245, 124, 0), (198, 40, 40))      # sensor recording: low object, wall height
@@ -128,6 +128,8 @@ def describe_event(data):
                "cannot_rejoin_too_far": "too far from the path to continue"}.get(data.get("reason"),
                                                                               str(data.get("reason")))
         return f"Stopped: {why}", "error"
+    if event == "waiting" and data.get("reason") == "door":
+        return "Waiting in front of a closed door", "warn"
     if event == "waiting":
         return "Waiting: something is in the way", "warn"
     if event == "resumed":
@@ -150,14 +152,15 @@ def describe_event(data):
     if event == "nav_loaded":
         guides = data.get("guides", 0)
         return f"Map loaded: {data.get('nodes')} locations, {data.get('edges')} paths" + \
-               (f", {guides} guide walls" if guides else ""), "good"
+               (f", {guides} guide walls" if guides else "") + \
+               (f", {data['doors']} doors" if data.get("doors") else ""), "good"
     if event in ("manual_blocked", "override_blocked", "teach_blocked"):
         return "Cannot drive forward: " + ("edge ahead" if data.get("reason") == "cliff" else "obstacle ahead"), "warn"
     if event == "stalled":
         return "The wheels are blocked", "error"
     if isinstance(data.get("guide"), dict):           # answer to the command "guide"
         g = data["guide"]
-        if not g.get("surfaces"):
+        if not g.get("surfaces") and not g.get("doors"):
             return "Guide walls: the map on the robot has none (mark them, export, upload)", "warn"
         return (f"Guide walls: {g.get('surfaces')} on the map, correction {'on' if g.get('on') else 'OFF'}; "
                 f"{g.get('fixes', 0)} corrections in {g.get('updates', 0)} checks, {g.get('lines', 0)} straight walls seen, "
@@ -296,7 +299,7 @@ class RobotTab:
 
         self.show = {}
         for key, text, on in (("paths", "Paths", True), ("names", "Names", True), ("trail", "Trail", True),
-                              ("guides", "Guide walls", True), ("taught", "Taught route", False),
+                              ("guides", "Guide walls, doors", True), ("taught", "Taught route", False),
                               ("sensor", "Sensor recording", True)):
             var = tk.BooleanVar(value=on)
             self.show[key] = var
@@ -663,6 +666,9 @@ class RobotTab:
                 for a, b in nav.get("guides", []):
                     flat = [v for p in (a, b) for v in self.w2s(*self.map.to_map(*p))]
                     c.create_line(*flat, fill=COLORS["guide"], width=4, capstyle="butt")
+                for d in nav.get("doors", []):
+                    flat = [v for p in (d["a"], d["b"]) for v in self.w2s(*self.map.to_map(*p))]
+                    c.create_line(*flat, fill=COLORS["door"], width=5, capstyle="butt")
             if self.show["paths"].get():
                 for e in nav["edges"]:
                     flat = [v for p in e["pts"] for v in self.w2s(*self.map.to_map(*p))]
@@ -1378,7 +1384,8 @@ class RobotTab:
         elif link.map_matches(self.map.nav_txt):
             guides = nav.get("guides", 0)
             text, color = f"The robot has this map ({nav.get('nodes')} locations, {nav.get('edges')} paths" \
-                          + (f", {guides} guide walls" if guides else "") + ").", "#2e7d32"
+                          + (f", {guides} guide walls" if guides else "") \
+                          + (f", {nav['doors']} doors" if nav.get("doors") else "") + ").", "#2e7d32"
         elif nav.get("ok"):
             text, color = "The robot has a different map. Upload this one.", "#b26a00"
             hint = "The robot has a different map than the one shown: positions may be wrong until you upload it."

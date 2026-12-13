@@ -96,7 +96,8 @@ skills:
           status: {method: GET, path: /api/devices/shutters, result: true}
 
       door:
-        description: front door with electric door opener (opens for a few seconds)
+        # also the opener of door D8 (IoT lab) in the robot's map: the robot sends "open" when it waits there
+        description: door with electric door opener (opens for about 10 seconds)
         commands:
           open:   {method: POST, path: /api/devices/door, body: {action: open}}
           status: {method: GET,  path: /api/devices/door, result: true}
@@ -164,6 +165,10 @@ skills:
   #         turn_on:  {method: POST, path: /rest/items/KitchenLight, body: "ON"}
   #         turn_off: {method: POST, path: /rest/items/KitchenLight, body: "OFF"}
   #         status:   {method: GET,  path: /rest/items/KitchenLight/state, result: true}
+  #     door:                 # same id as in the demo: the robot opens its door with it
+  #       description: door with electric door opener (opens for about 10 seconds)
+  #       commands:
+  #         open:     {method: POST, path: /rest/items/LabDoorOpener, body: "ON"}
   #     shutters:
   #       description: window shutters (0 = open, 100 = closed)
   #       commands:

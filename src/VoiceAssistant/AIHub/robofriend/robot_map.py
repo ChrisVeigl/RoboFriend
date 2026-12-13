@@ -36,11 +36,14 @@ def parse_nav(text):
     nav.txt -> {"mappose": (x mm, y mm, heading deg) or None,
                 "nodes": [{"name", "x", "y", "th" (deg or None)}],
                 "edges": [{"a", "b", "pts": [(x, y), ...], "len"}],
-                "guides": [((x1, y1), (x2, y2))]}       (guide surfaces, version 2)
+                "guides": [((x1, y1), (x2, y2))],       (guide surfaces, version 2)
+                "doors": [{"a", "b", "n", "stop", "opener", "name", "rooms"}]}      (version 3; n = the side
+                          it swings to, stop = waiting distance, opener = device in skills.yaml or "",
+                          name = spoken name or "", rooms = on the side of n, on the other side)
     in the homebase frame (mm). Raises ValueError for a broken file.
     """
 
-    nodes, edges, guides = [], [], []
+    nodes, edges, guides, doors = [], [], [], []
     mappose = None
     version = 0
     started = ended = False
@@ -62,7 +65,7 @@ def parse_nav(text):
                 edges[-1]["pts"].append((float(parts[1]), float(parts[2])))
                 need -= 1
             elif kw == "NAV":
-                if parts[1] not in ("1", "2"):
+                if parts[1] not in ("1", "2", "3"):
                     raise ValueError("unknown version")
                 version = int(parts[1])
                 started = True
@@ -73,6 +76,13 @@ def parse_nav(text):
                 if len(v) != 6:
                     raise ValueError("bad guide")
                 guides.append(((v[0], v[1]), (v[2], v[3])))
+            elif kw == "DOOR" and version >= 3:
+                v = [float(p) for p in parts[1:8]]
+                if len(v) != 7:
+                    raise ValueError("bad door")
+                names = [t.strip() for t in " ".join(parts[8:]).split("|")] + [""] * 4
+                doors.append({"a": (v[0], v[1]), "b": (v[2], v[3]), "n": (v[4], v[5]), "stop": v[6],
+                              "opener": names[0], "name": names[1], "rooms": (names[2], names[3])})
             elif kw == "MAPPOSE":
                 mappose = (float(parts[1]), float(parts[2]), float(parts[3]))
             elif kw == "GRID":
@@ -101,7 +111,7 @@ def parse_nav(text):
     for e in edges:
         e["len"] = sum(math.dist(p, q) for p, q in zip(e["pts"], e["pts"][1:]))
 
-    return {"mappose": mappose, "nodes": nodes, "edges": edges, "guides": guides}
+    return {"mappose": mappose, "nodes": nodes, "edges": edges, "guides": guides, "doors": doors}
 
 
 class RobotMap:
@@ -277,6 +287,12 @@ class RobotMap:
             problems.append(f"{guides} guide surfaces, but the robot's firmware does not know them yet (update it)")
         elif guides > limits.get("guides", 0):
             problems.append(f"{guides} guide surfaces, the robot holds {limits['guides']}")
+
+        doors = len(self.nav.get("doors", []))
+        if doors and "doors" not in limits:
+            problems.append(f"{doors} doors, but the robot's firmware does not know them yet (update it)")
+        elif doors > limits.get("doors", 0):
+            problems.append(f"{doors} doors, the robot holds {limits['doors']}")
 
         long_names = [n["name"] for n in nodes if len(n["name"].encode("utf-8")) > limits["name"]]
         if long_names:
