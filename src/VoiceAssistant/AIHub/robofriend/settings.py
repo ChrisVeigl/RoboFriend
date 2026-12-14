@@ -76,6 +76,12 @@ OLLAMA_MAX_TOKENS = 400
 
 OLLAMA_KEEP_ALIVE = "10m"
 
+# Load the model at the start, with a short test question, so that the first
+# real question is answered fast. This takes a few seconds, but one to three
+# minutes after an update of Ollama or of the graphics driver (the GPU code is
+# compiled again). After this time the program starts anyway. 0 = no warm-up.
+OLLAMA_WARMUP_MAX_SECONDS = 300
+
 # Conversation history sent with each request (user + robot messages).
 HISTORY_MAX_MESSAGES = 12
 

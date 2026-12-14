@@ -657,6 +657,7 @@ Most of the values below can also be changed in the window while the assistant r
 | `OLLAMA_MODEL` | Ollama model tag, default `qwen3.5:4b` |
 | `OLLAMA_NUM_CTX` | Context size per request, default 8192 (personality, memory, skills, history and pictures). Keep it constant: changing it makes Ollama reload the model |
 | `OLLAMA_TEMPERATURE`, `OLLAMA_MAX_TOKENS` | Creativity and maximum answer length (the JSON answer includes the actions) |
+| `OLLAMA_WARMUP_MAX_SECONDS` | At the start the model is loaded and used once, so that the first question is answered fast. After this time (default 300 s) the program starts anyway; 0 = no warm-up |
 | `HISTORY_MAX_MESSAGES` | Messages of the current conversation sent with each request |
 | `CONVERSATION_TIMEOUT_SECONDS` | After this pause a new conversation starts: summary into memory, history cleared, mood reset |
 | `WHISPER_MODEL` | Local model folder (default `whisper-small`) or a model name such as `tiny`, `base`, `small`, `medium`, `large-v3`. Larger is more accurate but slower and needs more VRAM |
@@ -796,6 +797,9 @@ Run `ollama pull qwen3.5:4b`. Compare the name with `ollama list`.
 
 **`think` argument error or `unexpected keyword argument`**
 Your `ollama` Python package is too old. Run `pip install -U "ollama>=0.5.1"`.
+
+**`[OLLAMA] This takes longer than usual` at the start**
+Normal after an update of Ollama or of the graphics driver: CUDA compiles Ollama's GPU code again for this graphics card, which takes one to three minutes. The result is kept on disk (`%APPDATA%\NVIDIA\ComputeCache`), so the next starts take a few seconds. Ollama for Windows installs its updates by itself when it starts, so this often happens after a reboot. Just wait; nothing has crashed.
 
 **Empty answers from the model**
 Increase `OLLAMA_MAX_TOKENS`. `think=False` must stay set in `llm.py`.

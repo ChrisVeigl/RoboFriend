@@ -227,6 +227,13 @@ def main():
     assistant = Assistant(brain, personality, memory, skills, tts, stt, camera, remote,
                           mute=args.mute, robot=robot, robot_skill=robot_skill, pi=pi)
 
+    if S.OLLAMA_WARMUP_MAX_SECONDS > 0:
+        try:
+            brain.warm_up(S.OLLAMA_WARMUP_MAX_SECONDS, with_image=camera is not None)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            return
+
     use_gui = S.GUI_ENABLED and not args.no_gui
     vad = args.vad or not S.PUSH_TO_TALK
 

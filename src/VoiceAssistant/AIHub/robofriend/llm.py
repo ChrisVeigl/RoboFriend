@@ -11,6 +11,7 @@ changes the mood) and ask for actions in addition to the spoken reply:
 """
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -201,6 +202,69 @@ class Brain:
               f"answer {tokens} tokens")
 
         return content
+
+    def warm_up(self, max_seconds, with_image=False):
+        """
+        Load the model and use it once, with the real prompt and (with_image)
+        a picture. Returns True when the model is ready.
+
+        After an update of Ollama or of the graphics driver, CUDA compiles
+        Ollama's GPU code again when it is first used: one to three minutes in
+        which a request seems to hang. The result is kept on disk.
+
+        The requests run in a thread: the progress can be shown, and CTRL+C
+        works (on Windows it does not interrupt a waiting request).
+        """
+
+        errors = []
+
+        def work():
+            try:
+                messages = [{"role": "system", "content": self._system_prompt("Hello", None)},
+                            {"role": "user", "content": "Hello"}]
+                self._chat(messages, self._schema(), max_tokens=20)
+
+                if with_image:       # pictures use GPU code of their own
+                    import io
+                    from PIL import Image
+                    jpeg = io.BytesIO()
+                    Image.new("RGB", (640, 480), (90, 120, 150)).save(jpeg, "JPEG")
+                    messages[1]["images"] = [jpeg.getvalue()]
+                    self._chat(messages, self._schema(), max_tokens=20)
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        print(f"\n[OLLAMA] Loading {self.model}...")
+
+        start = time.time()
+        thread = threading.Thread(target=work, name="ollama-warm-up", daemon=True)
+        thread.start()
+        next_message = 15
+
+        while thread.is_alive():
+            thread.join(0.2)
+            seconds = time.time() - start
+
+            if thread.is_alive() and seconds >= max_seconds:
+                print(f"[OLLAMA] WARNING: not ready after {seconds:.0f}s, starting anyway. "
+                      "The first answer can take long.")
+                return False
+
+            if thread.is_alive() and seconds >= next_message:
+                if next_message == 15:
+                    print("[OLLAMA] This takes longer than usual. After an update of Ollama or of the "
+                          "graphics driver the GPU code\n         is compiled again: one to three "
+                          "minutes, only once. Please wait...")
+                else:
+                    print(f"[OLLAMA] Still working ({seconds:.0f}s)...")
+                next_message += 15
+
+        if errors:
+            print("[OLLAMA] WARNING: the warm-up failed:", repr(errors[0]))
+            return False
+
+        print(f"[OLLAMA] Model ready ({time.time() - start:.0f}s).")
+        return True
 
     @staticmethod
     def _parse(content):
