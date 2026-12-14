@@ -19,7 +19,8 @@
 //   4. The matched lines give a least-squares correction of x, y and heading about the robot. Half of it is
 //      applied, at most GF_MAX_STEP_MM / GF_MAX_STEP_DEG per step while tracking (more after a long stretch
 //      without guides). One wall corrects the heading and the distance to that wall; the position along it
-//      needs a second, crossing surface (corner, door jamb, wall ahead).
+//      needs a second, crossing surface (corner, door jamb, wall ahead). Two opposite walls are never exactly
+//      parallel in the plan: GF_PRIOR_XY keeps a small disagreement between them from moving the robot along them.
 //
 // The same algorithm, with the same constants, was tried out offline with recorded drives:
 // floorplan/guide_replay.py (and its test, floorplan/guide_replay_test.py).
@@ -61,7 +62,9 @@
 #define GF_MAX_STEP_MM       40.0f
 #define GF_MAX_STEP_DEG      1.5f
 #define GF_FIT_MAX_RMS_MM    40.0f
-#define GF_PRIOR             1e-4f    // keeps unobserved directions (along a single wall) at zero
+#define GF_PRIOR_XY          1e-2f    // keeps the position along the walls at zero, also between two walls that are
+                                      // not quite parallel (1e-4 let 30 mm between them move the robot by 250 mm)
+#define GF_PRIOR_TH          1e-4f    // the same for the heading
 #define GF_MAX_HITS          300      // matched points kept for display (hub map)
 
 struct GfFrame { float driven; uint16_t first, n; };
@@ -95,6 +98,8 @@ struct GfResult {
   float dx, dy, dth;                // mm, mm, rad
   float blindMm;                    // mm driven without a correction before this one
   int   lines, matched;
+  int   guide[GF_MAX_LINES];        // the matched surfaces (numbers as in nav.txt: GUIDE lines, then DOOR lines) ...
+  float off[GF_MAX_LINES];          // ... and the distance of the seen line from each (mm), before the correction
 };
 
 static inline void gfInit(GuideFix& g) { memset(&g, 0, sizeof(g)); g.rng = 0x9E3779B9u; }
@@ -330,7 +335,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   // least squares about the robot: per point n.(p + d + dth J (p - r)) = d0, every line weighs the same.
   // Unknowns: dx, dy (mm) and dth * 1000 (the lever arm in metres keeps the numbers alike).
   // A door says nothing about the heading (no lever arm, the distance of the turned line).
-  double H[3][3] = {{GF_PRIOR, 0, 0}, {0, GF_PRIOR, 0}, {0, 0, GF_PRIOR}}, b[3] = {0, 0, 0};
+  double H[3][3] = {{GF_PRIOR_XY, 0, 0}, {0, GF_PRIOR_XY, 0}, {0, 0, GF_PRIOR_TH}}, b[3] = {0, 0, 0};
   for (int l = 0; l < nl; l++) {
     int k = guideOf[l];
     if (k < 0) continue;
@@ -364,10 +369,11 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
     if (sqrt(e2 / lines[l].n) > GF_FIT_MAX_RMS_MM) { g.st.badFit++; return res; }
   }
 
-  // apply a part: small steps while tracking, after a long stretch without guides up to half the gate
+  // apply a part: small steps while tracking, larger ones only as far as the gate was opened by driving blind
   double full[3] = {q[0], q[1], q[2] / 1000.0};
   double dx = GF_GAIN * full[0], dy = GF_GAIN * full[1], dth = GF_GAIN * full[2];
-  double stepMm = fmax(GF_MAX_STEP_MM, gate / 2), stepTh = fmax(GF_MAX_STEP_DEG, angle / 2) * M_PI / 180.0;
+  double stepMm = fmax(GF_MAX_STEP_MM, (gate - GF_GATE_MM) / 2);
+  double stepTh = fmax(GF_MAX_STEP_DEG, (angle - GF_MATCH_ANGLE_DEG) / 2) * M_PI / 180.0;
   double t = sqrt(dx * dx + dy * dy);
   if (t > stepMm) { dx *= stepMm / t; dy *= stepMm / t; }
   if (dth > stepTh) dth = stepTh;
@@ -397,6 +403,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   g.st.applied++;
   g.st.matched += nm;
   g.lastMatch = g.driven;
+  for (int l = 0, i = 0; l < nl; l++) if (guideOf[l] >= 0) { res.guide[i] = guideOf[l]; res.off[i++] = offOf[l]; }
   // what was not applied may still be there: keep the gate open for it
   // (a door ahead corrects only along the way: then the gate stays as it is for the walls beside the robot)
   if (!byDoor) {

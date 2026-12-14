@@ -35,7 +35,7 @@ from websockets.asyncio.client import connect
 
 from robofriend.robot_recording import pack_frame
 
-VERSION = "0.8.0-sim"
+VERSION = "0.8.4-sim"
 LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15, "route_pts": 1500,
           "marks": 32, "file": 32768, "chunk": 4096, "guides": 64, "doors": 24}
 SPACING_MM = 50.0
@@ -269,6 +269,7 @@ class SimRobot:
         self.x = self.y = self.th = 0.0          # mm, mm, rad (homebase frame)
         self.v = self.w = 0.0
         self.state = "IDLE"
+        self.pose_unsure = 0            # 1: position restored after a reset, 2: unknown (status "pu")
         self.node = 0                            # location the robot stands at (-1 = somewhere else)
         self.route = []
         self.route_active = False                # a goto is in progress: the hub shows the route
@@ -374,6 +375,8 @@ class SimRobot:
                 self.emit(error="busy")
             elif not self.nav:
                 self.emit(error="no_map_and_no_trained_path")
+            elif self.pose_unsure:
+                self.emit(error="position_unconfirmed" if self.pose_unsure == 1 else "position_unknown")
             else:
                 goal = self.find_node(arg)
                 if goal < 0:
@@ -413,9 +416,17 @@ class SimRobot:
                 elif n["th"] is not None:
                     self.th = math.radians(n["th"])
                 self.node = i
+                self.pose_unsure = 0
                 self.emit(event="relocalized_manually", mark=n["name"], map=1,
                           th_deg=round(math.degrees(self.th), 1),
                           heading="given" if heading is not None else "location" if n["th"] is not None else "kept")
+        elif cmd == "confirm":
+            if self.pose_unsure == 2:
+                self.emit(error="position_unknown")
+            else:
+                self.pose_unsure = 0
+                self.emit(event="pose_confirmed", x=round(self.x), y=round(self.y),
+                          th_deg=round(math.degrees(self.th), 1))
         elif cmd == "list":
             for i, n in enumerate(self.nav["nodes"] if self.nav else []):
                 self.emit(location=i, name=n["name"], x=round(n["x"]), y=round(n["y"]), th_deg=n["th"],
@@ -577,7 +588,7 @@ class SimRobot:
             "type": "status", "s": self.state, "x": round(self.x), "y": round(self.y), "th": round(th, 1),
             "v": round(self.v), "w": round(self.w, 2), "idx": self.route_i, "tgt": target,
             "at": self.nav["nodes"][self.node]["name"] if self.nav and 0 <= self.node < len(self.nav["nodes"]) else "",
-            "obst": 9999, "cliff": 9999, "blk": 0, "clf": 0, "fl": 1, "tof": 1, "imu": 1, "cal": 1,
+            "obst": 9999, "cliff": 9999, "blk": 0, "clf": 0, "fl": 1, "tof": 1, "imu": 1, "cal": 1, "pu": self.pose_unsure,
             "nm": 0, "pv": self.path_ver, "sv": 0, "ev": len(self.events),
             "src": "nav" if self.route_active else "path", "rssi": -55,
             "nav": {"ok": 1 if self.nav else 0, "crc": self.nav_crc,

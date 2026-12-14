@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
   ws.connect();
   std::string hello = lastOf("hello");
   check(has(hello, "\"role\":\"robot\"") && has(hello, "\"token\":\"tok\\\"en\"") && has(hello, "\"nodes\":32") &&
-        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"0.8.0\"") && has(hello, "\"guides\":64,\"doors\":24}"),
+        has(hello, "\"edges\":50") && has(hello, "\"marks\":32") && has(hello, "\"fw\":\"" VERSION "\"") && has(hello, "\"guides\":64,\"doors\":24}"),
         "hello carries role, escaped token, firmware version and limits");
   tick(20);
   check(countOf("status") == 0 && countOf("event") == 0, "nothing else is sent before the hub answers");
@@ -160,6 +160,37 @@ int main(int argc, char** argv) {
   tick(30);
   std::string st = lastOf("status");
   check(has(st, "\"mem\":{\"free\":151000,\"blk\":98000,\"min\":140000}"), "status reports the heap (free, largest block, lowest)");
+  check(has(st, "\"diag\":{\"rst\":") && has(st, "\"stk\":[") && st.back() == '}', "status reports the reset reason and the free stacks, and is complete");
+  check(has(st, "\"tofus\":"), "status reports how long a sensor frame takes");
+  { // breadcrumb: the newest complete one is used, a half written one is not
+    memset(diagRtc, 0, sizeof(diagRtc));
+    check(diagNewest(diagRtc) == nullptr, "no breadcrumb after a start without power");
+    diagBegin(); fakeNow += 30; diagTick(); fakeNow += 30; diagTick();
+    const DiagCrumb* c = diagNewest(diagRtc);
+    check(c && c->seq == 2 && c->boots == 1 && c->upMs == fakeNow && c->heapFree == 151000, "the breadcrumb holds the time and the memory");
+    diagRtc[0].upMs ^= 1;
+    c = diagNewest(diagRtc);
+    check(c && c->seq == 1, "a damaged breadcrumb is skipped, the one before is used");
+    diagBegin();
+    check(diag.boots == 2 && strstr(evBuf[(evSeq - 1) % EV_N], "\"event\":\"before_reset\""), "the next start reports it and counts the starts");
+    // a reset on the way: the position comes back, but no goal is taken before it is confirmed
+    Pose keep = pose;
+    state = ST_FOLLOW; setPose(12471, 2766, 24.4f * DEG_TO_RAD); fakeNow += 30; diagTick();
+    state = ST_IDLE; diagBegin();
+    diagUnplanned = true; startPose();
+    check(poseUnsure == 1 && fabsf(pose.x - 12471) < 1 && fabsf(pose.y - 2766) < 1 && fabsf(pose.th * RAD_TO_DEG - 24.4f) < 0.1f,
+          "after a brownout the robot continues at its last position");
+    int cal = P.calibrated; bool tofWas = tofAvailable; P.calibrated = 1; tofAvailable = true;
+    char g[] = "goto kitchen"; handleCommand(g);
+    check(state == ST_IDLE && strstr(evBuf[(evSeq - 1) % EV_N], "position_unconfirmed"), "... but takes no goal yet");
+    char cf[] = "confirm"; handleCommand(cf);
+    check(poseUnsure == 0, "... until the position is confirmed");
+    memset(&diagOld, 0, sizeof(diagOld)); startPose();
+    char cf2[] = "confirm"; handleCommand(cf2);
+    check(poseUnsure == 2 && navAt == -1, "without a stored state the position is unknown and cannot be confirmed");
+    diagUnplanned = false; startPose();
+    check(poseUnsure == 0 && pose.x == 0 && pose.y == 0, "a normal start is on the homebase");
+    P.calibrated = cal; tofAvailable = tofWas; setPose(keep.x, keep.y, keep.th); curIdx = 12; curIdxStale = false; }
   check(has(st, "\"s\":\"IDLE\"") && has(st, "\"x\":1234") && has(st, "\"y\":-56") && has(st, "\"th\":28.6") && has(st, "\"nm\":3") &&
         has(st, "\"nav\":{\"ok\":0"), "status carries state, pose in mm / degrees and the map state");
   check(countOf("event") >= 2 && has(lastOf("event"), "\\\"link\\\":\\\"up\\\""), "recent events are sent, the link-up note included");
@@ -199,7 +230,7 @@ int main(int argc, char** argv) {
     g_tofSnap[3 * 8 + 3] = 1000; g_tofSt[3 * 8 + 3] = 5;                 // one zone near the centre sees something 1 m away
     flush(); g_tofSeq++; tick(3);
     bool one = ws.bin.size() == 1 && ws.bin[0].size() == TOFREC_BYTES && ws.bin[0].substr(0, 4) == "TOFR";
-    check(one, "recording on: one frame per sensor frame, 468 bytes");
+    check(one, "recording on: one frame per sensor frame, 478 bytes");
     if (!one) printf("   %zu frames, first %zu bytes, last event %s\n", ws.bin.size(), ws.bin.empty() ? 0 : ws.bin[0].size(), lastEvent().c_str());
     if (one) {
       const uint8_t* f = (const uint8_t*)ws.bin[0].data();

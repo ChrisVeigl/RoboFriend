@@ -5,17 +5,21 @@ With "tofrec on" the robot sends one binary frame per sensor frame (15 per
 second). They are written to a file and can be laid over the floor plan,
 to see what the sensor really delivers along walls and through doors.
 
-Frame, 468 bytes, little endian:
+Frame, 478 bytes, little endian (468 from firmware before 0.8.2: without the last part):
     "TOFR", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg),
     uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones
     (row * 8 + column): uint8 status (5 = valid), int16 x, y, z in mm =
     the point in the robot frame (x forward from the axle centre, y left,
-    z above the floor); 0 0 0 without a distance.
+    z above the floor); 0 0 0 without a distance;
+    then the uncorrected odometry: int32 x mm, int32 y mm, int16 heading
+    (0.01 deg), in a frame of its own. With it other settings of the
+    correction at the guide walls can be tried out on the same drive.
 
 File (JSON lines): a header line
     {"type": "tofrec", "version": 1, "started": ..., "robot": ..., ...}
 then one line per frame
     {"t": ms, "x": mm, "y": mm, "th": deg, "s": state, "f": floor fitted,
+     "r": [x, y, th] (uncorrected odometry, from firmware 0.8.2),
      "z": [[zone, status, x, y, z], ...]}      (zones with a distance only)
 The pose is in the homebase frame, like everything the robot reports.
 
@@ -30,7 +34,8 @@ import time
 
 TAG = b"TOFR"
 HEAD_BYTES = 20
-FRAME_BYTES = HEAD_BYTES + 64 * 7
+OLD_FRAME_BYTES = HEAD_BYTES + 64 * 7        # firmware before 0.8.2
+FRAME_BYTES = OLD_FRAME_BYTES + 10
 STATES = ("IDLE", "TEACH", "FOLLOW", "ALIGN", "OVERRIDE", "SCAN", "CAL", "MANUAL")
 VALID = 5                        # zone status of a good measurement
 
@@ -43,7 +48,7 @@ MAX_RANGE_MM = 3500
 def parse_frame(data):
     """Binary frame -> {"t", "x", "y", "th", "s", "f", "z": [[zone, status, x, y, z], ...]} or None."""
 
-    if len(data) != FRAME_BYTES or data[:4] != TAG:
+    if len(data) not in (FRAME_BYTES, OLD_FRAME_BYTES) or data[:4] != TAG:
         return None
 
     ms, x, y, th, state, flags = struct.unpack_from("<IiihBB", data, 4)
@@ -53,12 +58,18 @@ def parse_frame(data):
         if zx or zy or zz:
             zones.append([i, status, zx, zy, zz])
 
-    return {"t": ms, "x": x, "y": y, "th": th / 100.0,
-            "s": STATES[state] if state < len(STATES) else str(state), "f": flags & 1, "z": zones}
+    frame = {"t": ms, "x": x, "y": y, "th": th / 100.0,
+             "s": STATES[state] if state < len(STATES) else str(state), "f": flags & 1}
+    if len(data) == FRAME_BYTES:
+        rx, ry, rth = struct.unpack_from("<iih", data, OLD_FRAME_BYTES)
+        frame["r"] = [rx, ry, rth / 100.0]
+    frame["z"] = zones
+
+    return frame
 
 
-def pack_frame(ms, x, y, th_deg, state, fitted, zones):
-    """The opposite of parse_frame (for the simulated robot). zones: {zone: (status, x, y, z)}."""
+def pack_frame(ms, x, y, th_deg, state, fitted, zones, raw=None):
+    """The opposite of parse_frame (for the simulated robot). zones: {zone: (status, x, y, z)}, raw: odometry."""
 
     data = bytearray(FRAME_BYTES)
     data[:4] = TAG
@@ -68,6 +79,8 @@ def pack_frame(ms, x, y, th_deg, state, fitted, zones):
         status, zx, zy, zz = zones.get(i, (255, 0, 0, 0))
         struct.pack_into("<Bhhh", data, HEAD_BYTES + i * 7, status,
                          *(max(-32768, min(32767, int(round(v)))) for v in (zx, zy, zz)))
+    rx, ry, rth = raw or (x, y, th_deg)
+    struct.pack_into("<iih", data, OLD_FRAME_BYTES, int(round(rx)), int(round(ry)), int(round(rth * 100)))
 
     return bytes(data)
 

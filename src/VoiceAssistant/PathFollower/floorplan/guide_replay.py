@@ -103,10 +103,12 @@ OVERLAP_MARGIN_M = 0.15
 OVERLAP_MIN = 0.7
 AMBIGUOUS_M = 0.10               # two guides whose distances differ less than this: drop the line
 GAIN = 0.5
+SET_POSE_MM = 400                # a jump of the recorded pose beyond this: it was set by hand ("at")
 MAX_STEP_M = 0.04
 MAX_STEP_DEG = 1.5
 FIT_MAX_RMS_M = 0.04
-PRIOR = 1e-4                     # keeps unobserved directions (along a single wall) at zero
+PRIOR_XY = 1e-2                  # keeps the position along the walls at zero, also between two walls that are not
+PRIOR_TH = 1e-4                  # quite parallel (with 1e-4, 3 cm between them moved the robot by 25 cm); heading
 
 COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
        'corr': (0, 160, 60), 'match': (216, 0, 200), 'start': (0, 0, 0)}
@@ -420,8 +422,14 @@ class Guides:
 
 # ================================================================ replay ============================
 def read_frames(path):
-    """Recording -> header, list of (x mm, y mm, th deg, points (k, 3) mm in the robot frame, valid only)."""
+    """
+    Recording -> header, list of (x mm, y mm, th deg, points (k, 3) mm in the robot frame, valid only).
+    From firmware 0.8.2 on the pose is the uncorrected odometry ("r"), so the replay does not work on poses the
+    robot has already corrected. It is joined to the robot's pose at the first frame, and again after a jump that
+    no correction makes (the robot was told where it stands).
+    """
     frames = []
+    A, last = None, None                                     # odometry frame -> homebase frame; last pose of the robot
     with open(path, encoding='utf-8') as f:
         try:
             head = json.loads(f.readline())
@@ -433,7 +441,15 @@ def read_frames(path):
             try:
                 fr = json.loads(line)
                 z = np.array([p[2:5] for p in fr['z'] if p[1] == so.VALID], float).reshape(-1, 3)
-                frames.append((float(fr['x']), float(fr['y']), float(fr['th']), z))
+                x, y, th = float(fr['x']), float(fr['y']), float(fr['th'])
+                if fr.get('r'):
+                    O = _T(float(fr['r'][0]), float(fr['r'][1]), math.radians(fr['r'][2]))
+                    if A is None or math.hypot(x - last[0], y - last[1]) > SET_POSE_MM:
+                        A = _T(x, y, math.radians(th)) @ np.linalg.inv(O)
+                    last = (x, y)
+                    x, y, th = _pose(A @ O)
+                    th = math.degrees(th)
+                frames.append((x, y, th, z))
             except (ValueError, KeyError, TypeError, IndexError):
                 continue
     return head, frames
@@ -562,7 +578,7 @@ def solve(matches, robot):
         b.append(-(S @ n - d))
         w.append(np.full(len(S), 1.0 / len(S)))
     A, b, w = np.vstack(A), np.concatenate(b), np.concatenate(w)
-    Hm = (A * w[:, None]).T @ A + PRIOR * np.eye(3)
+    Hm = (A * w[:, None]).T @ A + np.diag([PRIOR_XY, PRIOR_XY, PRIOR_TH])
     q = np.linalg.solve(Hm, (A * w[:, None]).T @ b)
     # residual of every line after the fit
     rms, i = [], 0
@@ -634,12 +650,12 @@ def replay(frames, guides, mappose, seed=1):
                         stats['applied'] += 1
                         blind_max = max(blind_max, driven - last_match)
                         last_match = driven
-                        # small steps while tracking; after a long stretch without guides the whole
-                        # error may be taken (up to half the gate in one step)
+                        # small steps while tracking, larger ones only as far as the gate was opened
+                        # by driving blind
                         full = q.copy()
                         q = q * GAIN
-                        step_m = max(max_step[0], gate / 2)
-                        step_th = max(max_step[1], math.radians(angle / 2))
+                        step_m = max(max_step[0], (gate - GATE_M) / 2)
+                        step_th = max(max_step[1], math.radians((angle - MATCH_ANGLE_DEG) / 2))
                         t = math.hypot(q[0], q[1])
                         if t > step_m:
                             q[:2] *= step_m / t
@@ -779,6 +795,9 @@ def replay_all(files, items, force=False):
             head, frames = read_frames(path)
         except (OSError, ValueError) as error:
             skipped.append(dict(file=name, why=str(error)))
+            continue
+        if so.old_geometry(head) and not force:
+            skipped.append(dict(file=name, why=so.old_geometry(head)))
             continue
         if head.get('nav_crc') and head['nav_crc'] != crc and not force:
             skipped.append(dict(file=name, why='recorded with another map on the robot; use --force to take it anyway'))

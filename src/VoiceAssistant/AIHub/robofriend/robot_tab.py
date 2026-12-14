@@ -73,6 +73,9 @@ DRIVE_KEYS = {"Up": "8", "Down": "2", "Left": "4", "Right": "6",
 ERROR_TEXT = {
     "busy": "the robot is busy", "run_cal_first": "the robot is not calibrated yet (Service: Calibrate)",
     "tof_required": "the distance sensor does not work", "unknown_location": "the robot does not know this location",
+    "position_unconfirmed": "after its reset the robot must know whether its position on the map is right "
+                            "(Drive: Position on the map is right, or Set...)",
+    "position_unknown": "the robot lost its position in a reset: tell it where it stands (Drive: Set...)",
     "unknown_mark": "the robot does not know this location",
     "not_near_a_path": "the robot is not near a path: drive it onto one, or tell it where it stands",
     "no_route": "there is no path to this location", "route_too_long": "the way is too long for the robot",
@@ -101,6 +104,15 @@ def memory_text(mem):
     return text
 
 
+RESET_REASONS = {
+    "power_on": "power switched on, or reset through the USB port / reset button", "external": "reset line",
+    "software": "update or restart command", "crash": "the firmware CRASHED",
+    "interrupt_watchdog": "the firmware was STUCK (interrupt watchdog)",
+    "task_watchdog": "the firmware was STUCK (task watchdog)", "watchdog": "the firmware was STUCK (watchdog)",
+    "brownout": "the supply VOLTAGE was too low",
+}
+
+
 def describe_event(data):
     """One line of the robot's console (a dict) -> (text for the log, tag) or None to hide it."""
 
@@ -111,6 +123,30 @@ def describe_event(data):
     event = data.get("event")
     mark = data.get("mark", "")
 
+    if event == "reset":
+        reason = data.get("reason")
+        bad = data.get("crashed") or reason == "brownout"
+        return f"Robot started: {RESET_REASONS.get(reason, reason)}", "error" if bad else "event"
+    if event == "before_reset":
+        return (f"Before that: {data.get('state')}, running {data.get('up_s', 0):.0f} s, memory "
+                f"{data.get('free', 0) // 1024} KB free, lowest {data.get('min', 0) // 1024} KB, "
+                f"{data.get('alloc_fails', 0)} failed requests, free stacks {data.get('stk')}"), "event"
+    if event == "crash":
+        return (f"{'Crash' if data.get('fresh') else 'Older crash stored on the robot'}: task {data.get('task')}, "
+                f"cause {data.get('cause')}. Decode it with PathFollower/decode_crash.py"), \
+               "error" if data.get("fresh") else "event"
+    if event == "pose_restored":
+        if not data.get("known"):
+            return "The reset wiped the robot's position: tell it where it stands", "error"
+        return ("Position from before the reset restored. Check it on the map, then confirm it or set the right one"
+                + (" (it was driving: it may stand a little further on)" if data.get("moving") else "")), "warn"
+    if event == "pose_confirmed":
+        return "Position confirmed", "good"
+    if data.get("floor") == "fit_rejected":
+        return (f"Floor measurement not used: {data.get('height_mm')} mm, {data.get('pitch_deg')} deg does not fit "
+                "the mounting of the distance sensor"), "event"
+    if data.get("floor") == "mounting":
+        return "Floor: the known mounting of the distance sensor is used, the floor in view fits it", "event"
     if event == "goto":
         if data.get("map"):
             return f"Driving to {mark} ({data.get('len_mm', 0) / 1000:.1f} m)", "event"
@@ -145,6 +181,8 @@ def describe_event(data):
     if event == "guide_found":
         return f"Guide wall found after {data.get('after_mm', 0) / 1000:.1f} m: position corrected by " \
                f"{math.hypot(data.get('dx', 0), data.get('dy', 0)):.0f} mm, {data.get('dth_deg', 0):.1f} deg", "event"
+    if event == "guide_step":
+        return None                                  # only for the robot log (robot_log.py)
     if event == "relocalized_manually":
         return f"The robot now stands on {mark}", "event"
     if event == "tofrec":
@@ -400,6 +438,10 @@ class RobotTab:
             row=0, column=1, padx=(4, 0))
         ttk.Label(f, text="Use this after you carried the robot, or when its position on the map is wrong.",
                   foreground="#777", wraplength=self.wrap, justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
+        # after a reset on the way: the robot restored its position, but waits until somebody has checked it
+        self.confirm_button = ttk.Button(f, text="Position on the map is right", command=self.confirm_position)
+        self.confirm_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.confirm_button.grid_remove()
 
         # ---- map on the robot ----
         f = ttk.LabelFrame(page, text="Map on the robot", padding=6)
@@ -1037,6 +1079,19 @@ class RobotTab:
 
     # ---- where the robot is ----
 
+    def confirm_position(self):
+        """The position the robot restored after a reset is right: it may drive again."""
+
+        if not self._need_robot():
+            return
+        link = self.link
+
+        def work():
+            ok, err = link.command("confirm", wait=2.0)
+            return None if ok else (f"The robot did not take the command ({err}).", "error")
+
+        self._background(work)
+
     def ask_at(self, name):
         """Dialog: the robot stands on this location - which way does it face?"""
 
@@ -1360,6 +1415,8 @@ class RobotTab:
                 if node and dist < 3000:
                     info = f"{dist / 1000:.1f} m from {node['name']}"
             warnings = []
+            if status.get("pu"):
+                warnings.append("check the position" if status["pu"] == 1 else "position unknown")
             if not status.get("cal"):
                 warnings.append("not calibrated")
             if not status.get("tof"):
@@ -1372,6 +1429,10 @@ class RobotTab:
                 info += "   ⚠ " + ", ".join(warnings)
         self.info_label.configure(text=info)
         self.resume_button.configure(state="normal" if state == "OVERRIDE" else "disabled")
+        if state and status.get("pu") == 1:
+            self.confirm_button.grid()
+        else:
+            self.confirm_button.grid_remove()
 
         # ---- the map on the robot ----
         nav = status.get("nav") or {}

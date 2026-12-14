@@ -73,6 +73,7 @@ src\VoiceAssistant\AIHub\
 │   ├── robot_tab.py          Robot tab of the window: live map, driving, upload, settings
 │   ├── robot_skill.py        driving by voice ("go to the kitchen")
 │   ├── robot_recording.py    recordings of the robot's distance sensor
+│   ├── robot_log.py          log file of the robot: events, memory, restarts (logs/robot_YYYYMMDD.jsonl)
 │   ├── robot_pi.py           the robot's Raspberry Pi: face, ears, sounds, camera tilt, live camera
 │   ├── live_tab.py           Live view tab of the window: robot camera, mood, ears, sounds, driving
 │   ├── box_view.py           camera and map pictures for the screens of the push-to-talk boxes

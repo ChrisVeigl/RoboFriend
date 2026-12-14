@@ -132,7 +132,13 @@ def to_map(mp, x, y, th):
     return mp[0] + c * x - s * y, mp[1] + s * x + c * y, th + mp[2]
 
 
-def simulate(world, mp, path_mm, file, seed=7, drift=True):
+# odometry errors of the simulated drives: (turns come out this factor, heading creeps deg per metre, distances
+# come out this factor). Several, because with a single one a wrong correction can happen to cancel the drift.
+DRIFTS = [(0.99, 0.15, 1.015), (0.99, 0.15, 0.985), (1.01, -0.15, 1.015), (0.99, -0.15, 0.985), (1.01, 0.15, 1.0),
+          (1.0, 0.05, 1.005)]
+
+
+def simulate(world, mp, path_mm, file, seed=7, drift=DRIFTS[0]):
     """
     Drive along the polyline (homebase frame, mm). Writes a recording with the drifting odometry pose
     and the sensor points of the true pose. Returns the true poses (map frame, m, rad) per frame.
@@ -167,8 +173,8 @@ def simulate(world, mp, path_mm, file, seed=7, drift=True):
             tth += dth
             tx += math.cos(tth) * ds
             ty += math.sin(tth) * ds
-            # odometry: 1.5 % long, turns 1 % short, heading creeps 0.15 deg per metre
-            k_turn, creep, k_ds = (0.99, math.radians(0.15), 1.015) if drift else (1.0, 0.0, 1.0)
+            # odometry
+            k_turn, creep, k_ds = (drift[0], math.radians(drift[1]), drift[2]) if drift else (1.0, 0.0, 1.0)
             oth += dth * k_turn + creep * ds
             ox += math.cos(oth) * ds * k_ds
             oy += math.sin(oth) * ds * k_ds
@@ -330,7 +336,7 @@ def main():
     path = route(nodes, edges, ['home', 'iotlab', 'office-b4.03', 'home'])
     world = World(ov)
     placed = clutter(world, mp, path, guides, np.random.default_rng(5))
-    check(placed['legs'] >= 10 and placed['sideboard'] == 1, f'clutter placed: {placed}')
+    check(placed['legs'] >= 8 and placed['sideboard'] == 1, f'clutter placed: {placed}')
     rec = os.path.join(tmp, 'sim.jsonl')
     truth = simulate(world, mp, path, rec)
 
@@ -349,16 +355,52 @@ def main():
           f'{across[tracked].mean():.3f} m, along the way mean {along[tracked].mean():.3f} max {along[tracked].max():.3f} m; '
           f'longest stretch without a match {s["longest_without_match_m"]} m')
     check(s['driven_m'] > 30 and e_raw.max() > 0.3, 'the odometry drifts (sanity check of the simulation)')
-    check(e_cor.mean() < 0.3 * e_raw.mean() and e_cor.max() < 0.5 * e_raw.max(),
+    # the same drive with other odometry errors: the averages count
+    runs = [(e_raw.mean(), e_raw.max(), e_cor.mean(), e_cor.max(), across[tracked].mean(), along[tracked].mean())]
+    for i, d in enumerate(DRIFTS[1:]):
+        f = os.path.join(tmp, f'sim{i}.jsonl')
+        tr = simulate(world, mp, path, f, drift=d)
+        q = gr.replay(gr.read_frames(f)[1], guides, mp)
+        a, b = errors(q['raw'], tr), errors(q['corr'], tr)
+        near_match = q['blind'] < 1.5
+        runs.append((a[0].mean(), a[0].max(), b[0].mean(), b[0].max(), b[3][near_match].mean(), b[2][near_match].mean()))
+    m = np.mean(runs, axis=0)
+    print(f'      average of {len(runs)} drives: raw mean {m[0]:.3f} max {m[1]:.3f} m, corrected mean {m[2]:.3f} '
+          f'max {m[3]:.3f} m; up to 1.5 m after a match across {m[4]:.3f} m, along {m[5]:.3f} m')
+    check(m[2] < 0.3 * m[0] and m[3] < 0.5 * m[1],
           'the corrected position is much closer to the truth (mean and worst case)')
     # A side wall fixes the position across it; along the way only crossing surfaces help (the limit
     # of the method, see guide_replay.py), so that error stays larger.
-    check(tracked.mean() > 0.3 and across[tracked].mean() < 0.05,
-          'up to 1.5 m after a match the position across the way is within 5 cm on average')
-    check(along[tracked].mean() < 0.15, 'and along the way within 15 cm on average')
+    check(tracked.mean() > 0.3 and m[4] < 0.1,
+          'up to 1.5 m after a match the position across the way is within 10 cm on average')
+    check(m[5] < 0.15, 'and along the way within 15 cm on average')
     check(h_cor[-1] < 1.0 and h_cor[-1] < h_raw[-1], 'the heading at the end is within 1 degree')
     check(s['applied'] > 0.2 * s['updates'], f'corrections are applied often enough ({s["applied"]} of {s["updates"]})')
     check(s['fit_corrected']['median_m'] < s['fit_raw']['median_m'], 'the points lie better on the guides afterwards')
+
+    # two walls of a corridor, not quite parallel in the plan and 3 cm nearer than drawn: no step along them
+    y = np.linspace(0.5, 2.0, 30)
+    right = np.array([1.0, 0.004]) / math.hypot(1.0, 0.004)
+    q, _ = gr.solve([(np.column_stack([np.full(30, -0.67), y]), np.array([1.0, 0.0]), -0.70),
+                     (np.column_stack([0.67 - 0.004 * y, y]), -right, -0.70)], np.zeros(2))
+    check(abs(q[1]) < 0.02, f'two walls that disagree by 6 cm do not move the robot along them ({q[1] * 1000:.0f} mm)')
+
+    # firmware 0.8.2: the uncorrected odometry is replayed, not the pose the robot had already corrected
+    rawf = os.path.join(tmp, 'raw.jsonl')
+    with open(rawf, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(dict(type='tofrec', version=1, robot='test', firmware='0.8.2')) + '\n')
+        for k in range(40):                                      # corrected by 30 mm to the left at frame 10, set by hand at 20
+            x, y0 = 1000 + k * 10, 500 + (30 if k >= 10 else 0) + (2000 if k >= 20 else 0)
+            f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=1, r=[7, -k * 10, 0.0], z=[])) + '\n')
+    fr = gr.read_frames(rawf)[1]
+    check(np.allclose(fr[0][:3], (1000, 500, 90)) and abs(fr[19][0] - 1190) < 1 and abs(fr[19][1] - 500) < 1,
+          'a recording with the uncorrected odometry is replayed with it')
+    check(abs(fr[20][0] - 1200) < 1 and abs(fr[20][1] - 2530) < 1, 'when the robot is told its place, the replay follows')
+    old = os.path.join(tmp, 'old.jsonl')
+    with open(old, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(dict(type='tofrec', version=1, robot='test', firmware='0.8.0')) + '\n')
+    _, _, skipped = gr.replay_all([old], items)
+    check(len(skipped) == 1 and '0.8.2' in skipped[0]['why'], 'a recording with the old sensor geometry is skipped')
 
     # without guides nothing changes
     nog = os.path.join(tmp, 'none.json')

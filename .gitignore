@@ -10,3 +10,4 @@ voices
 whisper-small
 src/VoiceAssistant/AIHub/memory/
 __pycache__
+src/VoiceAssistant/AIHub/logs/

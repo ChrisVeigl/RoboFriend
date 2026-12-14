@@ -136,7 +136,7 @@ def main():
     sim = SimThread(port, "secret", speed=8.0)
     check(wait_for(lambda: link.responding), "the simulated robot connects and reports its status")
     snap = link.snapshot()
-    check(snap["name"] == "sim" and snap["firmware"] == "0.8.0-sim" and snap["limits"]["nodes"] == 32
+    check(snap["name"] == "sim" and snap["firmware"] == "0.8.4-sim" and snap["limits"]["nodes"] == 32
           and snap["limits"]["edges"] == 50 and snap["limits"]["guides"] == 64, "name, firmware version and limits are known")
     check(wait_for(lambda: link.settings.get("vCruise", {}).get("v") == 100), "settings arrive after the connection")
     check(wait_for(lambda: any(d and d.get("link") == "up" for _, d, _ in link.events_after(0))),
@@ -194,6 +194,18 @@ def main():
     check(link.rev["status"] - rev >= 5, "status updates keep coming")
     ok, err = link.command("at home", wait=2)
     check(ok and wait_for(lambda: link.pose()[:2] == (0, 0)), "\"at home\" puts the robot back on the homebase")
+
+    # ---- after a reset on the way the position must be confirmed ----
+    for unsure, error in ((1, "position_unconfirmed"), (2, "position_unknown")):
+        sim.robot.pose_unsure = unsure
+        check(wait_for(lambda: link.status.get("pu") == unsure), f"the status reports pu {unsure}")
+        seq = link.last_event_seq()
+        link.goto(goal_name)
+        check(wait_for(lambda: any(d and d.get("error") == error for _, d, _ in link.events_after(seq)))
+              and link.status["s"] == "IDLE", f"the robot does not drive: {error}")
+        link.command("confirm" if unsure == 1 else "at home", wait=2)
+        check(wait_for(lambda: link.status.get("pu") == 0), "... until the position is " +
+              ("confirmed" if unsure == 1 else "set"))
 
     # ---- driving to a location ----
     expected = route_points(nav, 0, goal)

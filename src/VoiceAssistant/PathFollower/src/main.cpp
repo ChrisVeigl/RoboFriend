@@ -1,5 +1,5 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.8.0
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.8.4
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
@@ -61,7 +61,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.8.0"
+#define VERSION "0.8.4"
 
 // ============================================================================
 // CONFIGURATION
@@ -117,9 +117,14 @@
 #define TOF_ROW0_IS_TOP        false   // initial guess (Robofriend: column 0 looks lowest); "floorcal" tests both
 #define TOF_TRANSPOSED         true    // initial guess: sensor turned 90 deg (rows run left-right, the columns
                                        // up-down), as on the Robofriend; "floorcal" tests both
-#define FLOOR_MAX_ROLL_DEG     15.0f   // a floor fit that leans more than this sideways is rejected
-#define TOF_FALLBACK_HEIGHT_MM 400.0f  // used only if the floor plane cannot be fitted (Robofriend, measured
-#define TOF_FALLBACK_PITCH_DEG -24.0f  //   from a ToF frame: 400 mm, 24 deg down; + = tilted up)
+// How the sensor is mounted (Robofriend: from ToF frames, 47 cm checked with a tape measure; pitch + = tilted up).
+// On the homebase only three lines of zones see the floor, close to each other: a few mm of noise can tilt the
+// fitted plane by 4 deg. A fit farther from this mounting than the limits is therefore not used.
+#define TOF_FALLBACK_HEIGHT_MM 468.0f
+#define TOF_FALLBACK_PITCH_DEG -24.0f
+#define FLOOR_HEIGHT_TOL_MM    25.0f
+#define FLOOR_PITCH_TOL_DEG    2.5f
+#define FLOOR_ROLL_TOL_DEG     4.0f
 #define DEF_TOF_OFFSET_X_MM        70.0f   // ToF distance in front of the wheel-axle centre
 
 // ---- Obstacles ----
@@ -185,6 +190,7 @@
 
 // ---- Pose correction while driving against the guide surfaces of the map (guide_fix.h) ----
 #define DEF_GUIDE_ON            true       // setting "guideOn"; does nothing without GUIDE lines in nav.txt
+#define GUIDE_STEP_MM           30.0f      // "guide_step" event (for the robot log): a correction larger than this
 #define GUIDE_FOUND_MM          2000.0f    // "guide_found" event: first correction after this distance without one
 
 // ---- Storage (limits shared with the floor-plan editor: nav_limits.h) ----
@@ -270,7 +276,11 @@ static PathData rec;      // recording buffer
 static bool     recMerge = false;
 
 static Pose     pose = {0, 0, 0};
+static Pose     rawPose = {0, 0, 0};       // odometry + gyro only, never corrected or set (for recordings)
 static float    yawRef = 0;
+// After a reset on the way (brownout, crash) the robot is not on the homebase. 1: the position before the reset was
+// restored, 2: it is not known. Until "confirm" or "at" it takes no goal.
+static uint8_t  poseUnsure = 0;
 static int32_t  lastTicks[2] = {0, 0};
 static float    vMeas[2] = {0, 0};
 static float    tgt[2]   = {0, 0};
@@ -304,6 +314,10 @@ static bool     tofStale = true;
 // Sensors
 SparkFun_VL53L5CX sensor;
 VL53L5CX_ResultsData measurementData;
+#ifdef VL53L5CX_MAX_RESULTS_SIZE
+static_assert(VL53L5CX_MAX_RESULTS_SIZE == 316, "the VL53L5CX_DISABLE_* flags of platformio.ini are missing");
+#endif
+static volatile uint32_t g_tofReadUs = 0;      // longest transfer of a sensor frame since the last status
 MPU6050 imu(MPU_ADDR_PRIMARY);
 static bool imuAvailable = false;
 static bool tofAvailable = false;
@@ -341,6 +355,7 @@ static volatile float    g_imuNoise2 = 0;       // mean square of the yaw rate w
 // 34 KB there left too little for the main task (boot loop "assert failed: esp_startup_start_app_common").
 static GuideFix* gf = nullptr;
 static uint32_t  gfSeqSeen = 0;
+static float     gfSumMm = 0;                  // all corrections added up: grows fast if they fight each other
 static uint32_t  gfMaxUs = 0;                  // longest gfFrame() call (main loop time, "guide" shows it)
 
 // Runtime settings: defaults come from the DEF_* constants above, editable in the voice assistant
@@ -417,6 +432,8 @@ static void emit(const char* fmt, ...) {
   Serial.println(buf);
   logPush(buf);
 }
+
+#include "diag.h"                          // reset reason, breadcrumb, stored crash, memory figures
 
 static inline float wrapPi(float a) {
   while (a > PI) a -= TWO_PI;
@@ -738,16 +755,19 @@ static void i2cBusRecover() {
 // Zone index (row * 8 + column of the sensor) from the azimuth index (left/right) and the elevation index
 static inline int zoneIndex(int az, int el, bool transposed) { return transposed ? az * 8 + el : el * 8 + az; }
 
-// Unit ray of zone (r, c) (sensor row and column) in the sensor frame: x forward, y left, z up
+// Direction of zone (r, c) (sensor row and column) in the sensor frame: x forward, y left, z up. The VL53L5CX
+// reports the distance PERPENDICULAR to the sensor, not along the ray (a flat wall straight ahead gives the same
+// value in all zones). So the direction is scaled to x = 1: reported distance * direction = the point. (Up to
+// firmware 0.8.1 it was a unit vector: walls at the side came out up to 13 % too near, the floor curved.)
 static void zoneDir(int r, int c, bool row0Top, float* d, bool transposed = false) {
   const float step = 5.625f * DEG_TO_RAD;
   int ai = transposed ? r : c;                        // index across (left/right)
   int ei = transposed ? c : r;                        // index up/down
   float az = (TOF_COL0_IS_LEFT ? (3.5f - ai) : (ai - 3.5f)) * step;
   float el = (row0Top ? (3.5f - ei) : (ei - 3.5f)) * step;
-  d[0] = cosf(el) * cosf(az);
-  d[1] = cosf(el) * sinf(az);
-  d[2] = sinf(el);
+  d[0] = 1.0f;
+  d[1] = tanf(az);
+  d[2] = tanf(el) / cosf(az);
 }
 
 // Robot-frame basis from the floor normal: xh = forward along the floor, yh = left
@@ -768,8 +788,8 @@ static void floorStore(const FloorModel& m) {
   portEXIT_CRITICAL(&g_mux);
 }
 
-static void floorFallback() {
-  FloorModel m;
+// The plane of the known mounting, without floor zones
+static void floorMounting(FloorModel& m) {
   memset(&m, 0, sizeof(m));
   float p = TOF_FALLBACK_PITCH_DEG * DEG_TO_RAD;
   m.n[0] = sinf(p); m.n[1] = 0; m.n[2] = cosf(p);
@@ -779,6 +799,11 @@ static void floorFallback() {
   m.fitted = false;
   m.floorMask = 0;
   floorBasis(m);
+}
+
+static void floorFallback() {
+  FloorModel m;
+  floorMounting(m);
   floorStore(m);
 }
 
@@ -899,6 +924,36 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
   return cnt;
 }
 
+static float floorPitchDeg(const FloorModel& m) { return asinf(constrain(m.n[0], -1.0f, 1.0f)) * RAD_TO_DEG; }
+static float floorRollDeg(const FloorModel& m)  { return asinf(constrain(m.n[1], -1.0f, 1.0f)) * RAD_TO_DEG; }
+
+// Is this fit possible with the known mounting?
+static bool floorPlausible(const FloorModel& m) {
+  return fabsf(m.h0 - TOF_FALLBACK_HEIGHT_MM) <= FLOOR_HEIGHT_TOL_MM &&
+         fabsf(floorPitchDeg(m) - TOF_FALLBACK_PITCH_DEG) <= FLOOR_PITCH_TOL_DEG && fabsf(floorRollDeg(m)) <= FLOOR_ROLL_TOL_DEG;
+}
+
+// Does the sensor see the floor where the known mounting expects it? Then that plane is used, with the zones
+// that see it. Returns their number, 0 if they do not match (the sensor was mounted differently, no floor in view).
+static int floorFromMounting(const float* md, const bool* ok, FloorModel& out) {
+  floorMounting(out);
+  int cnt = 0, nrows = 0;
+  uint8_t rows = 0;
+  for (int i = 0; i < 64; i++) {
+    if (!ok[i]) continue;
+    float d[3];
+    zoneDir(i / 8, i % 8, out.row0Top, d, out.transposed);
+    if (fabsf(md[i] * dot3(out.n, d) + out.h0) >= 20.0f + 0.03f * md[i]) continue;
+    cnt++;
+    out.floorMask |= (1ULL << i);
+    rows |= (1 << (out.transposed ? i % 8 : i / 8));
+  }
+  for (int r = 0; r < 8; r++) if (rows & (1 << r)) nrows++;
+  if (cnt < 12 || nrows < 3) return 0;
+  out.fitted = true;
+  return cnt;
+}
+
 // Averages a few frames, fits the floor plane for both row orders, keeps the better one
 static bool floorCalibrate() {
   if (!tofAvailable) { emit("{\"floor\":\"failed\",\"reason\":\"no_tof\"}"); return false; }
@@ -941,21 +996,34 @@ static bool floorCalibrate() {
   int nOk = 0;
   for (int i = 0; i < 64; i++) if (ok[i]) nOk++;
   // Four hypotheses: row order top/bottom x sensor upright/turned 90 deg. A turned sensor read as upright
-  // also gives a plane, but one that leans strongly sideways: fits with more roll than FLOOR_MAX_ROLL_DEG are
-  // rejected. The initial guess (first hypothesis) wins ties.
+  // also gives a plane, but one that leans sideways: only fits that agree with the known mounting count
+  // (floorPlausible). The initial guess (first hypothesis) wins ties.
   FloorModel h[4];
   int inl[4];
-  int best = -1;
+  int best = -1, worst = -1;                          // worst: the rejected fit with the most zones
   for (int k = 0; k < 4; k++) {
     bool tr = (k < 2) ? TOF_TRANSPOSED : !TOF_TRANSPOSED;
     bool top = (k % 2 == 0) ? TOF_ROW0_IS_TOP : !TOF_ROW0_IS_TOP;
     inl[k] = fitFloor(top, md, ok, h[k], tr);
-    if (inl[k] && fabsf(asinf(constrain(h[k].n[1], -1.0f, 1.0f)) * RAD_TO_DEG) > FLOOR_MAX_ROLL_DEG) inl[k] = -inl[k];
+    if (inl[k] && !floorPlausible(h[k])) {
+      if (worst < 0 || inl[k] > -inl[worst]) worst = k;
+      inl[k] = -inl[k];
+    }
     if (inl[k] >= 12 && (best < 0 || inl[k] > inl[best] + 3)) best = k;
   }
   if (best < 0) {
+    FloorModel m;
+    int cnt = floorFromMounting(md, ok, m);
+    if (worst >= 0)
+      emit("{\"floor\":\"fit_rejected\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"transposed\":%d}",
+           h[worst].h0, floorPitchDeg(h[worst]), floorRollDeg(h[worst]), -inl[worst], h[worst].transposed ? 1 : 0);
+    if (cnt) {
+      floorStore(m);
+      emit("{\"floor\":\"mounting\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"zones\":%d}", m.h0, floorPitchDeg(m), cnt);
+      return true;
+    }
     // valid = zones with status 5 in at least half of the frames; inliers per hypothesis (0 = no plane 15..600 mm
-    // below the sensor spanning 3 elevation lines; negative = plane found but leaning too far sideways)
+    // below the sensor spanning 3 elevation lines; negative = plane found, but not possible with the known mounting)
     emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers\":{\"%s\":%d,\"%s\":%d,\"%s\":%d,\"%s\":%d}}",
          frames, nOk,
          TOF_TRANSPOSED ? "turned_top" : "upright_top", inl[0], TOF_TRANSPOSED ? "turned_bottom" : "upright_bottom", inl[1],
@@ -1051,10 +1119,15 @@ static void processTof() {
 // Sensor task: the only code that touches the I2C bus after setup()
 static void sensorTask(void*) {
   for (;;) {
+    g_sensBeat = millis();
     if (g_i2cQuiet) { vTaskDelay(5); continue; }       // a restart is coming: no transfer may be cut off
     if (imuAvailable) updateImu();
     if (tofAvailable && sensor.isDataReady()) {
-      if (sensor.getRangingData(&measurementData)) processTof();
+      uint32_t t0 = micros();
+      bool got = sensor.getRangingData(&measurementData);
+      uint32_t us = micros() - t0;
+      if (us > g_tofReadUs) g_tofReadUs = us;
+      if (got) processTof();
     }
     vTaskDelay(1);
   }
@@ -1085,6 +1158,11 @@ static void odomUpdate(float dt) {
   pose.x += ds * cosf(thMid);
   pose.y += ds * sinf(thMid);
   pose.th = thNew;
+  float rawTh = imuAvailable ? P.yawSign * g_yaw : rawPose.th + (dR - dL) / P.wheelBase;
+  float rawMid = 0.5f * (rawPose.th + rawTh);
+  rawPose.x += ds * cosf(rawMid);
+  rawPose.y += ds * sinf(rawMid);
+  rawPose.th = rawTh;
 
   if (dL == 0 && dR == 0 && fabsf(cmdV) < 1.0f && fabsf(cmdW) < 0.01f) stillTime += dt;
   else stillTime = 0;
@@ -1211,7 +1289,7 @@ static void guideTick() {
   if (seq == gfSeqSeen) return;
   gfSeqSeen = seq;
   bool driving = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || state == ST_MANUAL;
-  if (!driving || !cfg.guideOn || !navLoaded || navSurfaces(nav) == 0 || !fm.fitted) return;
+  if (!driving || !cfg.guideOn || !navLoaded || navSurfaces(nav) == 0 || !fm.fitted || poseUnsure == 2) return;
 
   float zx[64], zy[64], zz[64];
   int n = 0;
@@ -1229,6 +1307,15 @@ static void guideTick() {
   if (!r.applied) return;
   setPose(pose.x + r.dx, pose.y + r.dy, pose.th + r.dth);   // the rotation is about the robot
   hitVer++;
+  float step = hyp(r.dx, r.dy);
+  gfSumMm += step;
+  if (step > GUIDE_STEP_MM) {                                // which surfaces, and how far off each was
+    char w[110] = "";
+    int o = 0;
+    for (int i = 0; i < r.matched; i++) o += snprintf(w + o, sizeof(w) - o, "%s[%d,%.0f]", i ? "," : "", r.guide[i], r.off[i]);
+    emit("{\"event\":\"guide_step\",\"x\":%.0f,\"y\":%.0f,\"dx\":%.0f,\"dy\":%.0f,\"dth_deg\":%.1f,\"blind_mm\":%.0f,\"walls\":[%s]}",
+         pose.x, pose.y, r.dx, r.dy, r.dth * RAD_TO_DEG, r.blindMm, w);
+  }
   if (r.blindMm >= GUIDE_FOUND_MM)
     emit("{\"event\":\"guide_found\",\"after_mm\":%.0f,\"dx\":%.0f,\"dy\":%.0f,\"dth_deg\":%.1f,\"walls\":%d}",
          r.blindMm, r.dx, r.dy, r.dth * RAD_TO_DEG, r.matched);
@@ -1414,6 +1501,7 @@ static const char* jsonName(char* out, size_t size, const char* in) {
 
 // Map location the robot stands on (-1 = none), from the pose
 static void navAtFromPose() {
+  if (poseUnsure == 2) { navAt = -1; return; }           // lost in a reset
   navAt = -1;
   if (!navLoaded) return;
   float d = 0;
@@ -1807,6 +1895,7 @@ static void calibrate() {
   P.calibrated = 1;
   saveBlob("/params.bin", &P, sizeof(P));
   setPose(0, 0, 0);
+  poseUnsure = 0;
   lastTicks[0] = ticks(0); lastTicks[1] = ticks(1);
   state = ST_IDLE;
   emit("{\"cal\":\"done\",\"note\":\"put the robot back on the homebase; run 'dist' and 'scale' to tune distance\"}");
@@ -2088,6 +2177,7 @@ static void printHelp() {
   Serial.println(F("  goto <name|id>       drive to a location of the map (or, if the map does not know it, of the taught route)"));
   Serial.println(F("  resume               (override) rejoin the path and continue"));
   Serial.println(F("  at <name|id> [@deg]  tell the robot it is standing at that location (optional heading in degrees)"));
+  Serial.println(F("  confirm              the position restored after a reset is right (it takes no goal before)"));
   Serial.println(F("  list                 locations of the map and marks of the taught route"));
   Serial.println(F("  guide                pose correction against the guide surfaces: counters, distance since the last one"));
   Serial.println(F("  clear                delete the stored path"));
@@ -2164,6 +2254,7 @@ static void startTeach(bool merge) {
   memset(&rec, 0, sizeof(rec));
   recMerge = merge;
   setPose(0, 0, 0);                     // frame anchored at the homebase
+  poseUnsure = 0;
   guideReset();
   navAtFromPose();
   recAppend(0, 0);
@@ -2278,6 +2369,11 @@ static void startGoto(const char* arg) {
   if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
   if (!P.calibrated) { emit("{\"error\":\"run_cal_first\"}"); return; }
   if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
+  if (poseUnsure) {
+    emit(poseUnsure == 1 ? "{\"error\":\"position_unconfirmed\",\"hint\":\"restored after a reset: confirm, or at <name>\"}"
+                         : "{\"error\":\"position_unknown\",\"hint\":\"lost in a reset: at <name>\"}");
+    return;
+  }
 
   // Locations of the map come first; a taught route serves the names the map does not know
   int node = (navLoaded && arg) ? navFindNode(nav, arg) : -1;
@@ -2337,6 +2433,7 @@ static void cmdAt(char* arg) {
     char nm[NAME_JSON_LEN];
     setPose(nd.x, nd.y, hasTh ? th : nd.hasTh ? nd.th : pose.th);
     guideReset();
+    poseUnsure = 0;
     navAt = node;
     curIdxStale = true;
     emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":1,\"th_deg\":%.1f,\"heading\":\"%s\"}",
@@ -2348,10 +2445,34 @@ static void cmdAt(char* arg) {
   if (m < 0) { emit(navLoaded ? "{\"error\":\"unknown_location\"}" : "{\"error\":\"unknown_mark\"}"); return; }
   setPose(path.marks[m].x, path.marks[m].y, hasTh ? th : path.marks[m].th);
   guideReset();
+  poseUnsure = 0;
   curIdx = path.marks[m].idx;
   curIdxStale = false;
   navAtFromPose();
   emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":0}", path.marks[m].name);
+}
+
+// confirm: the position restored after a reset is right
+static void cmdConfirm() {
+  if (poseUnsure == 2) { emit("{\"error\":\"position_unknown\",\"hint\":\"lost in a reset: at <name>\"}"); return; }
+  poseUnsure = 0;
+  emit("{\"event\":\"pose_confirmed\",\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f}", pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG);
+}
+
+// Where is the robot after a start? On the homebase - unless the start was a reset on the way.
+static void startPose() {
+  setPose(0, 0, 0);
+  poseUnsure = 0;
+  curIdx = 0;
+  if (diagUnplanned) {
+    bool known = diagOld.magic == DIAG_MAGIC && diagOld.poseUnsure != 2;
+    poseUnsure = known ? 1 : 2;
+    if (known) setPose(diagOld.x, diagOld.y, diagOld.th * 0.01f * DEG_TO_RAD);
+    curIdxStale = true;                                // a taught route is joined at its nearest point
+    emit("{\"event\":\"pose_restored\",\"known\":%d,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,\"moving\":%d}",
+         known ? 1 : 0, pose.x, pose.y, pose.th * RAD_TO_DEG, known && diagOld.moving ? 1 : 0);
+  }
+  navAtFromPose();
 }
 
 static void teleKey(char ch) {
@@ -2428,6 +2549,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "goto"))    startGoto(arg);
   else if (!strcmp(line, "resume"))  { if (state == ST_OVERRIDE) resumeNavigation(); else emit("{\"error\":\"not_in_override\"}"); }
   else if (!strcmp(line, "at"))      cmdAt(arg);
+  else if (!strcmp(line, "confirm")) cmdConfirm();
   else if (!strcmp(line, "guide"))   printGuide();
   else if (!strcmp(line, "tofrec")) {
     if (arg) g_tofRec = !strcasecmp(arg, "on");
@@ -2577,7 +2699,6 @@ static void linkSendC(const char* s) { ws.sendTXT(s, strlen(s)); }
 
 // Link diagnostics (written by the link task)
 static volatile uint32_t g_linkLoops = 0, g_wsConnects = 0, g_wsDisconnects = 0, g_wsRestarts = 0;
-static TaskHandle_t linkTaskHandle = nullptr;
 
 static void printWifi() {
   bool up = (WiFi.status() == WL_CONNECTED);
@@ -2632,22 +2753,32 @@ static void sendStatus() {
   char tg[NAME_JSON_LEN] = "", at[NAME_JSON_LEN] = "";
   if (navTgt) jsonName(tg, sizeof(tg), goal.name);
   if (navLoaded && navAt >= 0 && navAt < nav.nNodes) jsonName(at, sizeof(at), nav.nodes[navAt].name);
-  char b[780];
+  uint32_t loopMax = g_loopMaxMs;
+  g_loopMaxMs = 0;
+  uint32_t tofUs = g_tofReadUs;
+  g_tofReadUs = 0;
+  char b[1000];
   snprintf(b, sizeof(b),
     "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
     "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
-    "\"cal\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
+    "\"cal\":%d,\"pu\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
     "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"guides\":%d,\"doors\":%d},"
-    "\"gf\":{\"on\":%d,\"n\":%lu,\"blind\":%.0f},"
-    "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},\"rec\":%d,\"up\":%lu}",
+    "\"gf\":{\"on\":%d,\"n\":%lu,\"blind\":%.0f,\"sum\":%.0f,\"bad\":%lu},"
+    "\"mem\":{\"free\":%lu,\"blk\":%lu,\"min\":%lu},"
+    "\"diag\":{\"rst\":\"%s\",\"starts\":%lu,\"stk\":[%lu,%lu,%lu],\"af\":%lu,\"as\":%lu,\"loop\":%lu,\"wsd\":%lu,\"bad\":[%lu,%lu],\"tofus\":%lu},"
+    "\"rec\":%d,\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
-    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, path.nMarks,
+    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, (int)poseUnsure, path.nMarks,
     (unsigned long)pathVer, (unsigned long)hitVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
     navGridBytes > 0 ? 1 : 0, navLoaded ? nav.nGuides : 0, navLoaded ? nav.nDoors : 0,
-    cfg.guideOn ? 1 : 0, (unsigned long)(gf ? gf->st.applied : 0), gf ? gfBlind(*gf) : 0.0f, memFree, memBlk, memLow, g_tofRec ? 1 : 0, (unsigned long)(millis() / 1000));
+    cfg.guideOn ? 1 : 0, (unsigned long)(gf ? gf->st.applied : 0), gf ? gfBlind(*gf) : 0.0f, gfSumMm, (unsigned long)(gf ? gf->st.badFit : 0), memFree, memBlk, memLow,
+    diagReason, (unsigned long)diag.boots, (unsigned long)diag.stk[0], (unsigned long)diag.stk[1], (unsigned long)diag.stk[2],
+    (unsigned long)g_allocFails, (unsigned long)g_allocSize, (unsigned long)loopMax, (unsigned long)g_wsDisconnects,
+    (unsigned long)enc[0].bad, (unsigned long)enc[1].bad, (unsigned long)tofUs,
+    g_tofRec ? 1 : 0, (unsigned long)(millis() / 1000));
   linkSendC(b);
 }
 
@@ -2722,13 +2853,15 @@ static void sendHits() {
   hitSent = ver;
 }
 
-// Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 468 bytes).
+// Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 478 bytes).
 //   "TOFR", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
 //   uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones (row * 8 + column):
 //   uint8 status (5 = valid), int16 x, y, z in mm: the point in the robot frame (x forward from the axle
 //   centre, y left, z above the floor); 0 0 0 without a distance.
+//   At the end the uncorrected odometry: int32 x mm, int32 y mm, int16 heading (0.01 deg), in a frame of its own
+//   (start of the robot). With it, other settings of the guide correction can be tried out on the recording.
 #define TOFREC_HEAD  20
-#define TOFREC_BYTES (TOFREC_HEAD + 64 * 7)
+#define TOFREC_BYTES (TOFREC_HEAD + 64 * 7 + 10)
 static uint32_t tofRecSeq = 0;
 
 static void sendTofRec() {
@@ -2766,6 +2899,9 @@ static void sendTofRec() {
     *q++ = st[i];
     put16(lroundf(xr)); put16(lroundf(yr)); put16(lroundf(zr));
   }
+  put32((uint32_t)(int32_t)lroundf(rawPose.x));
+  put32((uint32_t)(int32_t)lroundf(rawPose.y));
+  put16(lroundf(wrapPi(imuAvailable ? P.yawSign * yawF : rawPose.th) * RAD_TO_DEG * 100.0f));
   if (q - buf == TOFREC_BYTES) ws.sendBIN(buf, TOFREC_BYTES);
 }
 
@@ -3081,6 +3217,7 @@ static void linkTick() {
 
 static void linkTask(void*) {
   for (;;) {
+    g_linkBeat = millis();
     linkTick();
     vTaskDelay(2);
   }
@@ -3154,6 +3291,7 @@ void setup() {
   Serial.begin(115200);
   delay(800);
   emit("{\"status\":\"booting\",\"dev\":\"pathfollower\",\"v\":\"%s\"}", VERSION);
+  diagBegin();                                        // why this start: reset reason, last state, stored crash
 
   if (!LittleFS.begin(true)) emit("{\"error\":\"littlefs_failed\"}");
   if (!allocBuffers()) {
@@ -3220,7 +3358,7 @@ void setup() {
   }
 
   floorFallback();                                    // valid model before the sensor task starts
-  xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, nullptr, 2, &sensorTaskH, 0);
 
   // Fit the real floor plane (robot standing still on the homebase)
   if (tofAvailable) {
@@ -3232,17 +3370,16 @@ void setup() {
   if (!OTA_PASSWORD[0])
     emit("{\"warning\":\"ota_off\",\"note\":\"set OTA_PASSWORD in robofriend_secrets.h to allow updates over WiFi\"}");
 
-  setPose(0, 0, 0);
-  navAtFromPose();                                    // the robot starts on the homebase
+  startPose();
   lastTicks[0] = ticks(0);
   lastTicks[1] = ticks(1);
-  curIdx = 0;
   lastCtl = millis();
 
   emit("{\"status\":\"ready\",\"note\":\"type help\"}");
 }
 
 void loop() {
+  diagTick();
   // Firmware update over WiFi in progress: robot stopped, no commands until the restart
   static bool otaWas = false;
   static uint8_t otaShown = 0;

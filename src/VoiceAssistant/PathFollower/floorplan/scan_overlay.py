@@ -88,6 +88,17 @@ def read_mappose():
     return float(m.group(1)) / 1000, float(m.group(2)) / 1000, math.radians(float(m.group(3))), zlib.crc32(data)
 
 
+def old_geometry(head):
+    """
+    Reason to skip a recording of a real robot with firmware before 0.8.2, or None. That firmware took the sensor's
+    distance as the length of the ray, but it is perpendicular to the sensor: walls at the side are up to 13 % too near.
+    """
+    m = re.match(r'(\d+)\.(\d+)\.(\d+)$', str(head.get('firmware') or ''))      # "0.8.0-sim": simulated, not affected
+    if m and tuple(map(int, m.groups())) < (0, 8, 2):
+        return f'firmware {head["firmware"]} placed the sensor points wrongly (fixed in 0.8.2); record the drive again'
+    return None
+
+
 def read_recording(path, max_drive_m=0.0):
     """
     Recording file (written by ../../AIHub/robofriend/robot_recording.py) ->
@@ -329,6 +340,9 @@ def combine(files, max_drive=0.0, force=False, say=lambda *a: None):
             head, track, pts = read_recording(path, max_drive)
         except (OSError, ValueError) as error:
             skipped.append(dict(file=name, why=str(error)))
+            continue
+        if old_geometry(head):
+            skipped.append(dict(file=name, why=old_geometry(head)))
             continue
         crc = head.get('nav_crc')
         if crc and crc != ov.nav_crc and not force:

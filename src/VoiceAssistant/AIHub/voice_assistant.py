@@ -191,7 +191,8 @@ def main():
 
         if robot_enabled:
             from robofriend.robot_link import RobotLink
-            robot = RobotLink(remote)
+            from robofriend.robot_log import RobotLog
+            robot = RobotLink(remote, log=RobotLog(S.ROBOT_LOG_DIR))
 
         try:
             remote.start()

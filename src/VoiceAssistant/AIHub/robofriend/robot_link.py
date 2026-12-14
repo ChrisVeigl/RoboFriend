@@ -13,9 +13,15 @@ robot -> hub
              route_pts, marks, file, chunk, guides, doors}
   status     s (state), x, y (mm), th (deg), v, w, idx, tgt (goal), at
              (map location the robot stands on), obst, cliff, blk, clf,
-             fl, tof, imu, cal, nm, pv, sv, ev, src, rssi,
-             nav {ok, crc, nodes, edges, grid, guides, doors}, gf {on, n, blind}, mem {free, blk, min}, rec, up
-             (2 - 10 per second; gf: position correction at the guide walls - on, corrections, mm since the last)
+             fl, tof, imu, cal, pu (position after a reset on the way:
+             1 restored, not confirmed yet, 2 unknown), nm, pv, sv, ev, src, rssi,
+             nav {ok, crc, nodes, edges, grid, guides, doors}, gf {on, n, blind, sum, bad}, mem {free, blk, min},
+             diag {rst, starts, stk, af, as, loop, wsd, bad, tofus}, rec, up
+             (2 - 10 per second; gf: position correction at the guide walls - on, corrections, mm since the last,
+             mm of all corrections added up, rejected fits;
+             diag: reset reason, starts, free stack of the loop/link/sensor task, failed allocations and size of
+             the last, longest loop pause ms, lost hub connections, encoder steps missed left/right,
+             longest transfer of a distance sensor frame in us)
   event      seq, line (one JSON line of the robot's console). seq counts from 1 at every robot start;
              on a new connection the robot sends its recent events again. The link drops those it has
              already (same boot, seq not higher) and numbers the rest itself, so events_after() keeps
@@ -65,10 +71,11 @@ UPLOAD_NAMES = ("grid.bin", "nav.txt")       # in this order: the map last
 
 class RobotLink:
 
-    def __init__(self, server, max_events=500):
-        """server: remote_audio.RemoteAudioServer (it calls the on_... methods)."""
+    def __init__(self, server, max_events=500, log=None):
+        """server: remote_audio.RemoteAudioServer (it calls the on_... methods). log: robot_log.RobotLog or None."""
 
         self.server = server
+        self.log = log
         self._lock = threading.RLock()
 
         self._ws = None
@@ -376,9 +383,21 @@ class RobotLink:
             self.address = address
             self.firmware = hello.get("fw")
             boot = hello.get("boot")
+            restarted = self._boot is not None and boot != self._boot
             if boot is None or boot != self._boot:   # robot restarted (or too old to tell): its seq starts again
                 self._robot_seq = 0
             self._boot = boot
+            silent = round(time.monotonic() - self.status_time, 1) if self.status_time else None
+            if self.recording is not None and self.recording.open:
+                # The old connection was never closed (the robot crashed or lost the WiFi). The robot does not
+                # record any more: without this, the window would show a recording that gets no more frames.
+                self.recording.close()
+                self.rev["rec"] += 1
+            if self.log is not None:
+                if restarted:
+                    self.log.write("restart", silent_s=silent, last_status=self.status)
+                self.log.write("connect", name=name, address=str(address), fw=self.firmware, boot=boot,
+                               restarted=restarted)
             limits = dict(DEFAULT_LIMITS)
             limits.update({k: v for k, v in (hello.get("limits") or {}).items()
                            if isinstance(v, int)})
@@ -390,6 +409,9 @@ class RobotLink:
 
         print(f"[ROBOT] {name}: firmware {self.firmware or '?'}, "
               f"{limits['nodes']} locations / {limits['edges']} paths")
+        if restarted:
+            print(f"[ROBOT] {name} has RESTARTED" +
+                  (f" (last message {silent:.0f} s ago)" if silent is not None else ""))
 
     def on_disconnect(self, ws):
 
@@ -405,6 +427,9 @@ class RobotLink:
             self._ws = None
             self._pending.clear()
             self.rev["link"] += 1
+            if self.log is not None:
+                self.log.write("disconnect", last_status=self.status, silent_s=round(
+                    time.monotonic() - self.status_time, 1) if self.status_time else None)
 
             waiting = list(self._acks.values()) + list(self._file_events.values())
 
@@ -426,6 +451,8 @@ class RobotLink:
                 self.status = msg
                 self.status_time = time.monotonic()
                 self.rev["status"] += 1
+                if self.log is not None:
+                    self.log.status(msg)
 
             elif kind == "event":
                 robot_seq = int(msg.get("seq", 0))
@@ -439,6 +466,8 @@ class RobotLink:
                         data = None
                 except ValueError:
                     data = None
+                if self.log is not None:
+                    self.log.write("event", seq=robot_seq, data=data if data is not None else line)
                 self._event_count += 1
                 self.events.append((self._event_count, data, line))
                 self.rev["events"] += 1

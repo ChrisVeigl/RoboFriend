@@ -66,6 +66,38 @@ int main() {
     check(ia > ib + 3, "floor fit: correct row order wins");
   }
 
+  // The sensor reports the distance perpendicular to itself: a flat wall straight ahead has the same value in
+  // all zones and must come out flat
+  {
+    bool flat = true;
+    for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) {
+      float d[3]; zoneDir(r, c, true, d);
+      flat = flat && fabsf(1000.0f * d[0] - 1000.0f) < 0.5f;
+    }
+    float a[3]; zoneDir(3, 0, true, a);
+    check(flat && fabsf(atan2f(a[1], a[0]) * RAD_TO_DEG - 3.5f * 5.625f) < 0.01f, "equal distances in all zones are a flat wall");
+  }
+
+  // a floor seen by a few zones only: an impossible fit is not used, the known mounting is
+  {
+    FloorModel ref; floorMounting(ref);
+    float md[64]; bool ok[64]; int seen = 0;
+    for (int i = 0; i < 64; i++) {
+      float d[3]; zoneDir(i / 8, i % 8, ref.row0Top, d, ref.transposed);
+      float ndu = dot3(ref.n, d);
+      ok[i] = ndu < -0.3f && ref.h0 / -ndu < 900;            // near floor only, as on the homebase
+      md[i] = ok[i] ? ref.h0 / -ndu + (i % 3 - 1) * 5 : 0;
+      seen += ok[i];
+    }
+    FloorModel m;
+    int n = floorFromMounting(md, ok, m);
+    check(seen >= 12 && n == seen && m.fitted && m.floorMask != 0 && floorPlausible(m), "the known mounting is used when the floor in view fits it");
+    for (int i = 0; i < 64; i++) md[i] *= 1.3f;
+    check(floorFromMounting(md, ok, m) == 0, "... not when it does not fit");
+    m = ref; m.h0 = 505; m.n[0] = sinf(-27.7f * DEG_TO_RAD); m.n[2] = cosf(-27.7f * DEG_TO_RAD);
+    check(floorPlausible(ref) && !floorPlausible(m), "a fit of 505 mm, -27.7 deg is rejected");
+  }
+
   // 2) obstacle + cliff detection through processTof()
   {
     FloorModel m; memset(&m,0,sizeof(m));
@@ -138,6 +170,27 @@ int main() {
     check(fabsf(errAcross) < 30 && fabsf(errHead) < 0.7f, "a side wall corrects the distance to it and the heading");
     check(fabsf(errAlong + 100) < 60, "a side wall alone does not move the robot along it");
     check(fabsf(ey - ty) < 30 && fabsf(eth) < 0.7f * DEG_TO_RAD && fabsf(ex - tx) < 40, "a crossing wall ahead corrects the position along the way");
+
+    // a corridor that is 60 mm narrower than drawn, its walls not quite parallel in the plan (0.07 deg):
+    // the robot settles in the middle and does not move along the corridor
+    static NavGraph gc; navInit(gc);
+    for (const char* l : {"NAV 2", "NODE 0 0 0 0 home", "GUIDE -2000 700 8000 712 0 -1", "GUIDE -2000 -700 8000 -700 0 1", "END"})
+      navParseLine(gc, l);
+    check(navFinish(gc) && gc.nGuides == 2, "the corridor map is read");
+    static GuideFix g4; gfInit(g4);
+    float cx = 0, cy = 0, cth = 0, maxStep = 0; int nc = 0;
+    for (int f = 0; f < 400; f++) {
+      cx += 10;
+      float zx[64], zy[64], zz[64]; int n = 0;
+      for (int k = 0; k < 8; k++) for (int s = -1; s <= 1; s += 2) {
+        zx[n] = 600 + k * 200 + ((rand() % 21) - 10); zy[n] = s * 670 + ((rand() % 21) - 10); zz[n] = 300; n++;
+      }
+      GfResult r = gfFrame(g4, gc, cx, cy, cth, zx, zy, zz, n, 70, GF_DEF_RANGE_MM);
+      if (r.applied) { cx += r.dx; cy += r.dy; cth += r.dth; nc++; maxStep = fmaxf(maxStep, hyp(r.dx, r.dy)); }
+    }
+    printf("   corridor 60 mm too narrow: %d corrections, along %.0f mm, across %.0f mm, largest step %.0f mm\n", nc, cx - 4000, cy, maxStep);
+    check(nc > 20 && fabsf(cx - 4000) < 60 && fabsf(cy) < 40, "two walls that disagree do not move the robot along them");
+    check(maxStep <= GF_MAX_STEP_MM + 1, "while tracking, no step is larger than GF_MAX_STEP_MM");
 
     // only clutter, and a wall seen from behind: nothing is corrected
     static GuideFix g2; gfInit(g2);

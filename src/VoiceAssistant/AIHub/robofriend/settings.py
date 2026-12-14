@@ -323,6 +323,10 @@ ROBOT_ENABLED = True
 # PathFollower/floorplan/generate_map.py and nav_editor.py).
 ROBOT_FLOORPLAN_DIR = os.path.normpath(_path("..", "PathFollower", "floorplan"))
 
+# Log of the robot: events, memory and state once a second, restarts and
+# their reason. One file per day (robofriend/robot_log.py).
+ROBOT_LOG_DIR = _path("logs")
+
 # Driving by voice ("go to the kitchen", "come back home", "stop",
 # "where are you?"). The places are the locations of the exported map.
 ROBOT_SKILL_ENABLED = True

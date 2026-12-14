@@ -34,7 +34,8 @@ struct portMUX_TYPE { int x; };
 void xTaskCreatePinnedToCore(void(*)(void*), const char*, int, void*, int, void*, int);
 void vTaskDelay(int);
 typedef void* TaskHandle_t;
-unsigned uxTaskGetStackHighWaterMark(TaskHandle_t);
+unsigned uxTaskGetStackHighWaterMark(TaskHandle_t); inline TaskHandle_t xTaskGetCurrentTaskHandle(){ return nullptr; }
+#define RTC_NOINIT_ATTR
 struct SerialClass { void begin(int); int availableForWrite(); size_t write(const uint8_t*, size_t); template<class T> void print(T); void println(); template<class T> void println(T); int available(); int peek(); int read(); };
 extern SerialClass Serial;
 #include <string>

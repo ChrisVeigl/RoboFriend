@@ -19,6 +19,7 @@ import tempfile
 from robofriend import robot_recording
 from robofriend.remote_audio import RemoteAudioServer
 from robofriend.robot_link import RobotLink
+from robofriend.robot_log import RobotLog
 from robofriend.robot_map import RobotMap
 from robot_link_test import SimThread, free_port, wait_for
 
@@ -43,13 +44,16 @@ def main():
 
     # ---- the frame format ----
     zones = {27: (5, 1070, -30, 150), 0: (255, 0, 0, 0), 63: (9, 400, 200, -5)}
-    data = robot_recording.pack_frame(123456, 1500, -250, -90.5, "FOLLOW", True, zones)
+    data = robot_recording.pack_frame(123456, 1500, -250, -90.5, "FOLLOW", True, zones, raw=(1400, -200, -88.25))
     frame = robot_recording.parse_frame(data)
-    check(len(data) == robot_recording.FRAME_BYTES == 468 and frame == {
-        "t": 123456, "x": 1500, "y": -250, "th": -90.5, "s": "FOLLOW", "f": 1,
+    check(len(data) == robot_recording.FRAME_BYTES == 478 and frame == {
+        "t": 123456, "x": 1500, "y": -250, "th": -90.5, "s": "FOLLOW", "f": 1, "r": [1400, -200, -88.25],
         "z": [[27, 5, 1070, -30, 150], [63, 9, 400, 200, -5]]}, "a frame is packed and read back; empty zones are left out")
     check(robot_recording.parse_frame(data[:-1]) is None and robot_recording.parse_frame(b"SCAN" + data[4:]) is None,
           "frames of another size or kind are ignored")
+
+    old = robot_recording.parse_frame(data[:468])
+    check(old is not None and "r" not in old and old["z"] == frame["z"], "frames of firmware before 0.8.2 are still read")
 
     rec = robot_recording.Recording()
     rec.add(frame)
@@ -119,6 +123,27 @@ def main():
     wait_for(lambda: link.recording.frames > 5)
     sim.stop()
     check(wait_for(lambda: not link.connected) and not link.recording_on, "a lost connection ends the recording")
+
+    # ---- the robot restarts while recording, the old connection is never closed (a crash) ----
+    log = RobotLog(os.path.join(folder, "logs"))
+    link.log = log
+    link._boot = None                            # forget the simulated robot
+    hello = {"fw": "x", "boot": 1, "limits": {}}
+    link.on_connect("old", "sim", hello, "a")
+    link.on_message("old", {"type": "status", "s": "MANUAL", "mem": {"free": 1000}})
+    link.recording = robot_recording.Recorder(folder, {})
+    link.on_connect("new", "sim", dict(hello, boot=2), "a")
+    check(not link.recording_on, "a robot that restarted without closing the connection ends the recording")
+    link.on_message("new", {"type": "event", "seq": 1, "line": '{"event":"reset","reason":"brownout"}'})
+    for _ in range(5):
+        link.on_message("new", {"type": "status", "s": "FOLLOW"})
+    log.close()
+    with open(log.path, encoding="utf-8") as f:
+        entries = [json.loads(line) for line in f]
+    check([e["kind"] for e in entries] == ["connect", "status", "restart", "connect", "event", "status"],
+          f"the log holds connections, the restart, events and not every status: {[e['kind'] for e in entries]}")
+    check(entries[2]["last_status"]["mem"]["free"] == 1000 and entries[3]["restarted"] and
+          entries[4]["data"]["reason"] == "brownout", "... with the last status before the restart and the reset reason")
 
     shutil.rmtree(folder, ignore_errors=True)
 

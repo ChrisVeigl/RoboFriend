@@ -126,6 +126,13 @@ def test_doors():
         check(then[0][0] == M["door_room"]["de"].format(room="Storage"), "... from the other side the other room")
         _, then = ask(2)
         check(then[0][0] == M["door"]["de"], "nothing known about the door: the door in front of me")
+        before, link.status, link.state = link.status, dict(link.status, s="IDLE", pu=1, blk=0), "IDLE"
+        r = skill.execute("go_to", "lab")
+        check(not r.ok and "confirm" in r.detail and "confirm" in skill.describe(),
+              "after a reset on the way the robot does not drive until its position is confirmed")
+        link.status = dict(link.status, pu=2)
+        check("unknown place" in skill.describe(), "... and says so when it lost its position")
+        link.status, link.state = before, "FOLLOW"
         link.same_map = False
         _, then = ask(0)
         check(then[0][0] == M["door"]["de"], "another map on the robot: no wrong name")

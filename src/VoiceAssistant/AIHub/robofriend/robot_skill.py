@@ -41,6 +41,10 @@ ERRORS = {
     "run_cal_first": "the driving base is not calibrated yet",
     "tof_required": "the distance sensor of the driving base does not work",
     "unknown_location": "the driving base does not know this location (its map may be outdated)",
+    "position_unconfirmed": "after a power problem you are not sure where you are, somebody has to confirm your "
+                            "position in the Robot tab first",
+    "position_unknown": "after a power problem you do not know where you are, somebody has to set your position "
+                        "in the Robot tab first",
     "unknown_mark": "the driving base does not know this location (its map may be outdated)",
     "not_near_a_path": "you are not standing near one of your paths, somebody has to move you onto one",
     "no_route": "there is no path to this location",
@@ -173,6 +177,10 @@ class RobotSkill:
                                  f"Known places: {', '.join(self.locations())}")
         name = node["name"]
 
+        if link.status.get("pu"):                # a reset on the way, see PathFollower/README.md
+            return result(False, "not done: " + ERRORS["position_unconfirmed" if link.status["pu"] == 1
+                                                       else "position_unknown"])
+
         if link.state == "IDLE" and (link.location or "").lower() == name.lower():
             return result(True, f"not needed: you are already at {name}")
 
@@ -225,7 +233,9 @@ class RobotSkill:
         here = status.get("at")
         node, dist = self.map.nearest(status.get("x", 0), status.get("y", 0))
 
-        if here:
+        if status.get("pu") == 2:
+            place = "at an unknown place, because a power problem wiped your position"
+        elif here:
             place = f"at {here}"
         elif node is not None and dist < 5000:
             place = f"{dist / 1000:.1f} m away from {node['name']}"
@@ -244,6 +254,9 @@ class RobotSkill:
             text = f"you are {place}, {STATES.get(state, 'busy')}"
             if status.get("tgt"):
                 text += f", on the way to {status['tgt']}"
+
+        if status.get("pu") == 1:
+            text += "; that is where you were before a power problem, somebody has to confirm it in the Robot tab"
 
         if not status.get("cal"):
             text += "; your driving base is not calibrated yet, so you cannot drive by yourself"

@@ -1,4 +1,4 @@
-# Indoor Navigation Robot (ESP32) v0.8.0
+# Indoor Navigation Robot (ESP32) v0.8.4
 
 A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its position while it drives against walls marked in the floor plan ("guide walls") that the ToF sensor sees.
 
@@ -6,6 +6,22 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
 
 > Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The position correction at the guide walls was checked offline on simulated drives (`floorplan/guide_replay_test.py`, and the firmware code gives the same results as the Python prototype there); it has not driven on the real robot yet. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware now runs on the Robofriend (motors through the Raspberry Pi and the Teensy): encoders, motor speed tables (`motorcal`), the floor fit of the turned ToF sensor, the gyro heading, firmware updates over WiFi and the hub link were checked on the robot. Driving over the map on the robot is still being tuned; expect to adjust the constants at the top of `src/main.cpp`.
+
+## What is new in v0.8.4
+
+- **Less traffic on the I2C bus.** Only the distance, the status and the number of targets are read from the distance sensor: 316 instead of 1440 bytes per frame (`VL53L5CX_DISABLE_*` in `platformio.ini`). This makes room for a second sensor. The log shows how long a frame takes (`tofus`).
+
+## What is new in v0.8.3
+
+- **The position survives a reset on the way.** After a brownout, a crash or a watchdog reset the robot continues at the position it had, not at the homebase. It takes no goal until the position is confirmed (*Position on the map is right* in the Robot tab, or `confirm`) or set (`at`). See "After a reset on the way".
+- **Floor measurement checked against the mounting.** On the homebase only a little floor close to the robot is in view, and the fitted plane could be 4° wrong. Such a fit is now replaced by the known mounting of the sensor.
+
+## What is new in v0.8.2
+
+- **Sensor points at the right place.** The distance sensor reports distances perpendicular to itself, not along each ray. Up to 0.8.1 walls at the side came out up to 13 % too near and the floor looked curved, so walls did not fit the map and the position correction pulled the robot about. The mounting height from the floor fit changes with it (about 47 cm instead of 39-41 cm).
+- **Calmer position correction.** While the robot keeps seeing walls, a step is really limited to 4 cm and 1.5°, and two walls of a corridor that disagree a little no longer push the robot along the corridor.
+- **More to look at afterwards.** Restarts are explained in the robot log (since 0.8.1, see "Finding out why the robot restarted"), and corrections over 3 cm are logged with the walls they came from. Recordings also hold the uncorrected odometry.
+- Recordings made with older firmware have the sensor points in the wrong place. The navigation editor and the scripts skip them.
 
 ## What is new in v0.7
 
@@ -110,7 +126,7 @@ Turn each wheel forward by hand: its count must rise, and one full turn should g
 - Mount the sensor at the front of the robot, at least 60 mm above the floor, **tilted down about 20-25°**. Then the lower rows see the floor between roughly 100 mm and 1 m ahead, and the upper rows see obstacles and walls.
 - Keep the ToF centred left/right and set `TOF_OFFSET_X_MM` to its distance in front of the wheel axle.
 - A sensor that looks horizontally cannot see stairs. The startup message `floor_not_fitted` means the floor was not visible; tilt the sensor down and run `floorcal`.
-- The sensor may be mounted upright or turned by 90° (then its rows run left-right). `floorcal` tries both, and both row orders, and keeps the fit with the most floor zones; a fit that leans more than 15° sideways is rejected (`FLOOR_MAX_ROLL_DEG`). The result line says `transposed` 1 for a turned sensor. On the Robofriend the sensor is turned, about 400 mm above the floor and tilted down about 24°; these are also the values used when no fit is found (`TOF_TRANSPOSED`, `TOF_ROW0_IS_TOP`, `TOF_FALLBACK_*`).
+- The sensor may be mounted upright or turned by 90° (then its rows run left-right). `floorcal` tries both, and both row orders, and keeps the fit with the most floor zones. A fit must agree with the known mounting: 468 ± 25 mm high, tilted 24 ± 2.5° down, at most 4° sideways (`TOF_FALLBACK_*`, `FLOOR_*_TOL_*` in `main.cpp`). Otherwise it is reported as `fit_rejected`; if the floor in view matches the known mounting, that is used (`"floor":"mounting"`). **After mounting the sensor differently, change these constants.** The result line says `transposed` 1 for a turned sensor. On the Robofriend the sensor is turned, about 470 mm above the floor and tilted down about 24°; these are also the values used when no fit is found (`TOF_TRANSPOSED`, `TOF_ROW0_IS_TOP`, `TOF_FALLBACK_*`).
 - Check left/right with a sheet of paper held in front of the robot's right side: `tof` should show it in the zones of the higher azimuth index (columns 5-7 upright, rows 5-7 turned). If it shows up on the other side, set `col0Left` to 0.
 - The sensor runs in continuous mode (emitter on for the whole frame), so the floor ahead, seen at a shallow angle, still returns a usable echo.
 - The robot cannot see behind itself. Reversing with key 2 is **not** protected against edges.
@@ -314,7 +330,7 @@ Dead reckoning drifts (roughly 1-3 % of the distance, plus a heading error that 
 1. It keeps the sensor points at wall height (10 to 60 cm above the floor, up to 2.5 m away) of the last 0.6 m of driving. Over that distance the odometry is good, so a wall keeps its shape. Table tops and the floor are outside the height band.
 2. It searches straight lines in them (RANSAC: at least 12 points and 0.4 m long, no gap over 25 cm, at most 4 lines). Chair legs and bins rarely form such lines.
 3. Each line is matched to a guide wall: almost parallel, seen from the room side, lying along the wall, and near where the wall should be. Before the distance is measured the line is turned about the robot until it is parallel, so a heading error is not taken for a shift. The allowed distance starts at 15 cm right after a correction and grows by 4 cm per metre driven without one (at most 60 cm), because the odometry drifts meanwhile. A line without a guide wall, or with two possible ones, is dropped.
-4. The matched lines give a least-squares correction of x, y and heading about the robot. Half of it is applied, at most 4 cm and 1.5° per step while it keeps seeing walls (more after a long stretch without any). It is applied by moving the pose, so the route is followed from the corrected position.
+4. The matched lines give a least-squares correction of x, y and heading about the robot. Half of it is applied, at most 4 cm and 1.5° per step while it keeps seeing walls (more after a long stretch without any). Two opposite walls never fit the plan exactly; the position along them is left alone unless a crossing surface is seen. It is applied by moving the pose, so the route is followed from the corrected position.
 
 **What one wall can and cannot do.** A wall beside the robot fixes the heading and the distance to that wall; it cannot tell how far along the wall the robot is. That comes from crossing surfaces: corners, door jambs, a wall ahead. The sensor looks forward with a 45° field of view, so a wall 1 m to the side only comes into view about 2.4 m ahead. In open rooms there may be no guide wall in view for 10 m and more; there the odometry alone carries the position.
 
@@ -380,8 +396,9 @@ The scripts behind these steps can still be run on their own (`floorplan/guide_r
 To judge what the distance sensor can contribute to the position while the robot drives, its data can be recorded during a normal drive.
 
 - `tofrec on` / `tofrec off` (or *Start recording* in the Robot tab, page *Service*). The recording also ends when the hub connection is lost.
-- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 468 bytes each (about 7 KB per second). Driving is not affected.
+- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 478 bytes each (about 7 KB per second). Driving is not affected.
 - A frame holds the time, the pose (x, y, heading at the time of the frame), the state, and for each of the 64 zones the status and the measured point in the robot frame: x forward from the axle centre, y to the left, z above the floor, in mm. The floor fit and the sensor offset are already applied, so these are the same points the obstacle and wall detection use.
+- At the end of each frame is the uncorrected odometry (wheels and gyro only). *Test with recordings* replays the drive from it, so it does not matter whether the correction was on during the recording.
 - The recordings are also the basis for correcting the floor plan: the navigation editor (*Recordings*) and `floorplan/scan_overlay.py` lay them over the drawing (`floorplan/README.md`, "Correcting the plan with the robot's sensor").
 - The navigation editor replays them with the position correction at the guide walls (*Test with recordings*, see "Marking the guide walls", step 5).
 - The hub writes the frames to `floorplan/recordings/tof_<date>_<time>.jsonl` and draws them on the floor plan; see `../AIHub/Readme.md`, section 4.5. The exact layout of the frame and the file is described in `../AIHub/robofriend/robot_recording.py`.
@@ -398,9 +415,31 @@ To judge what the distance sensor can contribute to the position while the robot
 | `teach`, `retrain`, `mark [name]`, `save`, `cancel` | training |
 | `goto <name or id>`, `resume` | drive to a location of the map or of the taught route; rejoin after manual driving |
 | `at <name or id> [@deg]` | the robot stands on this location (optional heading) |
+| `confirm` | the position restored after a reset is right |
 | `guide` | counters of the position correction at the guide walls |
 | `clear` | delete the taught route |
 | `!` | emergency stop |
+
+## Finding out why the robot restarted
+
+The robot explains every start with events, and the assistant writes them to its robot log, `../AIHub/logs/robot_YYYYMMDD.jsonl` (also without a sensor recording):
+
+| Event | Contents |
+|---|---|
+| `reset` | Reset reason: `crash`, `task_watchdog` / `interrupt_watchdog` (the firmware was stuck), `brownout` (supply voltage too low), `software` (update, restart command), `power_on` (also the reset button and the USB adapter: the Pi opened the port). |
+| `before_reset` | The last state before the reset: running time, position, memory, free stacks, failed memory requests, and how long the link and the sensor task had been silent. Not available after `power_on`. |
+| `pose_restored` | `known` 1: the robot took over the position from before the reset; `moving` 1: it was driving then. `known` 0: position lost. |
+| `crash` | The crash stored in flash: task, cause and call stack. `fresh` 0 = it belongs to an earlier start. |
+
+The log also holds the complete status once a second while the robot drives: free memory (`mem`) and `diag` with the free stack in bytes of the main loop, the link and the sensor task (`stk`), failed memory requests and the size of the last one (`af`, `as`), the longest pause of the main loop in ms (`loop`), lost hub connections (`wsd`), missed encoder steps (`bad`) and the longest transfer of a distance sensor frame in µs (`tofus`; 0 = no frame since the last status).
+
+For the position correction, the status has `gf`: corrections so far (`n`), distance since the last one (`blind`), the length of all corrections added up in mm (`sum`) and rejected fits (`bad`). If `sum` grows much faster than the odometry can drift (a few cm per metre), corrections work against each other. Every correction over 3 cm is logged as `guide_step`: the position, the step (`dx`, `dy`, `dth_deg`), the distance without a correction before it (`blind_mm`), and in `walls` the number of each wall used (counted from 0, as in `nav.txt`: the GUIDE lines, then the DOOR lines) with its distance from the seen line in mm.
+
+### After a reset on the way
+
+The position is written to a memory that keeps its contents as long as the supply does not fail completely. After a brownout, crash or watchdog reset the robot takes it over and waits (status `pu` 1). Look at the map: if the robot really stands there, confirm it; otherwise set the position. If it was driving, it may have rolled on until the Pi stopped the motors (up to 2.5 s). You can also drive it by hand first. If the stored position is gone (`pu` 2), it must be set. After power-on, an update or a restart command the robot starts on the homebase as before.
+
+`python decode_crash.py` translates the crashes in the newest log into source lines. It needs the ELF file of exactly the build that crashed; every build puts a copy into `crash_elf/` (not in git, the last 12 are kept).
 
 ## Tuning
 
@@ -417,6 +456,7 @@ The speeds, safety distances, the guide wall switch and orientation flags listed
 | `GF_LINE_*`, `GF_WINDOW_MM` | line extraction: tolerance, minimum points and length, largest gap; driving distance of the point window |
 | `GF_MATCH_ANGLE_DEG`, `GF_GATE_MM`, `GF_GATE_GROWTH`, `GF_GATE_MAX_MM`, `GF_AMBIGUOUS_MM` | matching a line to a guide wall |
 | `GF_GAIN`, `GF_MAX_STEP_MM`, `GF_MAX_STEP_DEG`, `GF_FIT_MAX_RMS_MM` | how much of a correction is applied per step, and when a fit is rejected |
+| `GF_PRIOR_XY`, `GF_PRIOR_TH` | how firmly the position and heading stay where the walls say little about them |
 | `DEF_GUIDE_ON`, `GUIDE_FOUND_MM` (`src/main.cpp`) | default of the switch; distance without correction after which `guide_found` is reported |
 
 Change a `GF_*` constant in `src/guide_fix.h` and the matching one at the top of `floorplan/guide_replay.py` together, so the offline replay keeps showing what the robot does.
