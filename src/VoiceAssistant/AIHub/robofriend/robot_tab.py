@@ -61,8 +61,8 @@ SETTING_LABELS = {
     "cliffOn": ("Stop at stairs and edges", "", 0), "cliffStop": ("Stop before an edge", "mm", 10),
     "guideOn": ("Correct the position at the guide walls while driving", "", 0),
     "snap": ("On arrival assume the exact location (maps without guide walls)", "", 0),
-    "tofOffsetX": ("Distance sensor in front of the axle", "mm", 5),
-    "col0Left": ("Distance sensor: column 0 is left", "", 0),
+    "tofOffsetX": ("ToF distance sensor in front of the axle", "mm", 5),
+    "col0Left": ("ToF distance sensor: column 0 is left", "", 0),
     "motorInvL": ("Left motor reversed", "", 0), "motorInvR": ("Right motor reversed", "", 0),
 }
 
@@ -72,7 +72,7 @@ DRIVE_KEYS = {"Up": "8", "Down": "2", "Left": "4", "Right": "6",
 
 ERROR_TEXT = {
     "busy": "the robot is busy", "run_cal_first": "the robot is not calibrated yet (Service: Calibrate)",
-    "tof_required": "the distance sensor does not work", "unknown_location": "the robot does not know this location",
+    "tof_required": "the ToF distance sensor does not work", "unknown_location": "the robot does not know this location",
     "position_unconfirmed": "after its reset the robot must know whether its position on the map is right "
                             "(Drive: Position on the map is right, or Set...)",
     "position_unknown": "the robot lost its position in a reset: tell it where it stands (Drive: Set...)",
@@ -216,7 +216,7 @@ def describe_event(data):
     if event == "waiting" and data.get("reason") == "door":
         return "Waiting in front of a closed door", "warn"
     if event == "waiting" and data.get("reason") == "tof_stale":
-        return f"Waiting: the distance sensor sends no pictures (last one {data.get('age_ms', '?')} ms ago)", "warn"
+        return f"Waiting: the ToF distance sensor sends no pictures (last one {data.get('age_ms', '?')} ms ago)", "warn"
     if event == "waiting":
         return "Waiting: something is in the way" + obstacle_text(data), "warn"
     if event == "resumed":
@@ -565,7 +565,7 @@ class RobotTab:
         ttk.Button(f, text="Update plan overlay", command=self.plan_overlay).grid(row=1, column=0, sticky="ew", padx=2, pady=2)
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
-        self.record_label = ttk.Label(f, text="Records what the distance sensor sees while the robot drives, "
+        self.record_label = ttk.Label(f, text="Records what the ToF distance sensor sees while the robot drives, "
                                               "and draws it on the map.", justify="left", wraplength=self.wrap - 2 * self.em)
         self.record_label.grid(row=2, column=0, columnspan=2, sticky="w", padx=2, pady=(4, 0))
 
@@ -853,14 +853,14 @@ class RobotTab:
         if not self._need_robot():
             return
         if not self.link.status.get("tof"):
-            self.log_add("The distance sensor of the robot does not work: nothing to record.", "error")
+            self.log_add("The ToF distance sensor of the robot does not work: nothing to record.", "error")
             return
 
         ok, err = link.record_start(self.record_dir)
         if ok:
             self.shown_rec = link.recording
             self.show["sensor"].set(True)
-            self.log_add(f"Recording the distance sensor into {link.recording.file}. Drive the robot now.", "own")
+            self.log_add(f"Recording the ToF distance sensor into {link.recording.file}. Drive the robot now.", "own")
         else:
             self.log_add(f"Recording not started: {err}", "error")
         self.redraw()
@@ -924,7 +924,7 @@ class RobotTab:
             text = f"Shown: {os.path.basename(rec.file or '')}, {rec.summary()}.\n" \
                    "Red = wall height, orange = low objects, grey line = the robot's way."
         else:
-            text = "Records what the distance sensor sees while the robot drives, and draws it on the map."
+            text = "Records what the ToF distance sensor sees while the robot drives, and draws it on the map."
         self.record_label.configure(text=text)
 
         if rec is not None and self.visible and self.show["sensor"].get() and len(rec.cells) != self._rec_drawn:
@@ -1475,7 +1475,7 @@ class RobotTab:
             if not status.get("cal"):
                 warnings.append("not calibrated")
             if not status.get("tof"):
-                warnings.append("no distance sensor")
+                warnings.append("no ToF distance sensor")
             if not status.get("imu"):
                 warnings.append("no gyro")
             if status.get("clf"):

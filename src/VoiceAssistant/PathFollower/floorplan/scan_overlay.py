@@ -64,7 +64,7 @@ VALID = 5                    # zone status of a good measurement
 LOW_Z_MM = 40                # below: the floor
 WALL_Z_MM = 100              # from here on: wall or furniture
 MAX_RANGE_MM = 3500
-SENSOR_X_MM = 70             # the sensor sits about this far in front of the axle centre
+SENSOR_X_MM = 45             # the sensor sits about this far in front of the axle centre
 
 TOLERANCE_M = 0.15           # a point this near to something drawn belongs to it (drift, line width)
 MIN_UNKNOWN_CELLS = 12       # smaller groups of unknown points are noise

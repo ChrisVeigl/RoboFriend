@@ -248,7 +248,7 @@ pio run -e lolin32_ota -t upload --upload-port 172.22.0.139   # if .local names 
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
 6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll). If `floorcal` fails it says why: frames, valid zones, and the floor inliers for both row orders.
-7. **Column order**: hold a sheet of paper in front of the left half of the sensor and look at `tof`: the zones it covers must be those of the left side (column 0 is left with `TOF_COL0_IS_LEFT`). If left and right are swapped, change the setting *Distance sensor: column 0 is left*. Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
+7. **Column order**: hold a sheet of paper in front of the left half of the sensor and look at `tof`: the zones it covers must be those of the left side (column 0 is left with `TOF_COL0_IS_LEFT`). If left and right are swapped, change the setting *ToF distance sensor: column 0 is left*. Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
 
 ### Motor speed curves (`motorcal`)
 

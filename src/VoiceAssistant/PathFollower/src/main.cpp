@@ -141,7 +141,7 @@
 #define FLOOR_RETRY_MS         5000     // no plane: try again after this long ...
 #define FLOOR_RETRY_FAST_N     12       // ... this many times, then every
 #define FLOOR_RETRY_SLOW_MS    30000
-#define DEF_TOF_OFFSET_X_MM        70.0f   // ToF distance in front of the wheel-axle centre
+#define DEF_TOF_OFFSET_X_MM        45.0f   // ToF distance in front of the wheel-axle centre
 
 // ---- Obstacles ----
 #define DEF_ROBOT_HALF_WIDTH_MM   190.0f   // Robofriend: 38 cm over the wheels
