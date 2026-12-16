@@ -20,7 +20,10 @@
 //      applied, at most GF_MAX_STEP_MM / GF_MAX_STEP_DEG per step while tracking (more after a long stretch
 //      without guides). One wall corrects the heading and the distance to that wall; the position along it
 //      needs a second, crossing surface (corner, door jamb, wall ahead). Two opposite walls are never exactly
-//      parallel in the plan: GF_PRIOR_XY keeps a small disagreement between them from moving the robot along them.
+//      parallel in the plan, and a corridor is never exactly as wide as drawn: the tiny slant would let every
+//      correction push the robot a little along the corridor, and these steps add up (16 cm over 4 m in a corridor
+//      6 cm narrower than drawn). So if all matched surfaces lie within GF_PARALLEL_DEG of each other, the robot is
+//      only moved across them.
 //
 // The same algorithm, with the same constants, was tried out offline with recorded drives:
 // floorplan/guide_replay.py (and its test, floorplan/guide_replay_test.py).
@@ -65,6 +68,8 @@
 #define GF_PRIOR_XY          1e-2f    // keeps the position along the walls at zero, also between two walls that are
                                       // not quite parallel (1e-4 let 30 mm between them move the robot by 250 mm)
 #define GF_PRIOR_TH          1e-4f    // the same for the heading
+#define GF_PARALLEL_DEG      10.0f    // matched surfaces all within this of each other: correction only across them
+#define GF_PRIOR_ALONG       1e6f     // ... (the position along them is held)
 #define GF_MAX_HITS          300      // matched points kept for display (hub map)
 
 struct GfFrame { float driven; uint16_t first, n; };
@@ -101,6 +106,23 @@ struct GfResult {
   int   guide[GF_MAX_LINES];        // the matched surfaces (numbers as in nav.txt: GUIDE lines, then DOOR lines) ...
   float off[GF_MAX_LINES];          // ... and the distance of the seen line from each (mm), before the correction
 };
+
+// Are all matched surfaces within GF_PARALLEL_DEG of each other (opposite normals count as parallel)? Then
+// (ux, uy) is their mean normal. A corridor, or one wall: they say nothing reliable about the position along them.
+static bool gfParallel(const NavGraph& nav, const int* guideOf, int nl, double& ux, double& uy) {
+  double c = 0, s = 0;
+  int n = 0;
+  for (int l = 0; l < nl; l++) {
+    if (guideOf[l] < 0) continue;
+    const NavGuide G = navSurface(nav, guideOf[l]);
+    double a = 2.0 * atan2((double)G.ny, (double)G.nx);   // double angle: n and -n are the same direction
+    c += cos(a); s += sin(a); n++;
+  }
+  if (n == 0 || sqrt(c * c + s * s) / n < cos(2.0 * GF_PARALLEL_DEG * M_PI / 180.0)) return false;
+  double a = atan2(s, c) / 2.0;
+  ux = cos(a); uy = sin(a);
+  return true;
+}
 
 static inline void gfInit(GuideFix& g) { memset(&g, 0, sizeof(g)); g.rng = 0x9E3779B9u; }
 
@@ -335,7 +357,12 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   // least squares about the robot: per point n.(p + d + dth J (p - r)) = d0, every line weighs the same.
   // Unknowns: dx, dy (mm) and dth * 1000 (the lever arm in metres keeps the numbers alike).
   // A door says nothing about the heading (no lever arm, the distance of the turned line).
-  double H[3][3] = {{GF_PRIOR_XY, 0, 0}, {0, GF_PRIOR_XY, 0}, {0, 0, GF_PRIOR_TH}}, b[3] = {0, 0, 0};
+  // The position is solved in a basis u (across), v = u turned by 90 deg. All surfaces (nearly) parallel: u is
+  // their mean normal and v (along them) is held. Otherwise u, v = x, y.
+  double ux = 1, uy = 0;
+  bool parallel = gfParallel(nav, guideOf, nl, ux, uy);
+  double H[3][3] = {{GF_PRIOR_XY, 0, 0}, {0, parallel ? GF_PRIOR_ALONG : GF_PRIOR_XY, 0}, {0, 0, GF_PRIOR_TH}};
+  double b[3] = {0, 0, 0};
   for (int l = 0; l < nl; l++) {
     int k = guideOf[l];
     if (k < 0) continue;
@@ -345,13 +372,15 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
     double w = 1.0 / lines[l].n;
     for (int i = 0; i < lines[l].n; i++) {
       const NavPt& p = g.pts[lineIdx[lines[l].first + i]];
-      double a[3] = {G.nx, G.ny, door ? 0.0 : (G.nx * -(p.y - y) + G.ny * (p.x - x)) / 1000.0};
+      double a[3] = {G.nx * ux + G.ny * uy, -G.nx * uy + G.ny * ux,
+                     door ? 0.0 : (G.nx * -(p.y - y) + G.ny * (p.x - x)) / 1000.0};
       double e = door ? -offOf[l] : -(G.nx * p.x + G.ny * p.y - d0);
       for (int r = 0; r < 3; r++) { b[r] += w * a[r] * e; for (int c = 0; c < 3; c++) H[r][c] += w * a[r] * a[c]; }
     }
   }
   double q[3];
   if (!gfSolve3(H, b, q)) { g.st.badFit++; return res; }
+  { double qu = q[0], qv = q[1]; q[0] = qu * ux - qv * uy; q[1] = qu * uy + qv * ux; }   // back to x, y
   // residual of every matched line after the fit
   for (int l = 0; l < nl; l++) {
     int k = guideOf[l];

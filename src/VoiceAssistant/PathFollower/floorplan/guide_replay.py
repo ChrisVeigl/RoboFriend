@@ -109,6 +109,8 @@ MAX_STEP_DEG = 1.5
 FIT_MAX_RMS_M = 0.04
 PRIOR_XY = 1e-2                  # keeps the position along the walls at zero, also between two walls that are not
 PRIOR_TH = 1e-4                  # quite parallel (with 1e-4, 3 cm between them moved the robot by 25 cm); heading
+PARALLEL_DEG = 10.0              # matched surfaces all within this of each other: correction only across them
+PRIOR_ALONG = 1e6                # ... (the position along them is held); see GF_PARALLEL_DEG in guide_fix.h
 
 COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
        'corr': (0, 160, 60), 'match': (216, 0, 200), 'start': (0, 0, 0)}
@@ -569,21 +571,34 @@ def door_points(S, n, d, u, robot):
 
 
 def solve(matches, robot):
-    """Least-squares correction (dx, dy, dth) about the robot position for [(points, guide n, guide d)]."""
+    """
+    Least-squares correction (dx, dy, dth) about the robot position for [(points, guide n, guide d)].
+    All surfaces within PARALLEL_DEG of each other (a corridor, one wall): only across them (as guide_fix.h).
+    """
+    # basis u (across), v (along): u = the mean normal of parallel surfaces, else x
+    dbl = [2 * math.atan2(n[1], n[0]) for _, n, _ in matches]
+    c, s = sum(math.cos(a) for a in dbl), sum(math.sin(a) for a in dbl)
+    parallel = math.hypot(c, s) / len(dbl) >= math.cos(math.radians(2 * PARALLEL_DEG))
+    au = math.atan2(s, c) / 2 if parallel else 0.0
+    u = np.array([math.cos(au), math.sin(au)])
+    v = np.array([-u[1], u[0]])
     A, b, w = [], [], []
     for S, n, d in matches:
         rel = S - robot
         lever = n[0] * -rel[:, 1] + n[1] * rel[:, 0]        # n . J(p - r), J = rotation by +90 deg
-        A.append(np.column_stack([np.full(len(S), n[0]), np.full(len(S), n[1]), lever]))
+        A.append(np.column_stack([np.full(len(S), n @ u), np.full(len(S), n @ v), lever]))
         b.append(-(S @ n - d))
         w.append(np.full(len(S), 1.0 / len(S)))
     A, b, w = np.vstack(A), np.concatenate(b), np.concatenate(w)
-    Hm = (A * w[:, None]).T @ A + np.diag([PRIOR_XY, PRIOR_XY, PRIOR_TH])
+    Hm = (A * w[:, None]).T @ A + np.diag([PRIOR_XY, PRIOR_ALONG if parallel else PRIOR_XY, PRIOR_TH])
     q = np.linalg.solve(Hm, (A * w[:, None]).T @ b)
+    # residuals in the (u, v) basis, then the correction back to x, y
+    quv = q.copy()
+    q = np.array([quv[0] * u[0] + quv[1] * v[0], quv[0] * u[1] + quv[1] * v[1], quv[2]])
     # residual of every line after the fit
     rms, i = [], 0
     for S, n, d in matches:
-        r = b[i:i + len(S)] - A[i:i + len(S)] @ q
+        r = b[i:i + len(S)] - A[i:i + len(S)] @ quv
         rms.append(float(np.sqrt((r * r).mean())))
         i += len(S)
     return q, rms
