@@ -24,6 +24,14 @@
 //      correction push the robot a little along the corridor, and these steps add up (16 cm over 4 m in a corridor
 //      6 cm narrower than drawn). So if all matched surfaces lie within GF_PARALLEL_DEG of each other, the robot is
 //      only moved across them.
+//      The heading of the IMU is good for minutes, the angle of a short line is not (3 cm of noise on a 0.4 m
+//      line is already 4 degrees). So a line turns the pose only if it is at least GF_HEADING_MIN_LEN_MM long,
+//      the robot turned less than GF_TURN_MAX_DEG while its points were collected (while turning, a small time
+//      offset between sensor frame and heading bends the line), and the robot has driven GF_HEADING_EVERY_MM
+//      since the last heading correction (new points: the same points must not turn it again and again).
+//      Every other line corrects the distance to its surface only, like a door. (Recording of 2026-12-16: a
+//      0.4 m wall piece seen while turning at a waypoint turned the pose by -3 degrees, the robot then drove
+//      4 m beside a wall it believed to be parallel and missed the next waypoint.)
 //
 // The same algorithm, with the same constants, was tried out offline with recorded drives:
 // floorplan/guide_replay.py (and its test, floorplan/guide_replay_test.py).
@@ -68,15 +76,19 @@
 #define GF_PRIOR_XY          1e-2f    // keeps the position along the walls at zero, also between two walls that are
                                       // not quite parallel (1e-4 let 30 mm between them move the robot by 250 mm)
 #define GF_PRIOR_TH          1e-4f    // the same for the heading
+#define GF_HEADING_MIN_LEN_MM 800.0f  // a line turns the pose only if it is this long, ...
+#define GF_TURN_MAX_DEG      5.0f     // ... the robot turned less than this while its points were collected, ...
+#define GF_HEADING_EVERY_MM  GF_WINDOW_MM   // ... and drove this far since the last heading correction
 #define GF_PARALLEL_DEG      10.0f    // matched surfaces all within this of each other: correction only across them
 #define GF_PRIOR_ALONG       1e6f     // ... (the position along them is held)
 #define GF_MAX_HITS          300      // matched points kept for display (hub map)
 
-struct GfFrame { float driven; uint16_t first, n; };
+struct GfFrame { float driven, th; uint16_t first, n; };   // th: heading (rad) at the frame
 struct GfSortItem { float t; uint16_t i; };
 
 struct GfStats {
   uint32_t frames, updates, applied, lines, matched, noLine, noGuide, ambiguous, badFit, fewPts;
+  uint32_t headingApplied, headingShort, headingTurning, headingSeen;   // lines that did not turn the pose, and why
 };
 
 struct GuideFix {
@@ -87,6 +99,7 @@ struct GuideFix {
   float    lastX, lastY;
   bool     havePose;
   float    lastMatch;               // `driven` at the last correction
+  float    headingAt;               // `driven` at the last correction of the heading
   float    uncMm, uncDeg, uncAt;    // uncertainty left after the last correction, and `driven` then
   uint32_t rng;
   GfStats  st;
@@ -124,13 +137,14 @@ static bool gfParallel(const NavGraph& nav, const int* guideOf, int nl, double& 
   return true;
 }
 
-static inline void gfInit(GuideFix& g) { memset(&g, 0, sizeof(g)); g.rng = 0x9E3779B9u; }
+static inline void gfInit(GuideFix& g) { memset(&g, 0, sizeof(g)); g.rng = 0x9E3779B9u; g.headingAt = -GF_HEADING_EVERY_MM; }
 
 // Forget the window (after the pose was set by hand). Statistics and displayed points stay.
 static inline void gfReset(GuideFix& g) {
   g.nFr = g.nPts = 0;
   g.havePose = false;
   g.lastMatch = g.uncAt = g.driven;
+  g.headingAt = g.driven - GF_HEADING_EVERY_MM;            // new points: they may turn the pose
   g.uncMm = g.uncDeg = 0;
 }
 
@@ -143,7 +157,7 @@ static inline uint32_t gfRand(GuideFix& g) {               // xorshift32
 // Distance since the last correction (mm)
 static inline float gfBlind(const GuideFix& g) { return g.driven - g.lastMatch; }
 
-struct GfLine { int first, n; };                           // indices into a work array
+struct GfLine { int first, n; float len; };               // indices into a work array, length (mm)
 
 // Principal axis of the points P[idx[0..n-1]]: centre (cx, cy), unit direction (ux, uy)
 static void gfAxis(const NavPt* P, const uint16_t* idx, int n, float& cx, float& cy, float& ux, float& uy) {
@@ -209,7 +223,7 @@ static int gfExtractLines(GuideFix& g, const NavPt* P, int n, GfLine* lines, uin
         }
       }
       if (bn >= GF_LINE_MIN_PTS && srt[bs + bn - 1].t - srt[bs].t >= GF_LINE_MIN_LEN_MM) {
-        lines[nl].first = nOut; lines[nl].n = bn;
+        lines[nl].first = nOut; lines[nl].n = bn; lines[nl].len = srt[bs + bn - 1].t - srt[bs].t;
         for (int k = 0; k < bn; k++) out[nOut++] = srt[bs + k].i;
         nl++;
       }
@@ -318,7 +332,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   // this frame
   float cs = cosf(th), sn = sinf(th);
   GfFrame& f = g.fr[g.nFr++];
-  f.driven = g.driven; f.first = (uint16_t)g.nPts; f.n = 0;
+  f.driven = g.driven; f.th = th; f.first = (uint16_t)g.nPts; f.n = 0;
   for (int i = 0; i < n && g.nPts < GF_MAX_PTS; i++) {
     float r = sqrtf((zx[i] - sensorX) * (zx[i] - sensorX) + zy[i] * zy[i]);
     if (zz[i] < GF_Z_MIN_MM || zz[i] > GF_Z_MAX_MM || r > rangeMm) continue;
@@ -341,22 +355,44 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   float grown = g.driven - g.uncAt;
   float gate = fminf(GF_GATE_MAX_MM, GF_GATE_MM + g.uncMm + GF_GATE_GROWTH * grown);
   float angle = fminf(GF_ANGLE_MAX_DEG, GF_MATCH_ANGLE_DEG + g.uncDeg + GF_ANGLE_GROWTH_DEG * grown);
+  // how far the robot turned while the window was collected
+  float turnLo = 0, turnHi = 0;
+  for (int i = 0; i < g.nFr; i++) {
+    float d = remainderf(g.fr[i].th - th, 2.0f * (float)M_PI);
+    if (d < turnLo) turnLo = d;
+    if (d > turnHi) turnHi = d;
+  }
+  const bool turning = (turnHi - turnLo) * 180.0f / (float)M_PI > GF_TURN_MAX_DEG;
+  const bool seen = g.driven - g.headingAt < GF_HEADING_EVERY_MM;
   int guideOf[GF_MAX_LINES];
   float offOf[GF_MAX_LINES] = {0};
+  bool noTurn[GF_MAX_LINES];                               // the line corrects the distance only (door, short, ...)
   int nm = 0;
   bool byDoor = true;                                      // matched to doors only
+  bool withHeading = false;
   for (int l = 0; l < nl; l++) {
     int k = gfMatchLine(nav, g.pts, lineIdx + lines[l].first, lines[l].n, x, y, gate, angle, offOf[l]);
     guideOf[l] = k;
+    noTurn[l] = true;
     if (k == -1) g.st.noGuide++;
     else if (k == -2) g.st.ambiguous++;
-    else { nm++; byDoor = byDoor && navIsDoor(nav, k); }
+    else {
+      nm++;
+      const bool door = navIsDoor(nav, k);
+      byDoor = byDoor && door;
+      if (door) continue;
+      if (lines[l].len < GF_HEADING_MIN_LEN_MM) g.st.headingShort++;
+      else if (turning) g.st.headingTurning++;
+      else if (seen) g.st.headingSeen++;
+      else { noTurn[l] = false; withHeading = true; }
+    }
   }
   if (!nm) return res;
 
   // least squares about the robot: per point n.(p + d + dth J (p - r)) = d0, every line weighs the same.
   // Unknowns: dx, dy (mm) and dth * 1000 (the lever arm in metres keeps the numbers alike).
-  // A door says nothing about the heading (no lever arm, the distance of the turned line).
+  // A door, or a line that may not turn the pose (noTurn), says nothing about the heading (no lever arm,
+  // the distance of the turned line).
   // The position is solved in a basis u (across), v = u turned by 90 deg. All surfaces (nearly) parallel: u is
   // their mean normal and v (along them) is held. Otherwise u, v = x, y.
   double ux = 1, uy = 0;
@@ -368,7 +404,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
     if (k < 0) continue;
     const NavGuide G = navSurface(nav, k);
     float d0 = G.nx * G.ax + G.ny * G.ay;
-    const bool door = navIsDoor(nav, k);
+    const bool door = noTurn[l];
     double w = 1.0 / lines[l].n;
     for (int i = 0; i < lines[l].n; i++) {
       const NavPt& p = g.pts[lineIdx[lines[l].first + i]];
@@ -387,7 +423,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
     if (k < 0) continue;
     const NavGuide G = navSurface(nav, k);
     float d0 = G.nx * G.ax + G.ny * G.ay;
-    const bool door = navIsDoor(nav, k);
+    const bool door = noTurn[l];
     double e2 = 0;
     for (int i = 0; i < lines[l].n; i++) {
       const NavPt& p = g.pts[lineIdx[lines[l].first + i]];
@@ -415,6 +451,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
     g.pts[i].x = x + c2 * px - s2 * py + (float)dx;
     g.pts[i].y = y + s2 * px + c2 * py + (float)dy;
   }
+  for (int i = 0; i < g.nFr; i++) g.fr[i].th += (float)dth;   // the turn of the window is the robot's own
   for (int l = 0; l < nl; l++) {
     if (guideOf[l] < 0) continue;
     for (int i = 0; i < lines[l].n; i += 2) {
@@ -432,6 +469,7 @@ static GfResult gfFrame(GuideFix& g, const NavGraph& nav, float x, float y, floa
   g.st.applied++;
   g.st.matched += nm;
   g.lastMatch = g.driven;
+  if (withHeading) { g.headingAt = g.driven; g.st.headingApplied++; }
   for (int l = 0, i = 0; l < nl; l++) if (guideOf[l] >= 0) { res.guide[i] = guideOf[l]; res.off[i++] = offOf[l]; }
   // what was not applied may still be there: keep the gate open for it
   // (a door ahead corrects only along the way: then the gate stays as it is for the walls beside the robot)

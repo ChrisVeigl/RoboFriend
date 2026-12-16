@@ -25,7 +25,9 @@ Everything else the distance sensor sees (chairs, table legs, bins, people) is t
 4. The matched lines give a correction of x, y and heading (least squares), of which half is applied,
    at most 4 cm and 1.5 degrees per step while tracking (more after a long stretch without guides).
    One wall corrects heading and the distance to that wall; the position along it needs a second,
-   crossing surface (corner, door jamb, wall ahead).
+   crossing surface (corner, door jamb, wall ahead). The heading only from lines of at least 0.8 m, seen
+   while the robot turned less than 5 degrees, once per 0.6 m of driving (heading_from); other lines
+   correct the distance to their guide only, like a door.
 
 Nothing here runs on the robot: this is to see, with real recordings, whether the 8 x 8 sensor finds
 enough clean lines along the guides before the method is written into the firmware.
@@ -110,6 +112,12 @@ FIT_MAX_RMS_M = 0.04
 PRIOR_XY = 1e-2                  # keeps the position along the walls at zero, also between two walls that are not
 PRIOR_TH = 1e-4                  # quite parallel (with 1e-4, 3 cm between them moved the robot by 25 cm); heading
 PARALLEL_DEG = 10.0              # matched surfaces all within this of each other: correction only across them
+HEADING_MIN_LEN_M = 0.8          # The heading is corrected only from lines this long (3 cm of noise on a 0.4 m line
+                                 # is already 4 degrees), ...
+TURN_MAX_DEG = 5.0               # ... seen while the robot turned less than this (heading span of the window), ...
+HEADING_EVERY_M = WINDOW_M       # ... and from new points only: after a heading correction, not before the robot
+                                 # has driven this far (otherwise the same points turn it again and again).
+                                 # Other lines correct the distance only (as a door does). See guide_fix.h.
 PRIOR_ALONG = 1e6                # ... (the position along them is held); see GF_PARALLEL_DEG in guide_fix.h
 
 COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
@@ -570,6 +578,27 @@ def door_points(S, n, d, u, robot):
     return np.repeat((robot - (robot @ n - d - off) * n)[None], len(S), axis=0)
 
 
+def heading_from(S, door, turned_deg, since_heading_m):
+    """
+    None if the matched line S may correct the heading, else why not: 'door' (it may be ajar), 'short' (shorter
+    than HEADING_MIN_LEN_M), 'turning' (the robot turned more than TURN_MAX_DEG while the window was collected:
+    a small time offset between sensor and heading bends the line) or 'seen' (these points have turned the pose
+    already). Such a line corrects the distance to its surface only (door_points).
+    """
+    if door:
+        return 'door'
+    c = S - S.mean(0)
+    u = np.linalg.eigh(c.T @ c)[1][:, 1]
+    t = c @ u
+    if t.max() - t.min() < HEADING_MIN_LEN_M:
+        return 'short'
+    if turned_deg > TURN_MAX_DEG:
+        return 'turning'
+    if since_heading_m < HEADING_EVERY_M:
+        return 'seen'
+    return None
+
+
 def solve(matches, robot):
     """
     Least-squares correction (dx, dy, dth) about the robot position for [(points, guide n, guide d)].
@@ -613,11 +642,13 @@ def replay(frames, guides, mappose, seed=1):
     rng = np.random.default_rng(seed)
     M = _T(*mappose)
     C = np.eye(3)                                            # correction: corrected = C * raw
-    win = deque()                                            # (driven m, points (k, 2) raw map frame)
+    win = deque()                                            # (driven m, points (k, 2) raw map frame, heading rad)
     raw, corr, matched_pts, blinds = [], [], [], []
     stats = dict(frames=len(frames), driven_m=0.0, updates=0, applied=0, lines=0, matched=0,
-                 no_line=0, no_guide=0, ambiguous=0, bad_fit=0, too_few_points=0)
+                 no_line=0, no_guide=0, ambiguous=0, bad_fit=0, too_few_points=0,
+                 heading_applied=0, heading_short=0, heading_turning=0, heading_seen=0)
     driven, last_match, blind_max = 0.0, 0.0, 0.0
+    heading_at = -HEADING_EVERY_M                            # `driven` at the last heading correction
     unc_m, unc_deg, unc_at = 0.0, 0.0, 0.0       # pose uncertainty left after the last correction
     max_step = (MAX_STEP_M, math.radians(MAX_STEP_DEG))
     for k, (x, y, th, z) in enumerate(frames):
@@ -626,13 +657,15 @@ def replay(frames, guides, mappose, seed=1):
             driven += math.hypot(R[0, 2] - raw[-1][0], R[1, 2] - raw[-1][1])
         rng_mm = np.hypot(z[:, 0] - so.SENSOR_X_MM, z[:, 1]) if len(z) else np.zeros(0)
         keep = (z[:, 2] >= Z_MIN_MM) & (z[:, 2] <= Z_MAX_MM) & (rng_mm <= RANGE_MM) if len(z) else np.zeros(0, bool)
-        win.append((driven, _apply(R, z[keep, :2] / 1000.0)))
+        win.append((driven, _apply(R, z[keep, :2] / 1000.0), math.radians(th)))
         while len(win) > 1 and (win[0][0] < driven - WINDOW_M or len(win) > WINDOW_FRAMES):
             win.popleft()
 
         if k % UPDATE_EVERY == 0:
             stats['updates'] += 1
-            P = _apply(C, np.vstack([p for _, p in win]))
+            P = _apply(C, np.vstack([p for _, p, _ in win]))
+            ths = np.array([t for _, _, t in win])
+            turned = math.degrees(float(np.ptp(np.unwrap(ths)))) if len(ths) > 1 else 0.0
             robot = _apply(C, R[:2, 2][None])[0]
             if len(P) < LINE_MIN_PTS:
                 stats['too_few_points'] += 1
@@ -645,15 +678,20 @@ def replay(frames, guides, mappose, seed=1):
                 grown = driven - unc_at
                 gate = min(GATE_MAX_M, GATE_M + unc_m + GATE_GROWTH * grown)
                 angle = min(ANGLE_MAX_DEG, MATCH_ANGLE_DEG + unc_deg + ANGLE_GROWTH_DEG * grown)
-                matches, by_door = [], True
+                matches, by_door, with_heading = [], True, False
                 for idx in lines:
                     g = match_line(P[idx], guides, robot, gate, angle)
                     if isinstance(g, str):
                         stats[g] += 1
                     else:
                         S = P[idx]
-                        if guides.door[g]:
+                        why = heading_from(S, guides.door[g], turned, driven - heading_at)
+                        if why:
+                            if why != 'door':
+                                stats['heading_' + why] += 1
                             S = door_points(S, guides.n[g], guides.d[g], guides.u[g], robot)
+                        else:
+                            with_heading = True
                         matches.append((S, guides.n[g], guides.d[g]))
                         by_door = by_door and guides.door[g]
                 if matches:
@@ -681,6 +719,9 @@ def replay(frames, guides, mappose, seed=1):
                             unc_m = 2 * math.hypot(full[0] - q[0], full[1] - q[1])
                             unc_deg = 2 * math.degrees(abs(full[2] - q[2]))
                             unc_at = driven
+                        if with_heading:
+                            stats['heading_applied'] += 1
+                            heading_at = driven
                         rot = _T(0, 0, q[2])
                         T = _T(robot[0] + q[0], robot[1] + q[1], 0) @ rot @ _T(-robot[0], -robot[1], 0)
                         C = T @ C

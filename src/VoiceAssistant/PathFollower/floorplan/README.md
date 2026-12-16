@@ -109,7 +109,7 @@ An existing `guides.json` is never overwritten by `--suggest` (it writes `guides
 (10 to 60 cm above the floor, up to `--range`, default 2.5 m) are searched for straight lines (RANSAC,
 at least 0.4 m, no gap over 25 cm). Each line is matched to a guide that is parallel, seen from the room
 side, and near where the guide should be; lines with no guide or with two possible guides are dropped.
-The matched lines give a small correction of x, y and heading. The distance allowed between line and guide
+The matched lines give a small correction of x, y and heading. The heading is corrected only from lines of at least 0.8 m, seen while the robot turned less than 5°, and once per 0.6 m of driving; other lines correct only the distance to their guide (`HEADING_*`, `TURN_MAX_DEG`; firmware v0.8.6). The counters `heading_short`, `heading_turning` and `heading_seen` in `map/guide_report.json` say how often a line was kept from turning the pose. The distance allowed between line and guide
 starts at 15 cm and grows while no guide is seen, because the odometry drifts meanwhile.
 
 **Output.** In the editor (*Test with recordings*): the measured way (grey dashed), the corrected way

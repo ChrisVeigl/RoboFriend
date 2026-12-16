@@ -61,7 +61,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.8.5"
+#define VERSION "0.8.6"
 
 // ============================================================================
 // CONFIGURATION
