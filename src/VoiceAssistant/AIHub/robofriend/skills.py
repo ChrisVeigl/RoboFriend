@@ -44,7 +44,9 @@ class _Device:
 _SET, _GET = "POST", "GET"
 OPENHAB_KINDS = {
     "switch":        {"turn_on": (_SET, "ON", None), "turn_off": (_SET, "OFF", None)},
-    "dimmer":        {"turn_on": (_SET, "ON", None), "turn_off": (_SET, "OFF", None),
+    # dimmers get percentages, also for on/off: some (e.g. the bedroom ceiling
+    # light of the lab) ignore ON and OFF and only react to a brightness
+    "dimmer":        {"turn_on": (_SET, "100", None), "turn_off": (_SET, "0", None),
                       "dim": (_SET, "{value}", "brightness in percent, 0 to 100")},
     "rollershutter": {"open": (_SET, "UP", None), "close": (_SET, "DOWN", None),
                       "stop": (_SET, "STOP", None),

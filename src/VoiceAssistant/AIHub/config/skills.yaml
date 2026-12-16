@@ -35,6 +35,7 @@ skills:
   # (robofriend/skills.py, OPENHAB_KINDS):
   #   switch         turn_on, turn_off, status
   #   dimmer         turn_on, turn_off, dim (0..100 %), status
+  #                  (on/off are sent as 100 / 0 %: some dimmers ignore ON/OFF)
   #   rollershutter  open, close, stop, set_position (% closed), status
   #   door           open, close, status       (door opener, ON = open)
   #   sensor         status only
@@ -71,9 +72,15 @@ skills:
 
       # --- kitchen ---
       kitchen_ceiling_light:
-        description: dimmable ceiling light of the kitchen (towards the seminar room)
-        item: I_DIM_SLL_Kitchen_Light_Ceiling_2
+        description: dimmable ceiling light of the kitchen, the main kitchen light
+        item: I_DIM_SLL_Kitchen_Light_Ceiling
         kind: dimmer
+      kitchen_counter_light:
+        description: light over the kitchen counter (worktop)
+        item: I_SW_SLL_Kitchen_Light_2
+        kind: switch
+      # not used: I_DIM_SLL_Kitchen_Light_Ceiling_2 ("Kitchen-Seminarroom Ceiling Light")
+      # changes its state in openHAB, but no lamp reacts (tested 2026-12-16)
       kitchen_table_light:
         description: light over the kitchen table
         item: I_SW_SLL_Kitchen_Light_1
@@ -106,6 +113,11 @@ skills:
         kind: rollershutter
 
       # --- bedroom ---
+      bedroom_wardrobe_light:
+        # a Hue colour light: dim sets the brightness, status gives "hue,saturation,brightness"
+        description: dimmable coloured light at the wardrobe in the bedroom (status = hue, saturation, brightness in percent)
+        item: I_HUE_SLL_Bedroom_HueLight_Schrank_Color
+        kind: dimmer
       bedroom_ceiling_light:
         description: dimmable ceiling light of the bedroom
         item: I_DIM_SLL_Bedroom_Light_Ceiling

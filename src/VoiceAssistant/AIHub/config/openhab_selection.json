@@ -27,10 +27,23 @@
     },
     {
       "item": "I_DIM_SLL_Bedroom_Light_Ceiling",
-      "id": "",
-      "description": "",
+      "id": "bedroom_ceiling_light",
+      "description": "dimmable ceiling light of the bedroom",
       "label": "Bedroom Ceiling Light",
       "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Bedroom",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_HUE_SLL_Bedroom_HueLight_Schrank_Color",
+      "id": "bedroom_wardrobe_light",
+      "description": "dimmable coloured light at the wardrobe in the bedroom",
+      "label": "Bedroom Hue Light Color",
+      "type": "Color",
       "location": "FHTW / B Building / Smart Living Lab / Bedroom",
       "readOnly": false,
       "tags": [
@@ -45,6 +58,32 @@
       "label": "Bedroom Wall Light",
       "type": "Switch",
       "location": "FHTW / B Building / Smart Living Lab / Bedroom",
+      "readOnly": false,
+      "tags": [
+        "Switch",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_DIM_SLL_Kitchen_Light_Ceiling",
+      "id": "kitchen_ceiling_light",
+      "description": "dimmable ceiling light of the kitchen, the main kitchen light",
+      "label": "Kitchen Ceiling Light",
+      "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_SW_SLL_Kitchen_Light_2",
+      "id": "kitchen_counter_light",
+      "description": "light over the kitchen counter (worktop)",
+      "label": "Kitchen Light 2",
+      "type": "Switch",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
       "readOnly": false,
       "tags": [
         "Switch",
@@ -75,19 +114,6 @@
       "tags": [
         "SLL",
         "Blinds"
-      ]
-    },
-    {
-      "item": "I_DIM_SLL_Kitchen_Light_Ceiling_2",
-      "id": "",
-      "description": "",
-      "label": "Kitchen-Seminarroom Ceiling Light",
-      "type": "Dimmer",
-      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
-      "readOnly": false,
-      "tags": [
-        "Control",
-        "Light"
       ]
     },
     {

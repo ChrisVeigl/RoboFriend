@@ -591,7 +591,7 @@ The skill `openhab` operates items of the lab's openHAB (`base_url: http://172.2
 | Kind | Commands | openHAB command sent |
 |---|---|---|
 | `switch` | `turn_on`, `turn_off`, `status` | `ON`, `OFF` |
-| `dimmer` | `turn_on`, `turn_off`, `dim` (0 to 100 %), `status` | `ON`, `OFF`, `<percent>` |
+| `dimmer` | `turn_on`, `turn_off`, `dim` (0 to 100 %), `status` | `100`, `0`, `<percent>` (also for Color items: sets the brightness). On and off are sent as percentages because some dimmers of the lab (the bedroom ceiling light) ignore `ON` and `OFF` |
 | `rollershutter` | `open`, `close`, `stop`, `set_position` (% closed), `status` | `UP`, `DOWN`, `STOP`, `<percent>` |
 | `door` | `open`, `close`, `status` | `ON`, `OFF` |
 | `sensor` | `status` | – |
@@ -607,8 +607,8 @@ The skill `openhab` operates items of the lab's openHAB (`base_url: http://172.2
       Content-Type: text/plain
     devices:
       kitchen_ceiling_light:
-        description: dimmable ceiling light of the kitchen (towards the seminar room)
-        item: I_DIM_SLL_Kitchen_Light_Ceiling_2
+        description: dimmable ceiling light of the kitchen, the main kitchen light
+        item: I_DIM_SLL_Kitchen_Light_Ceiling
         kind: dimmer
 ```
 
@@ -618,7 +618,8 @@ The devices of the lab:
 |---|---|---|
 | `door` | `I_SW_SLL_IoTLab_Door_Switch` (IoT lab door, opener of door D8) | door |
 | `bathroom_door` | `I_NUM_SLL_Bathroom_Door_Switch` | door |
-| `kitchen_ceiling_light` | `I_DIM_SLL_Kitchen_Light_Ceiling_2` | dimmer |
+| `kitchen_ceiling_light` | `I_DIM_SLL_Kitchen_Light_Ceiling` (main kitchen light) | dimmer |
+| `kitchen_counter_light` | `I_SW_SLL_Kitchen_Light_2` (over the worktop) | switch |
 | `kitchen_table_light` | `I_SW_SLL_Kitchen_Light_1` | switch |
 | `kitchen_shutters` | `I_RS_SLL_Kitchen_Shutters_ALL` (both shutters) | rollershutter |
 | `kitchen_shutter_1`, `kitchen_shutter_2` | `I_RS_SLL_Kitchen_Shutters_1`, `_2` | rollershutter |
@@ -626,6 +627,7 @@ The devices of the lab:
 | `living_room_table_light` | `I_SW_SLL_Livingroom_Light_Table` | switch |
 | `living_room_shutters` | `I_RS_SLL_Livingroom_Shutters_ALL` | rollershutter |
 | `bedroom_ceiling_light` | `I_DIM_SLL_Bedroom_Light_Ceiling` | dimmer |
+| `bedroom_wardrobe_light` | `I_HUE_SLL_Bedroom_HueLight_Schrank_Color` (Hue colour light at the wardrobe) | dimmer |
 | `bedroom_wall_light` | `I_SW_SLL_Bedroom_Light_Wall` | switch |
 | `seminar_room_ceiling_light` | `I_DIM_SLL_Seminarroom_Light_Ceiling` | dimmer |
 | `seminar_room_projector_light` | `I_DIM_SLL_Seminarroom_Light_Ceiling_2` (at the projector) | dimmer |
@@ -636,11 +638,14 @@ Things to say (English or German; the model maps the words to the devices):
 | Say | Does |
 |---|---|
 | "Turn on the kitchen light." / "Mach das Licht in der Küche an." | `kitchen_ceiling_light` `turn_on` |
+| "Dim the kitchen light to 40 percent." / "Dimm das Küchenlicht auf 40 Prozent." | `kitchen_ceiling_light` `dim` 40 |
+| "Turn on the light over the counter." / "Mach das Licht über der Arbeitsfläche an." | `kitchen_counter_light` `turn_on` |
 | "Switch on the light over the kitchen table." / "Schalte das Tischlicht ein." | `kitchen_table_light` `turn_on` |
 | "Dim the living room light to 30 percent." / "Dimm das Wohnzimmerlicht auf 30 Prozent." | `living_room_ceiling_light` `dim` 30 |
 | "Turn off the table light in the living room." | `living_room_table_light` `turn_off` |
 | "Switch on the wall light in the bedroom." / "Mach im Schlafzimmer das Wandlicht an." | `bedroom_wall_light` `turn_on` |
-| "Set the bedroom ceiling light to half brightness." | `bedroom_ceiling_light` `dim` 50 |
+| "Set the bedroom ceiling light to half brightness." / "Dimm das Deckenlicht im Schlafzimmer auf die Hälfte." | `bedroom_ceiling_light` `dim` 50 |
+| "Set the light at the wardrobe to half brightness." / "Dimm das Licht beim Schrank auf 50 Prozent." | `bedroom_wardrobe_light` `dim` 50 |
 | "Turn on the lights in the seminar room." / "Licht im Seminarraum an." | `seminar_room_ceiling_light` (and `seminar_room_projector_light`) `turn_on` |
 | "Dim the light at the projector to 20 percent." / "Dimm das Licht beim Beamer auf 20 Prozent." | `seminar_room_projector_light` `dim` 20 |
 | "Close the kitchen shutters." / "Mach die Jalousien in der Küche zu." | `kitchen_shutters` `close` |
@@ -650,7 +655,7 @@ Things to say (English or German; the model maps the words to the devices):
 | "Open the shutters in the seminar room." | `seminar_room_shutters` `open` |
 | "Open the door." / "Mach die Tür auf." / "Open the IoT lab door." | `door` `open` |
 | "Open the bathroom door." / "Öffne die Badezimmertür." | `bathroom_door` `open` |
-| "Is the light on in the bedroom?" / "Ist im Schlafzimmer das Licht an?" | `bedroom_ceiling_light` / `bedroom_wall_light` `status` |
+| "Is the light on in the bedroom?" / "Ist im Schlafzimmer das Licht an?" | `bedroom_ceiling_light` / `bedroom_wall_light` / `bedroom_wardrobe_light` `status` |
 | "How bright is the kitchen light?" | `kitchen_ceiling_light` `status` |
 | "Are the living room shutters closed?" / "Sind die Rollläden im Seminarraum offen?" | `..._shutters` `status` |
 | "Is the IoT lab door open?" | `door` `status` |
