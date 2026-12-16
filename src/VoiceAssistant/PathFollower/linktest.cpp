@@ -238,8 +238,8 @@ int main(int argc, char** argv) {
       auto i32 = [&](int o) { return (int32_t)(f[o] | (f[o + 1] << 8) | (f[o + 2] << 16) | ((uint32_t)f[o + 3] << 24)); };
       const uint8_t* z = f + TOFREC_HEAD + (3 * 8 + 3) * 7;
       int zx = (int16_t)(z[1] | (z[2] << 8)), zy = (int16_t)(z[3] | (z[4] << 8));
-      // a 1 m echo near the centre, seen with the fallback pitch (+-6 deg for the zone's own angle)
-      int zMin = (int)(1000.0f * cosf((fabsf(TOF_FALLBACK_PITCH_DEG) + 6.0f) * DEG_TO_RAD)) + (int)cfg.tofOffsetX;
+      // a 1 m echo near the centre, seen with the reference pitch (+-6 deg for the zone's own angle)
+      int zMin = (int)(1000.0f * cosf((fabsf(floorRef.pitchDeg) + 6.0f) * DEG_TO_RAD)) + (int)cfg.tofOffsetX;
       int zMax = 1010 + (int)cfg.tofOffsetX;
       check(i32(8) == 1234 && i32(12) == -56 && abs(i16(16) - (int)lroundf(0.5f * RAD_TO_DEG * 100)) <= 2 && f[18] == (uint8_t)state,
             "the frame carries the pose and the state");
