@@ -69,7 +69,7 @@ static const char* NAV_OK =
     "EDGE 1 1 2 2\nV 1000 0\nV 1000 1000\nEND\n";
 
 int main(int argc, char** argv) {
-  allocBuffers(); settingsDefaults(); paramsDefaults();
+  allocBuffers(); settingsDefaults(); paramsDefaults(); floorRefDefaults(); floorFallback();
 
   // ---------- files of firmware 0.4 are converted ----------
   {
@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
     diagUnplanned = true; startPose();
     check(poseUnsure == 1 && fabsf(pose.x - 12471) < 1 && fabsf(pose.y - 2766) < 1 && fabsf(pose.th * RAD_TO_DEG - 24.4f) < 0.1f,
           "after a brownout the robot continues at its last position");
-    int cal = P.calibrated; bool tofWas = tofAvailable; P.calibrated = 1; tofAvailable = true;
+    int cal = P.calibrated; bool tofWas = tofAvailable; P.calibrated = 1; tofAvailable = true; fm.fitted = true;
     char g[] = "goto kitchen"; handleCommand(g);
     check(state == ST_IDLE && strstr(evBuf[(evSeq - 1) % EV_N], "position_unconfirmed"), "... but takes no goal yet");
     char cf[] = "confirm"; handleCommand(cf);
@@ -389,13 +389,31 @@ int main(int argc, char** argv) {
   // ---------- driving over the map graph ----------
   // map: home (0,0) - Living room (1000,0, no heading) - Kitchen (1000,1000, heading 45 deg)
   {
-    P.calibrated = 1; tofAvailable = true; cfg.guideOn = 1; cfg.snap = 1; cfg.vCruise = 150;
+    P.calibrated = 1; tofAvailable = true; cfg.guideOn = 1; cfg.snap = 1; cfg.vCruise = 150; fm.fitted = true;
     g_tofMinMm = 9999; g_cliffMm = 9999;
     state = ST_IDLE; setPose(0, 0, 0); navAtFromPose();
     tick(30);
     check(navAt == 0 && has(lastOf("status"), "\"at\":\"home\""), "status says on which map location the robot stands");
     flush();
 
+    // no floor plane in use: no drive; it is fitted again while the robot stands still
+    fm.fitted = false;
+    cmd("goto kitchen");
+    check(state == ST_IDLE && has(lastEvent(), "floor_not_fitted"), "without a floor plane the robot does not drive by itself");
+    {
+      FloorModel r; floorMounting(r);
+      for (int i = 0; i < 64; i++) {
+        float d[3]; zoneDir(i / 8, i % 8, r.row0Top, d, r.transposed);
+        float ndu = dot3(r.n, d);
+        bool floor = ndu < -0.05f && r.h0 / -ndu < 3500;
+        g_tofSnap[i] = floor ? (uint16_t)(r.h0 / -ndu) : 0; g_tofSt[i] = floor ? 5 : 255;
+      }
+      floorNextMs = fakeNow;
+      for (int k = 0; k < 60 && !fm.fitted; k++) { fakeNow += 70; g_tofSeq++; floorRetryTick(); }
+      bool ok = false;
+      for (int k = 1; k <= 3; k++) ok = ok || has(evBuf[(evSeq - k) % EV_N], "\"floor\":\"retry_ok\"");
+      check(fm.fitted && ok, "... until a fit is used, tried again while it stands still");
+    }
     cmd("goto kitchen");
     check(state == ST_FOLLOW && navOnMap && routeN == 41 && goal.node == 2 && has(lastEvent(), "\"map\":1") &&
           has(lastEvent(), "\"from\":\"home\"") && has(lastEvent(), "\"len_mm\":2000"),

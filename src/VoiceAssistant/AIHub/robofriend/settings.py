@@ -327,6 +327,11 @@ ROBOT_FLOORPLAN_DIR = os.path.normpath(_path("..", "PathFollower", "floorplan"))
 # their reason. One file per day (robofriend/robot_log.py).
 ROBOT_LOG_DIR = _path("logs")
 
+# The robot's settings changed in the Robot tab (Apply, speed slider) are
+# kept here too. If the robot reports other values after it connects (its
+# stored settings were lost), the hub sends them again and says so.
+ROBOT_SETTINGS_FILE = _path("memory", "robot_settings.json")
+
 # Driving by voice ("go to the kitchen", "come back home", "stop",
 # "where are you?"). The places are the locations of the exported map.
 ROBOT_SKILL_ENABLED = True

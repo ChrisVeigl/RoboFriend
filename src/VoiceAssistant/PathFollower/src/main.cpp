@@ -61,7 +61,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.8.4"
+#define VERSION "0.8.5"
 
 // ============================================================================
 // CONFIGURATION
@@ -117,14 +117,30 @@
 #define TOF_ROW0_IS_TOP        false   // initial guess (Robofriend: column 0 looks lowest); "floorcal" tests both
 #define TOF_TRANSPOSED         true    // initial guess: sensor turned 90 deg (rows run left-right, the columns
                                        // up-down), as on the Robofriend; "floorcal" tests both
-// How the sensor is mounted (Robofriend: from ToF frames, 47 cm checked with a tape measure; pitch + = tilted up).
-// On the homebase only three lines of zones see the floor, close to each other: a few mm of noise can tilt the
-// fitted plane by 4 deg. A fit farther from this mounting than the limits is therefore not used.
-#define TOF_FALLBACK_HEIGHT_MM 468.0f
-#define TOF_FALLBACK_PITCH_DEG -24.0f
-#define FLOOR_HEIGHT_TOL_MM    25.0f
-#define FLOOR_PITCH_TOL_DEG    2.5f
+// How the sensor is mounted (pitch + = tilted up). On the Robofriend it sits on the chest lid, which sits a little
+// differently each time: these values are only the first reference. Every good fit becomes the new reference
+// (stored in /floor.bin). A fit is used if it is
+//   good:            at least FLOOR_GOOD_ZONES floor zones on FLOOR_GOOD_LINES lines, flat (FLOOR_RMS_MAX_MM),
+//                    within the broad limits below; or
+//   near_reference:  fewer zones, but within FLOOR_REF_*_TOL of the reference. (On the homebase only three
+//                    lines see the floor, close to each other: a few mm of noise tilt such a plane by 4 deg.)
+// Otherwise it is reported (fit_rejected, with the reason) and tried again while the robot stands still; the
+// robot does not drive by itself until a plane is used. It never drives with an assumed one.
+#define TOF_MOUNT_HEIGHT_MM    468.0f   // 47 cm, tape measure
+#define TOF_MOUNT_PITCH_DEG    -35.0f   // fitted on 2026-12-16 (it was -24 on 2026-12-14: the lid)
+#define FLOOR_HEIGHT_MIN_MM    380.0f
+#define FLOOR_HEIGHT_MAX_MM    560.0f
+#define FLOOR_PITCH_MIN_DEG    -50.0f
+#define FLOOR_PITCH_MAX_DEG    -10.0f
 #define FLOOR_ROLL_TOL_DEG     4.0f
+#define FLOOR_GOOD_ZONES       24
+#define FLOOR_GOOD_LINES       4
+#define FLOOR_RMS_MAX_MM       12.0f
+#define FLOOR_REF_HEIGHT_TOL_MM 25.0f
+#define FLOOR_REF_PITCH_TOL_DEG 2.5f
+#define FLOOR_RETRY_MS         5000     // no plane: try again after this long ...
+#define FLOOR_RETRY_FAST_N     12       // ... this many times, then every
+#define FLOOR_RETRY_SLOW_MS    30000
 #define DEF_TOF_OFFSET_X_MM        70.0f   // ToF distance in front of the wheel-axle centre
 
 // ---- Obstacles ----
@@ -246,7 +262,17 @@ struct FloorModel {
   float    h0;            // sensor height above the floor (mm)
   float    xh[3], yh[3];  // robot-frame axes (forward, left) in the sensor frame
   uint64_t floorMask;     // zones that saw the floor during calibration
+  uint8_t  rows;          // elevation lines with floor zones (fit)
+  float    rms;           // mm, distance of the floor zones from the plane (fit)
 };
+
+// The reference for the floor fit (see TOF_MOUNT_*), stored in /floor.bin
+struct FloorRef {
+  uint32_t magic;
+  float    h0, pitchDeg;
+  uint8_t  row0Top, transposed, unused[2];
+};
+#define FLOOR_REF_MAGIC 0x464C5231
 
 struct Settings {
   uint32_t magic;
@@ -310,6 +336,7 @@ static Debounce dbObst  = {{9999, 9999, 9999, 9999, 9999}, 0, false};
 static Debounce dbCliff = {{9999, 9999, 9999, 9999, 9999}, 0, false};
 static uint32_t tofSeqSeen = 0;
 static bool     tofStale = true;
+static float    obstThr = 0;                  // stop distance in use (mm), for the events
 
 // Sensors
 SparkFun_VL53L5CX sensor;
@@ -329,6 +356,9 @@ static volatile bool     g_robotStill = false;
 static volatile bool     g_i2cQuiet = false;     // set before a restart: the sensor task leaves the I2C bus alone
 static volatile bool     g_otaActive = false;    // firmware update over WiFi in progress
 static volatile float    g_tofMinMm = 9999;    // nearest obstacle ahead (forward distance)
+static volatile int      g_obstZone = -1;      // ... its zone (row * 8 + column), the number of obstacle zones,
+static volatile int      g_obstN = 0;          //     its height above the floor and side offset (+ = left), mm
+static volatile float    g_obstZ = 0, g_obstY = 0;
 static volatile float    g_cliffMm = 9999;     // nearest drop-off ahead (distance of last visible floor)
 static volatile float    g_tofYaw = 0;         // gyro yaw at the time of the last ToF frame
 static volatile uint32_t g_tofSeq = 0;
@@ -542,8 +572,32 @@ static int loadSettings() {
   return 0;
 }
 
+// Writes the settings and reads them back: a setting that is not stored is reported, not lost silently
 static void saveSettings() {
-  if (!saveBlob("/settings.bin", &cfg, sizeof(cfg))) emit("{\"error\":\"settings_save_failed\"}");
+  Settings back;
+  if (!saveBlob("/settings.bin", &cfg, sizeof(cfg)) || !loadBlob("/settings.bin", &back, sizeof(back)) ||
+      memcmp(&back, &cfg, sizeof(cfg)))
+    emit("{\"error\":\"settings_save_failed\"}");
+  else
+    emit("{\"event\":\"settings_saved\",\"obstStop\":%.0f,\"vCruise\":%.0f}", cfg.obstStop, cfg.vCruise);
+}
+
+static FloorRef floorRef;
+
+static void floorRefDefaults() {
+  memset(&floorRef, 0, sizeof(floorRef));
+  floorRef.magic = FLOOR_REF_MAGIC;
+  floorRef.h0 = TOF_MOUNT_HEIGHT_MM;
+  floorRef.pitchDeg = TOF_MOUNT_PITCH_DEG;
+  floorRef.row0Top = TOF_ROW0_IS_TOP ? 1 : 0;
+  floorRef.transposed = TOF_TRANSPOSED ? 1 : 0;
+}
+
+static bool loadFloorRef() {
+  floorRefDefaults();
+  FloorRef t;
+  if (loadBlob("/floor.bin", &t, sizeof(t)) && t.magic == FLOOR_REF_MAGIC) { floorRef = t; return true; }
+  return false;
 }
 
 // ============================================================================
@@ -788,14 +842,14 @@ static void floorStore(const FloorModel& m) {
   portEXIT_CRITICAL(&g_mux);
 }
 
-// The plane of the known mounting, without floor zones
+// The plane of the reference (the last good fit), without floor zones
 static void floorMounting(FloorModel& m) {
   memset(&m, 0, sizeof(m));
-  float p = TOF_FALLBACK_PITCH_DEG * DEG_TO_RAD;
+  float p = floorRef.pitchDeg * DEG_TO_RAD;
   m.n[0] = sinf(p); m.n[1] = 0; m.n[2] = cosf(p);
-  m.h0 = TOF_FALLBACK_HEIGHT_MM;
-  m.row0Top = TOF_ROW0_IS_TOP;
-  m.transposed = TOF_TRANSPOSED;
+  m.h0 = floorRef.h0;
+  m.row0Top = floorRef.row0Top != 0;
+  m.transposed = floorRef.transposed != 0;
   m.fitted = false;
   m.floorMask = 0;
   floorBasis(m);
@@ -901,9 +955,12 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
   uint64_t mask = 0;
   uint8_t rows = 0;
   int cnt = 0;
+  double ss = 0;
   for (int j = 0; j < n; j++) {
     float tol = 20.0f + 0.03f * sqrtf(dot3(pts[j], pts[j]));
-    if (fabsf(dot3(nf, pts[j]) + h0) < tol) {
+    float res = dot3(nf, pts[j]) + h0;
+    if (fabsf(res) < tol) {
+      ss += (double)res * res;
       cnt++;
       mask |= (1ULL << idx[j]);
       rows |= (1 << (transposed ? idx[j] % 8 : idx[j] / 8));   // elevation lines covered
@@ -920,6 +977,8 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
   out.n[0] = nf[0]; out.n[1] = nf[1]; out.n[2] = nf[2];
   out.h0 = h0;
   out.floorMask = mask;
+  out.rows = (uint8_t)nrows;
+  out.rms = (float)sqrt(ss / cnt);
   floorBasis(out);
   return cnt;
 }
@@ -927,14 +986,39 @@ static int fitFloor(bool row0Top, const float* md, const bool* ok, FloorModel& o
 static float floorPitchDeg(const FloorModel& m) { return asinf(constrain(m.n[0], -1.0f, 1.0f)) * RAD_TO_DEG; }
 static float floorRollDeg(const FloorModel& m)  { return asinf(constrain(m.n[1], -1.0f, 1.0f)) * RAD_TO_DEG; }
 
-// Is this fit possible with the known mounting?
-static bool floorPlausible(const FloorModel& m) {
-  return fabsf(m.h0 - TOF_FALLBACK_HEIGHT_MM) <= FLOOR_HEIGHT_TOL_MM &&
-         fabsf(floorPitchDeg(m) - TOF_FALLBACK_PITCH_DEG) <= FLOOR_PITCH_TOL_DEG && fabsf(floorRollDeg(m)) <= FLOOR_ROLL_TOL_DEG;
+// Is this fit near the reference (the last good fit)?
+static bool floorNearRef(const FloorModel& m) {
+  return fabsf(m.h0 - floorRef.h0) <= FLOOR_REF_HEIGHT_TOL_MM &&
+         fabsf(floorPitchDeg(m) - floorRef.pitchDeg) <= FLOOR_REF_PITCH_TOL_DEG && fabsf(floorRollDeg(m)) <= FLOOR_ROLL_TOL_DEG;
 }
 
-// Does the sensor see the floor where the known mounting expects it? Then that plane is used, with the zones
-// that see it. Returns their number, 0 if they do not match (the sensor was mounted differently, no floor in view).
+// Why a fit with `inl` floor zones is not good by itself (nullptr: it is)
+static const char* floorWhyNot(const FloorModel& m, int inl) {
+  if (fabsf(floorRollDeg(m)) > FLOOR_ROLL_TOL_DEG) return "leans_sideways";
+  if (m.h0 < FLOOR_HEIGHT_MIN_MM || m.h0 > FLOOR_HEIGHT_MAX_MM) return "height_out_of_range";
+  if (floorPitchDeg(m) < FLOOR_PITCH_MIN_DEG || floorPitchDeg(m) > FLOOR_PITCH_MAX_DEG) return "pitch_out_of_range";
+  if (inl < FLOOR_GOOD_ZONES) return "too_few_floor_zones";
+  if (m.rows < FLOOR_GOOD_LINES) return "too_few_lines";
+  if (m.rms > FLOOR_RMS_MAX_MM) return "not_flat";
+  return nullptr;
+}
+
+// A good fit becomes the reference; stored if it changed noticeably. True if it was stored.
+static bool floorRefUpdate(const FloorModel& m) {
+  float p = floorPitchDeg(m);
+  bool changed = fabsf(p - floorRef.pitchDeg) > 0.3f || fabsf(m.h0 - floorRef.h0) > 5.0f ||
+                 floorRef.row0Top != (m.row0Top ? 1 : 0) || floorRef.transposed != (m.transposed ? 1 : 0);
+  floorRef.h0 = m.h0;
+  floorRef.pitchDeg = p;
+  floorRef.row0Top = m.row0Top ? 1 : 0;
+  floorRef.transposed = m.transposed ? 1 : 0;
+  if (!changed) return false;
+  if (!saveBlob("/floor.bin", &floorRef, sizeof(floorRef))) { emit("{\"error\":\"floor_save_failed\"}"); return false; }
+  return true;
+}
+
+// Does the sensor see the floor where the reference expects it? Then that plane is used, with the zones that
+// see it. Returns their number, 0 if they do not match (the sensor sits differently, no floor in view).
 static int floorFromMounting(const float* md, const bool* ok, FloorModel& out) {
   floorMounting(out);
   int cnt = 0, nrows = 0;
@@ -951,91 +1035,170 @@ static int floorFromMounting(const float* md, const bool* ok, FloorModel& out) {
   for (int r = 0; r < 8; r++) if (rows & (1 << r)) nrows++;
   if (cnt < 12 || nrows < 3) return 0;
   out.fitted = true;
+  out.rows = (uint8_t)nrows;
   return cnt;
 }
 
-// Averages a few frames, fits the floor plane for both row orders, keeps the better one
-static bool floorCalibrate() {
-  if (!tofAvailable) { emit("{\"floor\":\"failed\",\"reason\":\"no_tof\"}"); return false; }
-  float sum[64];
-  int cnt[64];
-  memset(sum, 0, sizeof(sum));
-  memset(cnt, 0, sizeof(cnt));
-  uint32_t lastSeq;
-  portENTER_CRITICAL(&g_mux);
-  lastSeq = g_tofSeq;
-  portEXIT_CRITICAL(&g_mux);
+// ---- Floor fit: frames are collected while the robot stands still, then the plane is fitted ----
+// At the start (blocking, about a second), with "floorcal", and again and again while no plane is used
+// (floorRetryTick, in the main loop, does not block).
+#define FLOOR_FRAMES 12
 
-  int frames = 0;
-  uint32_t t0 = millis();
-  while (frames < 12 && millis() - t0 < 4000) {
-    uint32_t seq;
-    uint16_t d[64];
-    uint8_t s[64];
-    portENTER_CRITICAL(&g_mux);
-    seq = g_tofSeq;
-    for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
-    portEXIT_CRITICAL(&g_mux);
-    if (seq != lastSeq) {
-      lastSeq = seq;
-      frames++;
-      for (int i = 0; i < 64; i++)
-        if (s[i] == 5 && d[i] >= 20) { sum[i] += d[i]; cnt[i]++; }
-    }
-    delay(10);
+struct FloorCollect {
+  bool     active;
+  int      frames;
+  float    sum[64];
+  uint8_t  cnt[64];
+  uint32_t lastSeq, t0;
+  int32_t  ticks0[2];
+};
+static FloorCollect fc;
+static uint16_t floorTries = 0;          // failed fits since the last one that was used
+static uint32_t floorNextMs = 0;         // next try (millis)
+
+static void floorCollectStart() {
+  memset(&fc, 0, sizeof(fc));
+  fc.active = true;
+  portENTER_CRITICAL(&g_mux);
+  fc.lastSeq = g_tofSeq;
+  portEXIT_CRITICAL(&g_mux);
+  fc.t0 = millis();
+  fc.ticks0[0] = ticks(0);
+  fc.ticks0[1] = ticks(1);
+}
+
+// Takes the newest sensor frame if it was not taken yet. False if the robot moved: the frames are of no use.
+static bool floorCollectStep() {
+  if (abs(ticks(0) - fc.ticks0[0]) > 2 || abs(ticks(1) - fc.ticks0[1]) > 2) return false;
+  uint32_t seq;
+  uint16_t d[64];
+  uint8_t s[64];
+  portENTER_CRITICAL(&g_mux);
+  seq = g_tofSeq;
+  for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
+  portEXIT_CRITICAL(&g_mux);
+  if (seq != fc.lastSeq) {
+    fc.lastSeq = seq;
+    fc.frames++;
+    for (int i = 0; i < 64; i++)
+      if (s[i] == 5 && d[i] >= 20) { fc.sum[i] += d[i]; fc.cnt[i]++; }
   }
+  return true;
+}
+
+// Fits the floor in the collected frames: both row orders, sensor upright and turned. Returns true if a plane is
+// used now. A failed fit keeps the plane in use (if there is one).
+static bool floorEvaluate() {
+  fc.active = false;
+  int frames = fc.frames;
   if (frames < 6) { emit("{\"floor\":\"failed\",\"reason\":\"too_few_frames\",\"frames\":%d}", frames); return false; }
 
   float md[64];
   bool ok[64];
+  int nOk = 0;
   for (int i = 0; i < 64; i++) {
-    ok[i] = cnt[i] >= frames / 2;
-    md[i] = ok[i] ? sum[i] / cnt[i] : 0;
+    ok[i] = fc.cnt[i] >= frames / 2;
+    md[i] = ok[i] ? fc.sum[i] / fc.cnt[i] : 0;
+    if (ok[i]) nOk++;
   }
 
-  int nOk = 0;
-  for (int i = 0; i < 64; i++) if (ok[i]) nOk++;
-  // Four hypotheses: row order top/bottom x sensor upright/turned 90 deg. A turned sensor read as upright
-  // also gives a plane, but one that leans sideways: only fits that agree with the known mounting count
-  // (floorPlausible). The initial guess (first hypothesis) wins ties.
+  // Four hypotheses: row order top/bottom x sensor upright/turned 90 deg, the reference first (it wins ties).
+  // A turned sensor read as upright also gives a plane, but one that leans sideways: the roll limit drops it.
   FloorModel h[4];
   int inl[4];
+  bool good[4];
+  const char* why[4];
   int best = -1, worst = -1;                          // worst: the rejected fit with the most zones
   for (int k = 0; k < 4; k++) {
-    bool tr = (k < 2) ? TOF_TRANSPOSED : !TOF_TRANSPOSED;
-    bool top = (k % 2 == 0) ? TOF_ROW0_IS_TOP : !TOF_ROW0_IS_TOP;
+    bool tr  = (k < 2) ? floorRef.transposed : !floorRef.transposed;
+    bool top = (k % 2 == 0) ? floorRef.row0Top : !floorRef.row0Top;
     inl[k] = fitFloor(top, md, ok, h[k], tr);
-    if (inl[k] && !floorPlausible(h[k])) {
-      if (worst < 0 || inl[k] > -inl[worst]) worst = k;
+    why[k] = inl[k] ? floorWhyNot(h[k], inl[k]) : "no_plane";
+    good[k] = why[k] == nullptr;
+    bool usable = good[k] || (inl[k] >= 12 && floorNearRef(h[k]));
+    if (!usable) {
+      if (inl[k] && (worst < 0 || inl[k] > inl[worst])) worst = k;
       inl[k] = -inl[k];
+      continue;
     }
-    if (inl[k] >= 12 && (best < 0 || inl[k] > inl[best] + 3)) best = k;
+    if (best < 0 || inl[k] > inl[best] + 3) best = k;
   }
+
   if (best < 0) {
+    if (worst >= 0) {
+      const FloorModel& w = h[worst];
+      emit("{\"floor\":\"fit_rejected\",\"why\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,"
+           "\"inliers\":%d,\"lines\":%u,\"rms_mm\":%.1f,\"transposed\":%d,\"ref_pitch_deg\":%.1f}",
+           why[worst], w.h0, floorPitchDeg(w), floorRollDeg(w), -inl[worst], w.rows, w.rms, w.transposed ? 1 : 0,
+           floorRef.pitchDeg);
+    }
     FloorModel m;
     int cnt = floorFromMounting(md, ok, m);
-    if (worst >= 0)
-      emit("{\"floor\":\"fit_rejected\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"transposed\":%d}",
-           h[worst].h0, floorPitchDeg(h[worst]), floorRollDeg(h[worst]), -inl[worst], h[worst].transposed ? 1 : 0);
     if (cnt) {
       floorStore(m);
-      emit("{\"floor\":\"mounting\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"zones\":%d}", m.h0, floorPitchDeg(m), cnt);
+      emit("{\"floor\":\"reference\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"zones\":%d,\"lines\":%u}",
+           m.h0, floorPitchDeg(m), cnt, m.rows);
       return true;
     }
     // valid = zones with status 5 in at least half of the frames; inliers per hypothesis (0 = no plane 15..600 mm
-    // below the sensor spanning 3 elevation lines; negative = plane found, but not possible with the known mounting)
-    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers\":{\"%s\":%d,\"%s\":%d,\"%s\":%d,\"%s\":%d}}",
-         frames, nOk,
-         TOF_TRANSPOSED ? "turned_top" : "upright_top", inl[0], TOF_TRANSPOSED ? "turned_bottom" : "upright_bottom", inl[1],
-         TOF_TRANSPOSED ? "upright_top" : "turned_top", inl[2], TOF_TRANSPOSED ? "upright_bottom" : "turned_bottom", inl[3]);
+    // below the sensor spanning 3 elevation lines; negative = plane found, but not good enough)
+    const char* n0 = floorRef.transposed ? "turned" : "upright";
+    const char* n1 = floorRef.transposed ? "upright" : "turned";
+    const char* t0 = floorRef.row0Top ? "top" : "bottom";
+    const char* t1 = floorRef.row0Top ? "bottom" : "top";
+    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers\":{\"%s_%s\":%d,\"%s_%s\":%d,\"%s_%s\":%d,\"%s_%s\":%d}}",
+         frames, nOk, n0, t0, inl[0], n0, t1, inl[1], n1, t0, inl[2], n1, t1, inl[3]);
     return false;
   }
+
   FloorModel& m = h[best];
   floorStore(m);
-  emit("{\"floor\":\"fitted\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,\"row0_top\":%d,\"transposed\":%d}",
-       m.h0, asinf(constrain(m.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
-       asinf(constrain(m.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, inl[best], m.row0Top ? 1 : 0, m.transposed ? 1 : 0);
+  bool saved = false;
+  if (good[best]) saved = floorRefUpdate(m);           // a good fit is the new reference (the lid sits differently)
+  emit("{\"floor\":\"fitted\",\"quality\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,"
+       "\"lines\":%u,\"rms_mm\":%.1f,\"row0_top\":%d,\"transposed\":%d,\"ref_saved\":%d}",
+       good[best] ? "good" : "near_reference", m.h0, floorPitchDeg(m), floorRollDeg(m), inl[best], m.rows, m.rms,
+       m.row0Top ? 1 : 0, m.transposed ? 1 : 0, saved ? 1 : 0);
   return true;
+}
+
+// Averages a few frames and fits the floor plane (start, "floorcal"); blocks for about a second
+static bool floorCalibrate() {
+  if (!tofAvailable) { emit("{\"floor\":\"failed\",\"reason\":\"no_tof\"}"); return false; }
+  floorCollectStart();
+  while (fc.frames < FLOOR_FRAMES && millis() - fc.t0 < 4000) {
+    if (!floorCollectStep()) {
+      fc.active = false;
+      emit("{\"floor\":\"failed\",\"reason\":\"robot_moved\"}");
+      return false;
+    }
+    delay(10);
+  }
+  if (floorEvaluate()) { floorTries = 0; return true; }
+  return false;
+}
+
+// No floor plane in use: try again while the robot stands still (main loop; never blocks). Until a plane is used
+// the robot does not drive by itself ("goto" answers floor_not_fitted).
+static void floorRetryTick() {
+  if (!tofAvailable || fm.fitted || state != ST_IDLE) { fc.active = false; return; }
+  uint32_t now = millis();
+  if (!fc.active) {
+    if ((int32_t)(now - floorNextMs) >= 0) floorCollectStart();
+    return;
+  }
+  if (!floorCollectStep()) { fc.active = false; floorNextMs = now + 2000; return; }   // it moved: later
+  if (fc.frames < FLOOR_FRAMES && now - fc.t0 < 4000) return;
+  floorTries++;
+  if (floorEvaluate()) {
+    emit("{\"floor\":\"retry_ok\",\"tries\":%u}", floorTries);
+    floorTries = 0;
+    return;
+  }
+  uint32_t wait = floorTries < FLOOR_RETRY_FAST_N ? FLOOR_RETRY_MS : FLOOR_RETRY_SLOW_MS;
+  floorNextMs = now + wait;
+  emit("{\"floor\":\"retry\",\"tries\":%u,\"next_s\":%lu,\"note\":\"no floor plane: the robot does not drive by itself; "
+       "put it on free floor\"}", floorTries, (unsigned long)(wait / 1000));
 }
 
 // ============================================================================
@@ -1050,6 +1213,8 @@ static void processTof() {
 
   const float corridor = ROBOT_HALF_WIDTH_MM + CORRIDOR_MARGIN_MM;
   float minObst = 9999.0f, minCliff = 9999.0f;
+  int obstZone = -1, obstN = 0;                       // the nearest obstacle zone, number of obstacle zones
+  float obstZ = 0, obstY = 0;                         // its height above the floor, its side offset (+ = left)
   int cliffZones = 0;
   uint16_t dSnap[64];
   uint8_t sSnap[64];
@@ -1090,7 +1255,10 @@ static void processTof() {
             minCliff = fminf(minCliff, lastOkX);
           }
         } else if (zr > tol && zr > OBST_MIN_Z_MM && zr < OBST_MAX_Z_MM) {
-          if (fabsf(yr) <= corridor && xr > 0) minObst = fminf(minObst, xr);
+          if (fabsf(yr) <= corridor && xr > 0) {
+            obstN++;
+            if (xr < minObst) { minObst = xr; obstZone = idx; obstZ = zr; obstY = yr; }
+          }
         } else if (fabsf(zr) <= tol) {
           if (downward && fabsf(ye) <= corridor) lastOkX = xr;
         }
@@ -1109,6 +1277,7 @@ static void processTof() {
   portENTER_CRITICAL(&g_mux);
   for (int i = 0; i < 64; i++) { g_tofSnap[i] = dSnap[i]; g_tofSt[i] = sSnap[i]; }
   g_tofMinMm = minObst;
+  g_obstZone = obstZone; g_obstN = obstN; g_obstZ = obstZ; g_obstY = obstY;
   g_cliffMm = cliffOut;
   g_tofYaw = g_yaw;
   g_tofLastMs = millis();
@@ -1264,11 +1433,29 @@ static void obstacleUpdate(float vForward, float doorStop = 0, float doorMax = 0
   float vf = fmaxf(vForward, 0.0f);
   float thr = OBST_STOP_MM + vf * OBST_REACTION_S;
   if (doorStop > 0) thr = fmaxf(thr, fminf(doorStop + vf * OBST_REACTION_S, doorMax));
+  obstThr = thr;
   debounceEval(dbObst, thr, OBST_HYST_MM);
   debounceEval(dbCliff, CLIFF_STOP_MM + vf * OBST_REACTION_S, CLIFF_HYST_MM);
 }
 
 static bool frontBlocked() { return tofAvailable && (dbObst.active || tofStale); }
+
+// What stopped the robot, for its events (AIHub/logs; robot_stops.py lists them): stop distance in use, speed,
+// the nearest obstacle zone, the number of obstacle zones, height above the floor and side offset of the nearest,
+// whether the floor plane was fitted. For a sensor that stopped sending: how long ago its last frame came.
+static void obstDetail(char* out, size_t n) {
+  if (tofStale) {
+    snprintf(out, n, ",\"age_ms\":%lu", (unsigned long)(millis() - g_tofLastMs));
+    return;
+  }
+  int zone, cnt;
+  float z, y;
+  portENTER_CRITICAL(&g_mux);
+  zone = g_obstZone; cnt = g_obstN; z = g_obstZ; y = g_obstY;
+  portEXIT_CRITICAL(&g_mux);
+  snprintf(out, n, ",\"thr_mm\":%.0f,\"v\":%.0f,\"zone\":%d,\"zones\":%d,\"z_mm\":%.0f,\"y_mm\":%.0f,\"fl\":%d",
+           obstThr, rampV, zone, cnt, z, y, fm.fitted ? 1 : 0);
+}
 static bool cliffAhead()   { return tofAvailable && cfg.cliffOn && dbCliff.active; }
 
 // ============================================================================
@@ -1575,7 +1762,8 @@ static void overrideTick() {
   obstacleUpdate(fmaxf(cmdV, 0.0f));
   float v = teleV, w = teleW;
   if (v > 0 && (frontBlocked() || cliffAhead())) {
-    emit("{\"event\":\"override_blocked\",\"reason\":\"%s\"}", cliffAhead() ? "cliff" : "obstacle");
+    { char det[140] = ""; if (!cliffAhead()) obstDetail(det, sizeof(det));
+      emit("{\"event\":\"override_blocked\",\"reason\":\"%s\"%s}", cliffAhead() ? "cliff" : "obstacle", det); }
     teleV = teleW = 0;
     v = w = 0;
     autoResumeAt = 0;
@@ -1597,7 +1785,8 @@ static void manualTick() {
   obstacleUpdate(fmaxf(cmdV, 0.0f));
   float v = teleV, w = teleW;
   if (v > 0 && (frontBlocked() || cliffAhead())) {
-    emit("{\"event\":\"manual_blocked\",\"reason\":\"%s\"}", cliffAhead() ? "cliff" : "obstacle");
+    { char det[140] = ""; if (!cliffAhead()) obstDetail(det, sizeof(det));
+      emit("{\"event\":\"manual_blocked\",\"reason\":\"%s\"%s}", cliffAhead() ? "cliff" : "obstacle", det); }
     teleV = teleW = 0;
     v = w = 0;
   }
@@ -1610,7 +1799,8 @@ static void teachTick() {
   obstacleUpdate(fmaxf(cmdV, 0.0f));
   float v = teleV, w = teleW;
   if (v > 0 && (frontBlocked() || cliffAhead())) {
-    emit("{\"event\":\"teach_blocked\",\"reason\":\"%s\"}", cliffAhead() ? "cliff" : "obstacle");
+    { char det[140] = ""; if (!cliffAhead()) obstDetail(det, sizeof(det));
+      emit("{\"event\":\"teach_blocked\",\"reason\":\"%s\"%s}", cliffAhead() ? "cliff" : "obstacle", det); }
     teleV = teleW = 0;
     v = w = 0;
   }
@@ -1735,9 +1925,12 @@ static void followTick() {
         waitingPrinted = true;
         if (!tofStale && door >= 0 && fabsf(dbObst.hist[0] - dDoor) < DOOR_POSE_TOL_MM)
           emit("{\"event\":\"waiting\",\"reason\":\"door\",\"door\":%d,\"tof_mm\":%.0f}", door, dbObst.hist[0]);
-        else
-          emit("{\"event\":\"waiting\",\"reason\":\"%s\",\"tof_mm\":%.0f}",
-               tofStale ? "tof_stale" : "obstacle", dbObst.hist[0]);
+        else {
+          char det[140];
+          obstDetail(det, sizeof(det));
+          emit("{\"event\":\"waiting\",\"reason\":\"%s\",\"tof_mm\":%.0f%s}",
+               tofStale ? "tof_stale" : "obstacle", dbObst.hist[0], det);
+        }
       }
     } else if (waitingPrinted) {
       waitingPrinted = false;
@@ -2369,6 +2562,11 @@ static void startGoto(const char* arg) {
   if (state != ST_IDLE) { emit("{\"error\":\"busy\"}"); return; }
   if (!P.calibrated) { emit("{\"error\":\"run_cal_first\"}"); return; }
   if (!tofAvailable) { emit("{\"error\":\"tof_required\"}"); return; }
+  if (!fm.fitted) {
+    emit("{\"error\":\"floor_not_fitted\",\"hint\":\"the robot fits the floor again while it stands still; "
+         "put it on free floor, or floorcal\"}");
+    return;
+  }
   if (poseUnsure) {
     emit(poseUnsure == 1 ? "{\"error\":\"position_unconfirmed\",\"hint\":\"restored after a reset: confirm, or at <name>\"}"
                          : "{\"error\":\"position_unknown\",\"hint\":\"lost in a reset: at <name>\"}");
@@ -3302,6 +3500,10 @@ void setup() {
   int sv = loadSettings();
   if (sv == 2) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.4\"}"); }
   if (sv == 3) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.6\",\"note\":\"wall sweeps replaced by the guide surfaces\"}"); }
+  emit("{\"status\":\"settings\",\"stored\":%d,\"obstStop\":%.0f,\"vCruise\":%.0f}", sv ? 1 : 0, cfg.obstStop, cfg.vCruise);
+  bool refStored = loadFloorRef();
+  emit("{\"status\":\"floor_reference\",\"stored\":%d,\"height_mm\":%.0f,\"pitch_deg\":%.1f}",
+       refStored ? 1 : 0, floorRef.h0, floorRef.pitchDeg);
   paramsDefaults();
   Params tmp;
   if (loadBlob("/params.bin", &tmp, sizeof(tmp)) && tmp.magic == PARAMS_MAGIC) P = tmp;
@@ -3362,8 +3564,11 @@ void setup() {
 
   // Fit the real floor plane (robot standing still on the homebase)
   if (tofAvailable) {
-    if (!floorCalibrate())
-      emit("{\"warning\":\"floor_not_fitted\",\"note\":\"using fallback geometry; tilt the ToF down and run floorcal\"}");
+    if (!floorCalibrate()) {
+      emit("{\"warning\":\"floor_not_fitted\",\"note\":\"tried again while the robot stands still; it does not drive "
+           "by itself until then\"}");
+      floorNextMs = millis() + FLOOR_RETRY_MS;
+    }
   }
 
   linkBegin();                                        // WiFi + link to the voice assistant (does not wait)
@@ -3405,6 +3610,7 @@ void loop() {
   if (controlStep()) {
     runState();
     guideTick();
+    floorRetryTick();
     static uint32_t lastStatus = 0;
     if (state != ST_IDLE && state != ST_CAL && millis() - lastStatus > 1000) {
       lastStatus = millis();

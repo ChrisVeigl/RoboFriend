@@ -43,6 +43,8 @@ ERRORS = {
     "unknown_location": "the driving base does not know this location (its map may be outdated)",
     "position_unconfirmed": "after a power problem you are not sure where you are, somebody has to confirm your "
                             "position in the Robot tab first",
+    "floor_not_fitted": "your distance sensor cannot see the floor well enough yet, you do not drive until it can; "
+                        "somebody may have to move you onto free floor",
     "position_unknown": "after a power problem you do not know where you are, somebody has to set your position "
                         "in the Robot tab first",
     "unknown_mark": "the driving base does not know this location (its map may be outdated)",

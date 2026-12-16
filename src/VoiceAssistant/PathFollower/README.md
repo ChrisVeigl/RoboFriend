@@ -125,8 +125,13 @@ Turn each wheel forward by hand: its count must rise, and one full turn should g
 
 - Mount the sensor at the front of the robot, at least 60 mm above the floor, **tilted down about 20-25°**. Then the lower rows see the floor between roughly 100 mm and 1 m ahead, and the upper rows see obstacles and walls.
 - Keep the ToF centred left/right and set `TOF_OFFSET_X_MM` to its distance in front of the wheel axle.
-- A sensor that looks horizontally cannot see stairs. The startup message `floor_not_fitted` means the floor was not visible; tilt the sensor down and run `floorcal`.
-- The sensor may be mounted upright or turned by 90° (then its rows run left-right). `floorcal` tries both, and both row orders, and keeps the fit with the most floor zones. A fit must agree with the known mounting: 468 ± 25 mm high, tilted 24 ± 2.5° down, at most 4° sideways (`TOF_FALLBACK_*`, `FLOOR_*_TOL_*` in `main.cpp`). Otherwise it is reported as `fit_rejected`; if the floor in view matches the known mounting, that is used (`"floor":"mounting"`). **After mounting the sensor differently, change these constants.** The result line says `transposed` 1 for a turned sensor. On the Robofriend the sensor is turned, about 470 mm above the floor and tilted down about 24°; these are also the values used when no fit is found (`TOF_TRANSPOSED`, `TOF_ROW0_IS_TOP`, `TOF_FALLBACK_*`).
+- A sensor that looks horizontally cannot see stairs.
+- **The floor fit follows the mounting.** On the Robofriend the sensor sits on the chest lid, which sits a little differently each time (24° down on one day, 35° on the next). At every start the robot fits the floor plane in the sensor frames, for the sensor upright and turned by 90° (then its rows run left-right) and both row orders. Which fit is used:
+  - **good**: at least 24 floor zones on at least 4 lines, flat (zones at most 12 mm from the plane on average), 380–560 mm high, tilted 10–50° down, at most 4° sideways. It is used and becomes the **reference** (stored in `/floor.bin`), so the next start expects the lid as it is now.
+  - **near the reference**: fewer zones (on the homebase only about three lines see the floor, and a few mm of noise tilt such a plane by 4°), but within 25 mm and 2.5° of the reference. Used; the reference stays.
+  - otherwise: reported as `fit_rejected` with the reason (`why`: `too_few_lines`, `too_few_floor_zones`, `not_flat`, `leans_sideways`, `height_out_of_range`, `pitch_out_of_range`). If the floor in view fits the plane of the reference, that plane is used (`"floor":"reference"`). If not, **no plane is used**: the robot does not assume an angle. It tries again every 5 s while it stands still (12 times, then every 30 s; events `floor: retry` and `floor: retry_ok`), and refuses to drive by itself until then (`goto` answers `floor_not_fitted`). Manual driving still works, with the obstacle stop of the last reference. Put the robot on free floor with nothing close in front, or run `floorcal`.
+  
+  The first reference is `TOF_MOUNT_*` in `main.cpp` (468 mm, 35° down, turned), the limits are `FLOOR_*`. The start reports the reference in use (`floor_reference`, `stored` 1 = from an earlier fit).
 - Check left/right with a sheet of paper held in front of the robot's right side: `tof` should show it in the zones of the higher azimuth index (columns 5-7 upright, rows 5-7 turned). If it shows up on the other side, set `col0Left` to 0.
 - The sensor runs in continuous mode (emitter on for the whole frame), so the floor ahead, seen at a shallow angle, still returns a usable echo.
 - The robot cannot see behind itself. Reversing with key 2 is **not** protected against edges.
@@ -195,6 +200,10 @@ To change the WiFi or the hub address, edit the secrets file and upload the firm
 The window for all this is the **Robot tab** of the voice assistant: the robot on the floor plan, driving, map upload, settings and service functions. It can be tried without hardware with `../AIHub/robot_sim.py`; see `../AIHub/Readme.md`, section 4.5. From Python, the link is `robofriend/robot_link.py`.
 
 ### Settings (stored in flash)
+
+Settings changed in the Robot tab (*Apply*, the speed slider) take effect at once, also during a drive, and are written to the flash. The robot reads them back and confirms with `settings_saved` (or reports `settings_save_failed`); at every start it reports `settings` with `stored` 1 (from the flash) or 0 (defaults). The hub also keeps the values set there (`AIHub/memory/robot_settings.json`): if the robot comes back with other values, the hub sends them again and the Robot tab says so.
+
+The obstacle stop distance is measured from the sensor; the robot stops when something is nearer than this distance plus 0.4 s at the current speed (120 mm/s: + 48 mm), and goes on when it is 80 mm farther than that.
 
 | Group | Settings |
 |---|---|
@@ -419,6 +428,12 @@ To judge what the distance sensor can contribute to the position while the robot
 | `guide` | counters of the position correction at the guide walls |
 | `clear` | delete the taught route |
 | `!` | emergency stop |
+
+## Finding out why the robot stopped
+
+Every stop in front of something is an event in the robot log (`../AIHub/logs/robot_YYYYMMDD.jsonl`): `waiting` while driving to a location, `manual_blocked`, `override_blocked`, `teach_blocked` while driving by hand. From v0.8.5 on it says what the sensor saw: `tof_mm` the distance of the nearest obstacle, `z_mm` its height above the floor, `y_mm` its side offset (+ = left), `zone` its sensor zone, `zones` how many zones saw an obstacle, `thr_mm` the stop distance in use, `v` the speed, `fl` whether the floor plane was fitted. `tof_stale` stops (the sensor sent no frame for 0.6 s) carry `age_ms`. Right after such a stop the hub asks for the sensor frame (`tof`), which goes into the log as well.
+
+`python robot_stops.py` (in `AIHub`) lists all stops of the logs and groups similar ones (reason, floor fitted, height, side, distance); `--frames` adds the sensor frames. Many stops at the same short distance, low above the floor and without a floor fit are usually the floor itself.
 
 ## Finding out why the robot restarted
 

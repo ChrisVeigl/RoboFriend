@@ -16,6 +16,7 @@ import math
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -118,7 +119,8 @@ def main():
     answer = asyncio.run(raw_hello(port, {"type": "hello", "role": "robot", "name": "x", "token": "secret"}))
     check(answer.get("type") == "error", "a robot is refused while robot support is off")
 
-    link = RobotLink(server)
+    kept = os.path.join(tempfile.mkdtemp(prefix="robot_link_test_"), "robot_settings.json")
+    link = RobotLink(server, settings_file=kept)
     events = []
     link.on_event = events.append
 
@@ -286,6 +288,17 @@ def main():
 
     sim2 = SimThread(port, "secret")
     check(wait_for(lambda: link.responding) and not link.status["nav"]["ok"], "a robot can connect again")
+
+    # ---- settings set here survive a robot that lost them (sim2 starts with its defaults) ----
+    with open(kept, encoding="utf-8") as f:
+        stored = json.load(f)
+    check(stored == {"cliffOn": False, "vCruise": 400},
+          f"the settings set here are kept with the values the robot uses ({stored})")
+    check(wait_for(lambda: link.settings.get("vCruise", {}).get("v") == 400 and link.settings["cliffOn"]["v"] == 0),
+          "a robot that comes back with other values gets them again")
+    check(any(d and d.get("event") == "settings_restored" and d["values"].get("vCruise") == 400
+              and d["robot"].get("vCruise") == 100 for _, d, _ in link.events_after(-1)),
+          "... and the Robot tab is told (event settings_restored)")
     sim2.stop()
 
     print("FAILED" if fails else "all tests passed")

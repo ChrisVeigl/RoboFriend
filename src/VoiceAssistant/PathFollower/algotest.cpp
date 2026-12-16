@@ -44,6 +44,29 @@ static void renderFrame(const World& w, bool row0Top) {
     else { measurementData.distance_mm[i]=(int16_t)best; measurementData.target_status[i]=5; }
   }
 }
+// The floor as the sensor sees it: h0 mm below, tilted pitchDeg; only elevation lines >= firstLine (counted from the
+// top line) see it, as on the homebase. Distances perpendicular to the sensor (see zoneDir).
+static void floorFrame(float h0, float pitchDeg, bool transposed, bool row0Top, int firstLine, float* md, bool* ok) {
+  FloorModel m; memset(&m, 0, sizeof(m));
+  float p = pitchDeg * DEG_TO_RAD; m.n[0] = sinf(p); m.n[2] = cosf(p);
+  for (int i = 0; i < 64; i++) {
+    float d[3]; zoneDir(i / 8, i % 8, row0Top, d, transposed);
+    int line = transposed ? i % 8 : i / 8;                   // elevation index of the zone
+    int fromTop = row0Top ? line : 7 - line;
+    float ndu = dot3(m.n, d);
+    ok[i] = ndu < -0.05f && h0 / -ndu < 3500 && fromTop >= firstLine;
+    md[i] = ok[i] ? h0 / -ndu + (i % 3 - 1) * 3 : 0;         // a little noise
+  }
+}
+// floorEvaluate() on these values, as if they were collected over FLOOR_FRAMES frames while standing still
+static bool evaluateFloor(const float* md, const bool* ok) {
+  memset(&fc, 0, sizeof(fc)); fc.frames = FLOOR_FRAMES;
+  for (int i = 0; i < 64; i++) if (ok[i]) { fc.sum[i] = md[i] * FLOOR_FRAMES; fc.cnt[i] = FLOOR_FRAMES; }
+  return floorEvaluate();
+}
+
+static bool has(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
+static std::string lastEvent() { return evBuf[(evSeq - 1) % EV_N]; }
 static void snapshotToMd(float* md, bool* ok) {
   for (int i=0;i<64;i++){ ok[i] = measurementData.target_status[i]==5; md[i]=measurementData.distance_mm[i]; }
 }
@@ -51,6 +74,7 @@ static void snapshotToMd(float* md, bool* ok) {
 int main() {
   srand(1);
   allocBuffers(); settingsDefaults(); paramsDefaults();      // runtime settings must be initialised (setup() does this in the firmware)
+  floorRefDefaults();
   int fails = 0;
   auto check = [&](bool c, const char* what){ printf("%s  %s\n", c?"PASS":"FAIL", what); if(!c) fails++; };
 
@@ -78,7 +102,7 @@ int main() {
     check(flat && fabsf(atan2f(a[1], a[0]) * RAD_TO_DEG - 3.5f * 5.625f) < 0.01f, "equal distances in all zones are a flat wall");
   }
 
-  // a floor seen by a few zones only: an impossible fit is not used, the known mounting is
+  // a floor seen by a few zones only: a fit far from the reference is not used, the reference plane is
   {
     FloorModel ref; floorMounting(ref);
     float md[64]; bool ok[64]; int seen = 0;
@@ -91,11 +115,34 @@ int main() {
     }
     FloorModel m;
     int n = floorFromMounting(md, ok, m);
-    check(seen >= 12 && n == seen && m.fitted && m.floorMask != 0 && floorPlausible(m), "the known mounting is used when the floor in view fits it");
+    check(seen >= 12 && n == seen && m.fitted && m.floorMask != 0 && floorNearRef(m), "the reference is used when the floor in view fits it");
     for (int i = 0; i < 64; i++) md[i] *= 1.3f;
     check(floorFromMounting(md, ok, m) == 0, "... not when it does not fit");
-    m = ref; m.h0 = 505; m.n[0] = sinf(-27.7f * DEG_TO_RAD); m.n[2] = cosf(-27.7f * DEG_TO_RAD);
-    check(floorPlausible(ref) && !floorPlausible(m), "a fit of 505 mm, -27.7 deg is rejected");
+    m = ref; m.h0 = 505; m.n[0] = sinf(-41.7f * DEG_TO_RAD); m.n[2] = cosf(-41.7f * DEG_TO_RAD);
+    check(floorNearRef(ref) && !floorNearRef(m), "a plane of 505 mm, -41.7 deg is not near the reference (468 mm, -35 deg)");
+  }
+
+  // The floor fit follows the lid: a good fit is used wherever it is (within broad limits) and becomes the
+  // reference; a fit from few lines only near the reference; otherwise it is reported and nothing is assumed
+  {
+    floorRefDefaults(); floorFallback();
+    float md[64]; bool ok[64];
+    floorFrame(470, -24, true, false, 0, md, ok);
+    bool used = evaluateFloor(md, ok);
+    check(used && fm.fitted && fabsf(floorPitchDeg(fm) + 24) < 1.0f && fabsf(floorRef.pitchDeg + 24) < 1.0f &&
+          fabsf(floorRef.h0 - 470) < 10 && has(lastEvent(), "\"quality\":\"good\"") && has(lastEvent(), "\"ref_saved\":1") &&
+          LittleFS.files.count("/floor.bin") == 1,
+          "a good fit 11 deg from the reference is used and stored as the new reference");
+    FloorModel keep = fm;
+    floorFrame(470, -30, true, false, 5, md, ok);           // three lines (homebase), 6 deg from the new reference
+    check(!evaluateFloor(md, ok) && fm.h0 == keep.h0 && fm.n[0] == keep.n[0], "three lines 6 deg off: not used, the plane in use stays");
+    bool rejected = false;
+    for (int k = 1; k <= 3; k++) rejected = rejected || has(evBuf[(evSeq - k) % EV_N], "\"why\":\"too_few_lines\"");
+    check(rejected && has(lastEvent(), "\"floor\":\"failed\""), "... reported with the reason (too_few_lines)");
+    floorFrame(470, -25, true, false, 5, md, ok);           // three lines, 1 deg from the reference
+    check(evaluateFloor(md, ok) && fm.fitted && has(lastEvent(), "near_reference") && fabsf(floorRef.pitchDeg + 24) < 1.0f,
+          "three lines near the reference: used, the reference stays");
+    floorRefDefaults(); floorFallback();
   }
 
   // 2) obstacle + cliff detection through processTof()

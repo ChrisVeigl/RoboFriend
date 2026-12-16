@@ -76,6 +76,10 @@ ERROR_TEXT = {
     "position_unconfirmed": "after its reset the robot must know whether its position on the map is right "
                             "(Drive: Position on the map is right, or Set...)",
     "position_unknown": "the robot lost its position in a reset: tell it where it stands (Drive: Set...)",
+    "floor_not_fitted": "the robot has no floor plane yet and does not drive by itself; it tries again while it "
+                        "stands still (put it on free floor, or Service: Fit the floor)",
+    "settings_save_failed": "the robot could not store its settings (they are lost at the next start)",
+    "floor_save_failed": "the robot could not store its floor fit",
     "unknown_mark": "the robot does not know this location",
     "not_near_a_path": "the robot is not near a path: drive it onto one, or tell it where it stands",
     "no_route": "there is no path to this location", "route_too_long": "the way is too long for the robot",
@@ -113,6 +117,27 @@ RESET_REASONS = {
 }
 
 
+FLOOR_WHY = {
+    "leans_sideways": "leans sideways", "height_out_of_range": "height impossible",
+    "pitch_out_of_range": "tilt impossible", "too_few_floor_zones": "too few floor zones",
+    "too_few_lines": "floor seen on too few lines", "not_flat": "not flat",
+}
+
+
+def obstacle_text(data):
+    """Where the obstacle was (details of the firmware from v0.8.5), '' without them."""
+
+    if "z_mm" not in data:
+        return ""
+    y = data.get("y_mm", 0)
+    side = "straight ahead" if abs(y) < 50 else f"{abs(y) / 10:.0f} cm {'left' if y > 0 else 'right'}"
+    text = (f": {data.get('tof_mm', 0) / 10:.0f} cm ahead, {data.get('z_mm', 0) / 10:.0f} cm above the floor, {side}, "
+            f"{data.get('zones')} zones (stops at {data.get('thr_mm', 0) / 10:.0f} cm)")
+    if not data.get("fl"):
+        text += " - NO FLOOR FIT: maybe the floor itself"
+    return text
+
+
 def describe_event(data):
     """One line of the robot's console (a dict) -> (text for the log, tag) or None to hide it."""
 
@@ -142,11 +167,35 @@ def describe_event(data):
                 + (" (it was driving: it may stand a little further on)" if data.get("moving") else "")), "warn"
     if event == "pose_confirmed":
         return "Position confirmed", "good"
-    if data.get("floor") == "fit_rejected":
-        return (f"Floor measurement not used: {data.get('height_mm')} mm, {data.get('pitch_deg')} deg does not fit "
-                "the mounting of the distance sensor"), "event"
-    if data.get("floor") == "mounting":
-        return "Floor: the known mounting of the distance sensor is used, the floor in view fits it", "event"
+    floor = data.get("floor")
+    if floor == "fit_rejected":
+        why = FLOOR_WHY.get(data.get("why"), str(data.get("why", "")).replace("_", " "))
+        return (f"Floor fit not used ({why}): {data.get('height_mm')} mm, {data.get('pitch_deg')} deg, "
+                f"{data.get('inliers')} floor zones on {data.get('lines')} lines, {data.get('rms_mm')} mm rough; "
+                f"last good fit {data.get('ref_pitch_deg')} deg"), "warn"
+    if floor in ("mounting", "reference"):
+        return f"Floor: the plane of the last good fit is used ({data.get('pitch_deg')} deg), the floor in view fits it", "event"
+    if floor == "fitted":
+        return (f"Floor fitted: sensor {data.get('height_mm')} mm high, tilted {data.get('pitch_deg')} deg"
+                + (" (only a few floor zones, close to the last good fit)" if data.get("quality") == "near_reference"
+                   else "") + (", stored as the new reference" if data.get("ref_saved") else "")), "good"
+    if floor == "failed":
+        return ("Floor fit failed: " + (str(data.get("reason")).replace("_", " ") if data.get("reason")
+                                        else f"{data.get('valid_zones')} zones with an echo, no usable floor plane")), "warn"
+    if floor == "retry":
+        return (f"No floor plane yet (try {data.get('tries')}): the robot does not drive by itself. It tries again in "
+                f"{data.get('next_s')} s while it stands still. Put it on free floor, nothing close in front."), "error"
+    if floor == "retry_ok":
+        return f"Floor plane found after {data.get('tries')} tries: the robot can drive again", "good"
+    if data.get("warning") == "floor_not_fitted":
+        return "No floor plane at the start: the robot tries again while it stands still and does not drive by itself", "error"
+    if event == "settings_restored":
+        values = ", ".join(f"{SETTING_LABELS.get(k, (k,))[0]} {data['robot'].get(k)} -> {v:g}"
+                           if not isinstance(v, bool) else f"{SETTING_LABELS.get(k, (k,))[0]} {'on' if v else 'off'}"
+                           for k, v in data.get("values", {}).items())
+        return f"The robot had lost settings set here; sent again: {values}", "warn"
+    if event == "settings_saved":
+        return None                                  # the Settings page shows the values
     if event == "goto":
         if data.get("map"):
             return f"Driving to {mark} ({data.get('len_mm', 0) / 1000:.1f} m)", "event"
@@ -166,8 +215,10 @@ def describe_event(data):
         return f"Stopped: {why}", "error"
     if event == "waiting" and data.get("reason") == "door":
         return "Waiting in front of a closed door", "warn"
+    if event == "waiting" and data.get("reason") == "tof_stale":
+        return f"Waiting: the distance sensor sends no pictures (last one {data.get('age_ms', '?')} ms ago)", "warn"
     if event == "waiting":
-        return "Waiting: something is in the way", "warn"
+        return "Waiting: something is in the way" + obstacle_text(data), "warn"
     if event == "resumed":
         return "The way is free again", "event"
     if event == "cliff":
@@ -193,7 +244,8 @@ def describe_event(data):
                (f", {guides} guide walls" if guides else "") + \
                (f", {data['doors']} doors" if data.get("doors") else ""), "good"
     if event in ("manual_blocked", "override_blocked", "teach_blocked"):
-        return "Cannot drive forward: " + ("edge ahead" if data.get("reason") == "cliff" else "obstacle ahead"), "warn"
+        return "Cannot drive forward: " + ("edge ahead" if data.get("reason") == "cliff"
+                                           else "obstacle ahead" + obstacle_text(data)), "warn"
     if event == "stalled":
         return "The wheels are blocked", "error"
     if isinstance(data.get("guide"), dict):           # answer to the command "guide"
@@ -1333,6 +1385,9 @@ class RobotTab:
 
         for seq, data, line in link.events_after(self.event_seq):
             self.event_seq = seq
+            if data is not None and ("tof_row" in data or "floor_model" in data) and \
+                    time.monotonic() < link.tof_quiet_until:
+                continue                                 # the sensor frame the hub asked for after a stop: log only
             shown = describe_event(data) if data is not None else (None, None)
             if shown is None:
                 continue

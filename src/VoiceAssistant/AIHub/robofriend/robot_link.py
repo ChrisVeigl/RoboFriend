@@ -52,6 +52,7 @@ hub -> robot
 """
 
 import json
+import os
 import struct
 import threading
 import time
@@ -69,13 +70,30 @@ DEFAULT_LIMITS = {"nodes": 32, "edges": 50, "verts": 1024, "name": 15,
 UPLOAD_NAMES = ("grid.bin", "nav.txt")       # in this order: the map last
 
 
+def _stopped_by_obstacle(data):
+    """True for an event that says something in front of the robot stopped it (not a door, not an edge)."""
+
+    event = data.get("event")
+    if event == "waiting":
+        return data.get("reason") == "obstacle"
+    return event in ("override_blocked", "manual_blocked", "teach_blocked") and data.get("reason") == "obstacle"
+
+
 class RobotLink:
 
-    def __init__(self, server, max_events=500, log=None):
-        """server: remote_audio.RemoteAudioServer (it calls the on_... methods). log: robot_log.RobotLog or None."""
+    def __init__(self, server, max_events=500, log=None, settings_file=None):
+        """
+        server: remote_audio.RemoteAudioServer (it calls the on_... methods). log: robot_log.RobotLog or None.
+        settings_file: JSON file with the settings set here (set_settings); if the robot reports other values after
+        it connects, they are sent again (event "settings_restored"). None = not kept.
+        """
 
         self.server = server
         self.log = log
+        self.settings_file = settings_file
+        self.wanted = self._load_wanted()      # key -> value set here
+        self._check_settings = False           # compare the next settings message with `wanted`
+        self.tof_quiet_until = 0.0             # time.monotonic(): sensor frame lines up to then were asked for here
         self._lock = threading.RLock()
 
         self._ws = None
@@ -263,12 +281,81 @@ class RobotLink:
 
         return self._send({"type": "get", "what": what})
 
-    def set_settings(self, values):
-        """values: {key: number or bool}. The robot answers with the values it uses."""
+    def set_settings(self, values, keep=True):
+        """
+        values: {key: number or bool}. The robot answers with the values it uses.
+        keep: remember them (settings_file), to send them again if the robot loses them.
+        """
 
         clean = {k: (bool(v) if isinstance(v, bool) else float(v)) for k, v in values.items()}
 
+        if keep:
+            with self._lock:
+                self.wanted.update(clean)
+            self._save_wanted()
+        if self.log is not None:
+            self.log.write("set", values=clean)
+
         return self._send({"type": "set", "values": clean})
+
+    # ---- settings kept on the hub ----
+
+    def _load_wanted(self):
+        if not self.settings_file or not os.path.exists(self.settings_file):
+            return {}
+        try:
+            with open(self.settings_file, encoding="utf-8") as f:
+                data = json.load(f)
+            return {k: v for k, v in data.items() if isinstance(v, (bool, int, float))}
+        except (OSError, ValueError, AttributeError) as error:
+            print("[ROBOT] cannot read", self.settings_file, error)
+            return {}
+
+    def _save_wanted(self):
+        if not self.settings_file:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
+            with self._lock:
+                data = dict(sorted(self.wanted.items()))
+            with open(self.settings_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1)
+        except OSError as error:
+            print("[ROBOT] cannot write", self.settings_file, error)
+
+    def _settings_arrived(self, values):
+        """
+        A settings message (lock held). The first one after connecting is compared with the values set here: what
+        differs is sent again. Later ones answer a "set": the values the robot really uses (limits) are kept.
+        Returns the values sent again, {} if none.
+        """
+
+        def same(a, b):
+            if isinstance(b, bool) or isinstance(a, bool):
+                return bool(a) == bool(b)
+            try:
+                return abs(float(a) - float(b)) < 1e-3
+            except (TypeError, ValueError):
+                return False
+
+        if self._check_settings:
+            self._check_settings = False
+            return {k: w for k, w in self.wanted.items()
+                    if k in values and isinstance(values[k], dict) and not same(values[k].get("v"), w)}
+
+        changed = False
+        for k in list(self.wanted):
+            if k not in values:                        # a setting this firmware does not have
+                del self.wanted[k]
+                changed = True
+                continue
+            v = values[k].get("v") if isinstance(values[k], dict) else None
+            if v is not None and not same(v, self.wanted[k]):
+                self.wanted[k] = bool(v) if isinstance(self.wanted[k], bool) else v
+                changed = True
+        if changed:
+            threading.Thread(target=self._save_wanted, daemon=True).start()
+        return {}
 
     def record_start(self, folder):
         """Start recording the distance sensor into a new file in `folder`. Returns (ok, error text)."""
@@ -379,6 +466,7 @@ class RobotLink:
                 print(f"[ROBOT] {name} replaces the connection of {self.name}")
 
             self._ws = ws
+            self._check_settings = bool(self.wanted)
             self.name = name
             self.address = address
             self.firmware = hello.get("fw")
@@ -468,6 +556,9 @@ class RobotLink:
                     data = None
                 if self.log is not None:
                     self.log.write("event", seq=robot_seq, data=data if data is not None else line)
+                    if data is not None and _stopped_by_obstacle(data):
+                        self._send({"type": "cmd", "c": "tof", "id": 0})   # its sensor frame goes into the log too
+                        self.tof_quiet_until = time.monotonic() + 3.0
                 self._event_count += 1
                 self.events.append((self._event_count, data, line))
                 self.rev["events"] += 1
@@ -479,6 +570,20 @@ class RobotLink:
                 if isinstance(values, dict):
                     self.settings = values
                     self.rev["settings"] += 1
+                    if self.log is not None:
+                        self.log.write("settings", values={k: v.get("v") for k, v in values.items()
+                                                           if isinstance(v, dict)})
+                    restore = self._settings_arrived(values)
+                    if restore:
+                        # The robot lost settings set here (its flash, a firmware update): send them again
+                        self._send({"type": "set", "values": restore})
+                        data = {"event": "settings_restored", "values": restore,
+                                "robot": {k: values[k].get("v") for k in restore}}
+                        if self.log is not None:
+                            self.log.write("event", seq=0, data=data)
+                        self._event_count += 1
+                        self.events.append((self._event_count, data, json.dumps(data)))
+                        self.rev["events"] += 1
 
             elif kind in ("path", "scan"):
                 tag = kind.upper()
