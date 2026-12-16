@@ -26,7 +26,7 @@ Microphone ──► faster-whisper (STT, GPU) ──► Brain: Ollama + Qwen3.5
 - Local LLM via Ollama (`qwen3.5:4b`) with structured (JSON) answers: reply, mood and actions in one request
 - **Personality and moods**: grumpy, neutral and happy, configured in `config/personality.yaml`. Kindness cheers the robot up, rudeness makes it grumpy. The eyes on the ESP32 devices show the mood
 - **Memory**: "remember that ...", "remember me", "remember this place" – persons (with photo and summaries of past conversations), places, objects and notes, stored in `memory/`
-- **Skills**: REST calls configured in `config/skills.yaml`. Example: a smart home simulator in the browser (lights, TV, radio, shutters, door). Works the same way with Home Assistant or openHAB. A grumpy robot refuses to help
+- **Skills**: REST calls configured in `config/skills.yaml`: the lights, shutters and doors of the lab's real smart home (openHAB), or a smart home simulator in the browser (lights, TV, radio, shutters, door). Works the same way with Home Assistant. A grumpy robot refuses to help
 - Webcam image analysis on request ("What do you see?", "Who is this?")
 - Remote devices over WiFi: ESP32-S3-BOX / ESP-VoCat as wireless push-to-talk devices (`../S3BoxPTT`), and listener nodes (e.g. a Raspberry Pi) that play every reply
 - Piper text-to-speech with a configurable metallic / robotic voice effect
@@ -80,7 +80,9 @@ src\VoiceAssistant\AIHub\
 │   └── cuda.py               CUDA DLL registration (Windows)
 ├── config\
 │   ├── personality.yaml      name, character, moods, mood rules
-│   └── skills.yaml           devices and their REST calls
+│   ├── skills.yaml           devices and their REST calls
+│   └── openhab_selection.json  openHAB items chosen with the item picker
+├── openhab\                  openHAB item picker (openhab_picker.py), selection_to_yaml.py
 ├── smart_home_sim\           smart home simulator (REST server + web page)
 ├── remote_listener.py        example listener node, e.g. for a Raspberry Pi
 ├── robot_sim.py              simulated PathFollower robot (no hardware needed)
@@ -273,6 +275,7 @@ Command line options:
 | `--lang de` | Reply language in `--text` mode (default `en`) |
 | `--mute` | No speech output on this computer; remote devices still get the audio |
 | `--no-skills` | Disable skills (smart home etc.) |
+| `--smart-home sim` | Operate the smart home simulator instead of the real smart home (openHAB); `SMART_HOME` in `settings.py` sets the default (section 7) |
 | `--no-gui` | Console only, no window (`GUI_ENABLED` in `settings.py` sets the default) |
 | `--remote` | Also accept remote devices over WiFi (section 4.4) |
 | `--remote-only` | Remote devices only, no local microphone |
@@ -388,7 +391,7 @@ python -m robofriend.robot_tab
 - The places are the locations of the exported map; the language model picks the one that fits what you said, also across languages (a location named `kitchen` is found for "Küche"). Give the locations names a person would say. Junctions named `wp1`, `wp2`, ... are not offered.
 - A new goal while the robot is driving stops it and sends it to the new one.
 - On the way the robot also speaks up once when **something blocks the way**, when it stopped at an **edge**, and when the drive **failed**. These are fixed sentences (`ROBOT_MESSAGES` in `settings.py`, English and German), spoken in the language of the request and on the device that asked. Drives started in the Robot tab are not announced.
-- **Doors with an opener.** When the robot waits in front of a closed door that has an opener, it opens the door itself. The opener is the name of a device in `config/skills.yaml` with a command `open`, set in the navigation editor (right-click the door, *Door opener*); door D8 uses `door`, in the demo the simulated one of `smart_home_sim`. For the real door, put its openHAB item into `skills.yaml` under the same device id. A door that swings towards the robot is only opened while the robot is far enough away (door width + 10 cm). While the robot drives through, `open` is sent again every 4 seconds until it is out of the way, because 10 seconds are not enough at 100 mm/s (`ROBOT_DOOR_KEEP_OPEN_SECONDS`, 0 = send it once). If the door does not open after two tries or the opener cannot be reached, the robot asks for help. Switching the skills off (or `--no-skills`) also stops this.
+- **Doors with an opener.** When the robot waits in front of a closed door that has an opener, it opens the door itself. The opener is the name of a device in `config/skills.yaml` with a command `open`, set in the navigation editor (right-click the door, *Door opener*); door D8 uses `door`: the IoT lab door in openHAB (item `I_SW_SLL_IoTLab_Door_Switch`), with `--smart-home sim` the simulated one of `smart_home_sim`. A door that swings towards the robot is only opened while the robot is far enough away (door width + 10 cm). While the robot drives through, `open` is sent again every 4 seconds until it is out of the way, because 10 seconds are not enough at 100 mm/s (`ROBOT_DOOR_KEEP_OPEN_SECONDS`, 0 = send it once). If the door does not open after two tries or the opener cannot be reached, the robot asks for help. Switching the skills off (or `--no-skills`) also stops this.
 - **Closed doors.** When the robot waits in front of any other closed door of the map, it asks for help: "Could somebody please help me? Please open the IoT lab door." It does so on every drive, also one started in the Robot tab; then in the language of the last conversation. The request is spoken on the PC and on all connected boxes and listeners, so that somebody near the robot hears it. It asks after 2 seconds, then every 20 seconds while the door stays closed, at most 5 times (`ROBOT_DOOR_HELP_...` in `settings.py`). The name of the door comes from the navigation editor (right-click the door, *Spoken name*); without one the robot names the room behind the door. It goes on by itself when the door is open.
 - If the robot cannot drive (not connected, not calibrated, no path, unknown place), the model is told why and says so.
 - **Mood.** By default the robot only drives when it is neutral or happy (`ROBOT_SKILL_MOODS`), like the smart home skill; a grumpy robot refuses. Stopping and "where are you?" work in every mood. Set `ROBOT_SKILL_MOODS = None` to let it always drive.
@@ -572,9 +575,100 @@ The mood also decides which skills the robot is willing to use (`allowed_moods` 
 
 Skills are REST calls the robot can make. (Driving by voice is a built-in skill of its own, see section 4.5.) They are configured in `config/skills.yaml`; the robot sees the device ids, their descriptions and commands, and answers with an action such as `{"type": "skill", "target": "kitchen_light", "command": "turn_on"}`, which `robofriend/skills.py` turns into the configured HTTP request.
 
-### 7.1 Smart home simulator
+Two smart homes are configured; the robot operates one of them:
 
-`smart_home_sim` contains a small smart home that runs in the browser: kitchen light, dimmable living room light, TV, radio, window shutters and door opener. Start it in a second terminal:
+| `SMART_HOME` (`settings.py`) / `--smart-home` | Skill in `skills.yaml` | Devices |
+|---|---|---|
+| `openhab` (default) | `openhab` | the real lights, shutters and doors of the Smart Living Lab and the IoT Lab (section 7.1) |
+| `sim` | `smart_home` | the smart home simulator in the browser (section 7.2) |
+
+A skill marked `smart_home: <name>` is only loaded for that smart home, so both can use the same device ids (e.g. `door`, the opener of door D8). Skills without the mark are always loaded.
+
+### 7.1 openHAB (the lab)
+
+The skill `openhab` operates items of the lab's openHAB (`base_url: http://172.22.0.65:8080`; the REST API needs no token there). Each device is an openHAB item and a *kind*; the commands come from the kind:
+
+| Kind | Commands | openHAB command sent |
+|---|---|---|
+| `switch` | `turn_on`, `turn_off`, `status` | `ON`, `OFF` |
+| `dimmer` | `turn_on`, `turn_off`, `dim` (0 to 100 %), `status` | `ON`, `OFF`, `<percent>` |
+| `rollershutter` | `open`, `close`, `stop`, `set_position` (% closed), `status` | `UP`, `DOWN`, `STOP`, `<percent>` |
+| `door` | `open`, `close`, `status` | `ON`, `OFF` |
+| `sensor` | `status` | – |
+
+`status` reads `GET /rest/items/<item>/state` and gives the state (`ON`, `45`, ...) back to the robot, which then answers. A device can add or replace commands under `commands:` (same format as the simulator; `null` removes one).
+
+```yaml
+  openhab:
+    smart_home: openhab
+    openhab: true
+    base_url: http://172.22.0.65:8080
+    headers:
+      Content-Type: text/plain
+    devices:
+      kitchen_ceiling_light:
+        description: dimmable ceiling light of the kitchen (towards the seminar room)
+        item: I_DIM_SLL_Kitchen_Light_Ceiling_2
+        kind: dimmer
+```
+
+The devices of the lab:
+
+| Device id | openHAB item | Kind |
+|---|---|---|
+| `door` | `I_SW_SLL_IoTLab_Door_Switch` (IoT lab door, opener of door D8) | door |
+| `bathroom_door` | `I_NUM_SLL_Bathroom_Door_Switch` | door |
+| `kitchen_ceiling_light` | `I_DIM_SLL_Kitchen_Light_Ceiling_2` | dimmer |
+| `kitchen_table_light` | `I_SW_SLL_Kitchen_Light_1` | switch |
+| `kitchen_shutters` | `I_RS_SLL_Kitchen_Shutters_ALL` (both shutters) | rollershutter |
+| `kitchen_shutter_1`, `kitchen_shutter_2` | `I_RS_SLL_Kitchen_Shutters_1`, `_2` | rollershutter |
+| `living_room_ceiling_light` | `I_DIM_SLL_Livingroom_Light_Ceiling` | dimmer |
+| `living_room_table_light` | `I_SW_SLL_Livingroom_Light_Table` | switch |
+| `living_room_shutters` | `I_RS_SLL_Livingroom_Shutters_ALL` | rollershutter |
+| `bedroom_ceiling_light` | `I_DIM_SLL_Bedroom_Light_Ceiling` | dimmer |
+| `bedroom_wall_light` | `I_SW_SLL_Bedroom_Light_Wall` | switch |
+| `seminar_room_ceiling_light` | `I_DIM_SLL_Seminarroom_Light_Ceiling` | dimmer |
+| `seminar_room_projector_light` | `I_DIM_SLL_Seminarroom_Light_Ceiling_2` (at the projector) | dimmer |
+| `seminar_room_shutters` | `I_RS_SLL_Seminarroom_Shutters_All` | rollershutter |
+
+Things to say (English or German; the model maps the words to the devices):
+
+| Say | Does |
+|---|---|
+| "Turn on the kitchen light." / "Mach das Licht in der Küche an." | `kitchen_ceiling_light` `turn_on` |
+| "Switch on the light over the kitchen table." / "Schalte das Tischlicht ein." | `kitchen_table_light` `turn_on` |
+| "Dim the living room light to 30 percent." / "Dimm das Wohnzimmerlicht auf 30 Prozent." | `living_room_ceiling_light` `dim` 30 |
+| "Turn off the table light in the living room." | `living_room_table_light` `turn_off` |
+| "Switch on the wall light in the bedroom." / "Mach im Schlafzimmer das Wandlicht an." | `bedroom_wall_light` `turn_on` |
+| "Set the bedroom ceiling light to half brightness." | `bedroom_ceiling_light` `dim` 50 |
+| "Turn on the lights in the seminar room." / "Licht im Seminarraum an." | `seminar_room_ceiling_light` (and `seminar_room_projector_light`) `turn_on` |
+| "Dim the light at the projector to 20 percent." / "Dimm das Licht beim Beamer auf 20 Prozent." | `seminar_room_projector_light` `dim` 20 |
+| "Close the kitchen shutters." / "Mach die Jalousien in der Küche zu." | `kitchen_shutters` `close` |
+| "Open only the first kitchen shutter." | `kitchen_shutter_1` `open` |
+| "Close the living room shutters halfway." / "Fahr die Rollläden im Wohnzimmer halb runter." | `living_room_shutters` `set_position` 50 |
+| "Stop the shutters!" / "Stopp die Jalousie!" (while one moves) | `... _shutters` `stop` |
+| "Open the shutters in the seminar room." | `seminar_room_shutters` `open` |
+| "Open the door." / "Mach die Tür auf." / "Open the IoT lab door." | `door` `open` |
+| "Open the bathroom door." / "Öffne die Badezimmertür." | `bathroom_door` `open` |
+| "Is the light on in the bedroom?" / "Ist im Schlafzimmer das Licht an?" | `bedroom_ceiling_light` / `bedroom_wall_light` `status` |
+| "How bright is the kitchen light?" | `kitchen_ceiling_light` `status` |
+| "Are the living room shutters closed?" / "Sind die Rollläden im Seminarraum offen?" | `..._shutters` `status` |
+| "Is the IoT lab door open?" | `door` `status` |
+
+A grumpy robot refuses ("be nice first"); a request that names no room ("turn on the light") makes the model ask or pick the room of the conversation.
+
+**Choosing other items.** The item picker lists all items of the openHAB server (location tree, search, filters) and saves the choice to `config/openhab_selection.json`:
+
+```powershell
+python openhab\openhab_picker.py            # --url http://172.22.0.65:8080 --port 8099
+python openhab\selection_to_yaml.py         # device entries for skills.yaml from the choice
+```
+
+Paste the printed entries under `devices:` of the `openhab` skill and give them ids and descriptions a person would understand: the model only sees the id and the description. Then *Reload skills.yaml* in the window (or restart).
+
+### 7.2 Smart home simulator
+
+`smart_home_sim` contains a small smart home that runs in the browser: kitchen light, dimmable living room light, TV, radio, window shutters and door opener. Start it in a second terminal, and the assistant with `--smart-home sim`:
 
 ```powershell
 python smart_home_sim\smart_home_server.py
@@ -598,7 +692,7 @@ The simulator's API:
 
 `--host 0.0.0.0` makes the simulator reachable from other computers, `--port N` changes the port (then also change `base_url` in `skills.yaml`).
 
-### 7.2 skills.yaml
+### 7.3 skills.yaml
 
 ```yaml
 skills:
@@ -635,14 +729,14 @@ Quote the keys `"on"`, `"off"`, `"yes"` and `"no"`: unquoted, YAML reads them as
 
 Several skills (e.g. smart home and a robot base) can be defined side by side; device ids must be unique.
 
-### 7.3 Home Assistant and openHAB
+### 7.4 Home Assistant and other openHAB servers
 
-`skills.yaml` contains commented examples for both. Keep the device ids and commands, change only the requests:
+`skills.yaml` contains a commented example for Home Assistant. Keep the device ids and commands, change only the requests:
 
 - **Home Assistant**: create a long-lived access token (your profile → Security), set `base_url: http://homeassistant.local:8123` and the header `Authorization: Bearer <token>`. Switch with `POST /api/services/light/turn_on` and body `{entity_id: light.kitchen}`, read with `GET /api/states/light.kitchen`.
-- **openHAB**: create an API token (your profile), set `base_url: http://openhab.local:8080`, `Authorization: Bearer <token>` and `Content-Type: text/plain`. Send commands with `POST /rest/items/<Item>` and a plain string body (`"ON"`, `"OFF"`, `"50"`), read with `GET /rest/items/<Item>/state`.
+- **openHAB**: use the `openhab` skill (section 7.1) with another `base_url`; if the server asks for a token, create one (your profile) and add the header `Authorization: Bearer <token>`. The item picker takes `--token` too.
 
-Disable the demo skill (`enabled: false`) when you switch. Note that Home Assistant's cover position counts *open* percent, while the demo counts *closed* percent; describe this in the command's `value` text.
+Mark the new skill with `smart_home: <name>` and start with `--smart-home <name>` (add the name to the choices in `voice_assistant.py`), or disable the others (`enabled: false`). Note that Home Assistant's cover position counts *open* percent, while the demo counts *closed* percent; describe this in the command's `value` text.
 
 ---
 

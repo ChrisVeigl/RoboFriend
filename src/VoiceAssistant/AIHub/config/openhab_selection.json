@@ -1,0 +1,198 @@
+{
+  "url": "http://172.22.0.65:8080",
+  "items": [
+    {
+      "item": "I_SW_SLL_IoTLab_Door_Switch",
+      "id": "",
+      "description": "",
+      "label": "IoT Lab Door Open",
+      "type": "Switch",
+      "location": "FHTW / B Building / IoT Lab / IoT Labor",
+      "readOnly": false,
+      "tags": [
+        "Door"
+      ]
+    },
+    {
+      "item": "I_NUM_SLL_Bathroom_Door_Switch",
+      "id": "",
+      "description": "",
+      "label": "Bathroom Door Open",
+      "type": "Switch",
+      "location": "FHTW / B Building / Smart Living Lab / Bathroom",
+      "readOnly": false,
+      "tags": [
+        "Door"
+      ]
+    },
+    {
+      "item": "I_DIM_SLL_Bedroom_Light_Ceiling",
+      "id": "",
+      "description": "",
+      "label": "Bedroom Ceiling Light",
+      "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Bedroom",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_SW_SLL_Bedroom_Light_Wall",
+      "id": "",
+      "description": "",
+      "label": "Bedroom Wall Light",
+      "type": "Switch",
+      "location": "FHTW / B Building / Smart Living Lab / Bedroom",
+      "readOnly": false,
+      "tags": [
+        "Switch",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_RS_SLL_Kitchen_Shutters_1",
+      "id": "",
+      "description": "",
+      "label": "Kitchen Shutters 1",
+      "type": "Rollershutter",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
+      "readOnly": false,
+      "tags": [
+        "SLL",
+        "Blinds"
+      ]
+    },
+    {
+      "item": "I_RS_SLL_Kitchen_Shutters_2",
+      "id": "",
+      "description": "",
+      "label": "Kitchen Shutters 2",
+      "type": "Rollershutter",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
+      "readOnly": false,
+      "tags": [
+        "SLL",
+        "Blinds"
+      ]
+    },
+    {
+      "item": "I_DIM_SLL_Kitchen_Light_Ceiling_2",
+      "id": "",
+      "description": "",
+      "label": "Kitchen-Seminarroom Ceiling Light",
+      "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_RS_SLL_Kitchen_Shutters_ALL",
+      "id": "",
+      "description": "",
+      "label": "Küchenjalousie",
+      "type": "Rollershutter",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
+      "readOnly": false,
+      "tags": [
+        "SLL",
+        "Blinds"
+      ]
+    },
+    {
+      "item": "I_SW_SLL_Kitchen_Light_1",
+      "id": "",
+      "description": "",
+      "label": "Tischlicht",
+      "type": "Switch",
+      "location": "FHTW / B Building / Smart Living Lab / Kitchen",
+      "readOnly": false,
+      "tags": [
+        "Switch",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_DIM_SLL_Livingroom_Light_Ceiling",
+      "id": "",
+      "description": "",
+      "label": "Livingroom Ceiling Light",
+      "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Livingroom",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_RS_SLL_Livingroom_Shutters_ALL",
+      "id": "",
+      "description": "",
+      "label": "Livingroom Shutters All",
+      "type": "Rollershutter",
+      "location": "FHTW / B Building / Smart Living Lab / Livingroom",
+      "readOnly": false,
+      "tags": [
+        "SLL",
+        "Blinds"
+      ]
+    },
+    {
+      "item": "I_SW_SLL_Livingroom_Light_Table",
+      "id": "",
+      "description": "",
+      "label": "Livingroom Table Light",
+      "type": "Switch",
+      "location": "FHTW / B Building / Smart Living Lab / Livingroom",
+      "readOnly": false,
+      "tags": [
+        "Switch",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_DIM_SLL_Seminarroom_Light_Ceiling",
+      "id": "",
+      "description": "",
+      "label": "Seminarroom Ceiling Light",
+      "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Seminarroom",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_DIM_SLL_Seminarroom_Light_Ceiling_2",
+      "id": "",
+      "description": "",
+      "label": "Seminarroom Ceiling Light Beamer",
+      "type": "Dimmer",
+      "location": "FHTW / B Building / Smart Living Lab / Seminarroom",
+      "readOnly": false,
+      "tags": [
+        "Control",
+        "Light"
+      ]
+    },
+    {
+      "item": "I_RS_SLL_Seminarroom_Shutters_All",
+      "id": "",
+      "description": "",
+      "label": "Seminarroom Shutters All",
+      "type": "Rollershutter",
+      "location": "FHTW / B Building / Smart Living Lab / Seminarroom",
+      "readOnly": false,
+      "tags": [
+        "SLL",
+        "Blinds"
+      ]
+    }
+  ]
+}

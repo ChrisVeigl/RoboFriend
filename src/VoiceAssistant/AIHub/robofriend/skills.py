@@ -4,6 +4,15 @@ Skills: REST requests the robot can send (configured in config/skills.yaml).
 The language model chooses a device ("target") and a command; this module
 turns that into the configured HTTP request. Works with the demo smart
 home as well as Home Assistant or openHAB - only the YAML differs.
+
+Smart home variants: a skill with "smart_home: <name>" is only loaded when
+<name> is the chosen variant (settings.SMART_HOME, --smart-home), so the
+simulator and the real openHAB can share device ids such as "door".
+
+openHAB devices: in a skill with "openhab: true" a device can be given as
+an item ("item:", "kind:") instead of a list of commands; the commands are
+then made from the kind (see OPENHAB_KINDS). Commands listed under
+"commands:" are added to them or replace them (null removes one).
 """
 
 import json
@@ -31,9 +40,42 @@ class _Device:
     commands: dict
 
 
+# Commands per kind of openHAB item: name -> (method, state body or None, value text, result)
+_SET, _GET = "POST", "GET"
+OPENHAB_KINDS = {
+    "switch":        {"turn_on": (_SET, "ON", None), "turn_off": (_SET, "OFF", None)},
+    "dimmer":        {"turn_on": (_SET, "ON", None), "turn_off": (_SET, "OFF", None),
+                      "dim": (_SET, "{value}", "brightness in percent, 0 to 100")},
+    "rollershutter": {"open": (_SET, "UP", None), "close": (_SET, "DOWN", None),
+                      "stop": (_SET, "STOP", None),
+                      "set_position": (_SET, "{value}", "percent closed, 0 = open, 100 = closed")},
+    "door":          {"open": (_SET, "ON", None), "close": (_SET, "OFF", None)},
+    "sensor":        {},
+}
+# openHAB item type -> kind (when the device gives no "kind")
+_OPENHAB_TYPES = {"Switch": "switch", "Dimmer": "dimmer", "Color": "dimmer",
+                  "Rollershutter": "rollershutter"}
+
+
+def openhab_commands(item, kind):
+    """The commands of an openHAB item of this kind; every kind can tell its state."""
+
+    if kind not in OPENHAB_KINDS:
+        raise ValueError(f"unknown openHAB kind '{kind}' (one of {', '.join(OPENHAB_KINDS)})")
+
+    commands = {}
+    for name, (method, body, value) in OPENHAB_KINDS[kind].items():
+        commands[name] = {"method": method, "path": f"/rest/items/{item}", "body": body}
+        if value:
+            commands[name]["value"] = value
+    commands["status"] = {"method": _GET, "path": f"/rest/items/{item}/state", "result": True,
+                          "headers": {"Accept": "text/plain"}}   # /state is plain text only
+    return commands
+
+
 class SkillManager:
 
-    def __init__(self, path):
+    def __init__(self, path, smart_home=None):
 
         with open(path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
@@ -46,9 +88,23 @@ class SkillManager:
             if not skill or not skill.get("enabled", True):
                 continue
 
+            variant = skill.get("smart_home")
+            if variant and smart_home and variant != smart_home:
+                continue
+
             self.skills[name] = skill
 
             for target, device in (skill.get("devices") or {}).items():
+
+                if skill.get("openhab") and device.get("item"):
+                    kind = device.get("kind") or _OPENHAB_TYPES.get(device.get("type"), "sensor")
+                    commands = openhab_commands(device["item"], kind)
+                    for command, spec in (device.get("commands") or {}).items():
+                        if spec is None:
+                            commands.pop(command, None)
+                        else:
+                            commands[command] = spec
+                    device = {**device, "commands": commands}
 
                 if target in self.devices:
                     print(f"[SKILLS] WARNING: device '{target}' defined twice, using '{name}'")
@@ -66,7 +122,8 @@ class SkillManager:
                     commands=device.get("commands") or {},
                 )
 
-        print(f"[SKILLS] {len(self.skills)} skill(s), {len(self.devices)} device(s): "
+        print(f"[SKILLS] {len(self.skills)} skill(s) ({', '.join(self.skills) or '-'}), "
+              f"{len(self.devices)} device(s): "
               + ", ".join(self.devices))
 
     # --------------------------------------------------------

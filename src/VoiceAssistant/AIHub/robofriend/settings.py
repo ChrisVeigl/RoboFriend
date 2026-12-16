@@ -45,6 +45,11 @@ SECRETS = _read_secrets(SECRETS_FILE)
 PERSONALITY_FILE = _path("config", "personality.yaml")
 SKILLS_FILE = _path("config", "skills.yaml")
 
+# Which smart home the skills in skills.yaml operate (skills marked with
+# "smart_home: ..."): "openhab" = the real one of the lab (openHAB REST API),
+# "sim" = the simulator in smart_home_sim. Command line: --smart-home sim
+SMART_HOME = "openhab"
+
 # Long-term memory (persons, places, notes, photos). Created on first use.
 MEMORY_DIR = _path("memory")
 

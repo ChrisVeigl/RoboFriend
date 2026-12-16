@@ -42,7 +42,7 @@ A short outline of the new functions. The linked README files have the details.
 * fully local and bilingual (English / German): faster-whisper for speech recognition, a local language model via Ollama, Piper for speech output. Nothing leaves the computer.
 * a robot personality with moods (grumpy, neutral, happy) that change with the way the robot is treated
 * memory for persons, places, objects and notes, with photos; webcam image analysis on request
-* skills: REST calls, for example to a smart home (a simulator is included)
+* skills: REST calls, for example to the lab's smart home (openHAB) or the included smart home simulator
 * wireless push-to-talk devices ([S3BoxPTT/Readme.md](src/VoiceAssistant/S3BoxPTT/Readme.md)); WiFi, hub address and token for all ESP32 devices are set in one file ([common/README.md](src/VoiceAssistant/common/README.md))
 
 **Indoor navigation** ([PathFollower/README.md](src/VoiceAssistant/PathFollower/README.md))

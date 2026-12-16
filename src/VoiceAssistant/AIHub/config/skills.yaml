@@ -21,15 +21,122 @@
 # allowed_moods: in which moods the robot is willing to use the skill
 # (grumpy / neutral / happy). In other moods it refuses.
 #
-# Device ids must be unique over all skills.
+# Device ids must be unique over all skills that are loaded together.
+#
+# smart_home: openhab | sim   - the skill is only loaded for this smart home
+# (settings.SMART_HOME, command line --smart-home sim). Both define "door",
+# the opener of door D8 in the robot's map.
 
 skills:
 
   # ------------------------------------------------------------------
-  # Demo smart home: smart_home_sim/smart_home_server.py
-  # (start it, then open http://localhost:8080 in the browser)
+  # The real smart home: openHAB of the lab (Smart Living Lab, IoT Lab).
+  # Devices are openHAB items; their commands come from "kind"
+  # (robofriend/skills.py, OPENHAB_KINDS):
+  #   switch         turn_on, turn_off, status
+  #   dimmer         turn_on, turn_off, dim (0..100 %), status
+  #   rollershutter  open, close, stop, set_position (% closed), status
+  #   door           open, close, status       (door opener, ON = open)
+  #   sensor         status only
+  # Extra or changed commands: "commands:" as in the simulator below
+  # (null removes a command). Items were chosen with
+  # openhab/openhab_picker.py (config/openhab_selection.json);
+  # openhab/selection_to_yaml.py prints device entries for a new choice.
+  # ------------------------------------------------------------------
+  openhab:
+    smart_home: openhab
+    openhab: true
+    enabled: true
+    description: lights, window shutters and doors of the Smart Living Lab and the IoT Lab
+    allowed_moods: [neutral, happy]
+    base_url: http://172.22.0.65:8080
+    timeout: 5
+    headers:
+      Content-Type: text/plain
+      Accept: application/json
+      # Authorization: Bearer YOUR_OPENHAB_API_TOKEN   (if openHAB asks for one)
+
+    devices:
+
+      # --- doors ---
+      door:
+        # the opener of door D8 (IoT lab) in the robot's map: the robot sends "open" when it waits there
+        description: door of the IoT lab, with electric door opener
+        item: I_SW_SLL_IoTLab_Door_Switch
+        kind: door
+      bathroom_door:
+        description: bathroom door of the Smart Living Lab, with electric door opener
+        item: I_NUM_SLL_Bathroom_Door_Switch
+        kind: door
+
+      # --- kitchen ---
+      kitchen_ceiling_light:
+        description: dimmable ceiling light of the kitchen (towards the seminar room)
+        item: I_DIM_SLL_Kitchen_Light_Ceiling_2
+        kind: dimmer
+      kitchen_table_light:
+        description: light over the kitchen table
+        item: I_SW_SLL_Kitchen_Light_1
+        kind: switch
+      kitchen_shutters:
+        description: all window shutters of the kitchen (0 = open, 100 = closed)
+        item: I_RS_SLL_Kitchen_Shutters_ALL
+        kind: rollershutter
+      kitchen_shutter_1:
+        description: first window shutter of the kitchen (0 = open, 100 = closed)
+        item: I_RS_SLL_Kitchen_Shutters_1
+        kind: rollershutter
+      kitchen_shutter_2:
+        description: second window shutter of the kitchen (0 = open, 100 = closed)
+        item: I_RS_SLL_Kitchen_Shutters_2
+        kind: rollershutter
+
+      # --- living room ---
+      living_room_ceiling_light:
+        description: dimmable ceiling light of the living room
+        item: I_DIM_SLL_Livingroom_Light_Ceiling
+        kind: dimmer
+      living_room_table_light:
+        description: table light in the living room
+        item: I_SW_SLL_Livingroom_Light_Table
+        kind: switch
+      living_room_shutters:
+        description: all window shutters of the living room (0 = open, 100 = closed)
+        item: I_RS_SLL_Livingroom_Shutters_ALL
+        kind: rollershutter
+
+      # --- bedroom ---
+      bedroom_ceiling_light:
+        description: dimmable ceiling light of the bedroom
+        item: I_DIM_SLL_Bedroom_Light_Ceiling
+        kind: dimmer
+      bedroom_wall_light:
+        description: wall light in the bedroom
+        item: I_SW_SLL_Bedroom_Light_Wall
+        kind: switch
+
+      # --- seminar room ---
+      seminar_room_ceiling_light:
+        description: dimmable ceiling light of the seminar room
+        item: I_DIM_SLL_Seminarroom_Light_Ceiling
+        kind: dimmer
+      seminar_room_projector_light:
+        description: dimmable ceiling light at the projector (beamer) in the seminar room
+        item: I_DIM_SLL_Seminarroom_Light_Ceiling_2
+        kind: dimmer
+      seminar_room_shutters:
+        description: all window shutters of the seminar room (0 = open, 100 = closed)
+        item: I_RS_SLL_Seminarroom_Shutters_All
+        kind: rollershutter
+
+
+  # ------------------------------------------------------------------
+  # Simulated smart home: smart_home_sim/smart_home_server.py
+  # (start it, then open http://localhost:8080 in the browser).
+  # Used with --smart-home sim (or SMART_HOME = "sim" in settings.py).
   # ------------------------------------------------------------------
   smart_home:
+    smart_home: sim
     enabled: true
     description: lights, TV, radio, window shutters and door of the lab apartment
     allowed_moods: [neutral, happy]
@@ -105,8 +212,8 @@ skills:
 
   # ------------------------------------------------------------------
   # Example: Home Assistant (REST API, long-lived access token from your
-  # Home Assistant profile page). Disable the demo skill above and use
-  # the same device ids, so nothing else has to change.
+  # Home Assistant profile page). Give it "smart_home: <name>" and
+  # use the same device ids, so nothing else has to change.
   # ------------------------------------------------------------------
   # home_assistant:
   #   enabled: true
@@ -142,38 +249,3 @@ skills:
   #           path: /api/services/cover/set_cover_position
   #           body: {entity_id: cover.living_room, position: "{value}"}
   #           value: percent OPEN in Home Assistant, 0 = closed, 100 = open
-
-
-  # ------------------------------------------------------------------
-  # Example: openHAB (REST API, API token from your openHAB profile).
-  # Item commands are plain text ("ON", "OFF", "50").
-  # ------------------------------------------------------------------
-  # openhab:
-  #   enabled: true
-  #   description: lights and devices of the house
-  #   allowed_moods: [neutral, happy]
-  #   base_url: http://openhab.local:8080
-  #   timeout: 5
-  #   headers:
-  #     Authorization: Bearer YOUR_OPENHAB_API_TOKEN
-  #     Content-Type: text/plain
-  #     Accept: application/json
-  #   devices:
-  #     kitchen_light:
-  #       description: ceiling light in the kitchen
-  #       commands:
-  #         turn_on:  {method: POST, path: /rest/items/KitchenLight, body: "ON"}
-  #         turn_off: {method: POST, path: /rest/items/KitchenLight, body: "OFF"}
-  #         status:   {method: GET,  path: /rest/items/KitchenLight/state, result: true}
-  #     door:                 # same id as in the demo: the robot opens its door with it
-  #       description: door with electric door opener (opens for about 10 seconds)
-  #       commands:
-  #         open:     {method: POST, path: /rest/items/LabDoorOpener, body: "ON"}
-  #     shutters:
-  #       description: window shutters (0 = open, 100 = closed)
-  #       commands:
-  #         set_position:
-  #           method: POST
-  #           path: /rest/items/LivingRoomShutter
-  #           body: "{value}"
-  #           value: percent closed, 0 = open, 100 = closed

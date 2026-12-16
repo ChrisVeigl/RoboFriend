@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>openHAB item picker</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --line:#dde1e6; --text:#1d2329; --muted:#68717c; --acc:#2563eb; --sel:#eaf1ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, "Segoe UI", sans-serif; color:var(--text); background:var(--bg); display:flex; height:100vh; }
+  aside { width:290px; border-right:1px solid var(--line); background:var(--card); overflow:auto; padding:12px 8px; flex:none; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  h1 { font-size:16px; margin:0 8px 8px; }
+  .loc { padding:3px 8px; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; gap:6px; white-space:nowrap; }
+  .loc:hover { background:#f0f2f5; }
+  .loc.active { background:var(--sel); color:var(--acc); font-weight:600; }
+  .loc .n { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+  .loc .s { color:var(--acc); font-size:12px; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 12px; border-bottom:1px solid var(--line); background:var(--card); }
+  .bar input[type=search] { width:240px; }
+  input, select, button { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  button { cursor:pointer; }
+  button.primary { background:var(--acc); color:#fff; border-color:var(--acc); }
+  .count { margin-left:auto; color:var(--muted); }
+  .count b { color:var(--acc); }
+  .wrap { overflow:auto; flex:1; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { position:sticky; top:0; background:#eef0f3; font-weight:600; z-index:1; }
+  tr.on { background:var(--sel); }
+  td.name { font-family:Consolas, monospace; font-size:12px; color:var(--muted); }
+  td.state { font-family:Consolas, monospace; font-size:12px; max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .null { color:#b0b6bd; }
+  .tag { display:inline-block; font-size:11px; padding:0 5px; border-radius:4px; background:#eef0f3; color:var(--muted); margin:1px 2px 1px 0; }
+  .ro { font-size:11px; color:#a15c00; }
+  td.robot input { width:100%; min-width:160px; margin-bottom:3px; }
+  td.robot { min-width:280px; }
+  .hint { color:var(--muted); font-size:12px; }
+  #saved { min-width:90px; }
+  @media (max-width: 900px) {
+    body { flex-direction:column; height:auto; }
+    aside { width:auto; max-height:30vh; border-right:0; border-bottom:1px solid var(--line); }
+    .wrap { overflow:visible; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Locations</h1>
+  <div id="locs"></div>
+</aside>
+<main>
+  <div class="bar">
+    <input type="search" id="q" placeholder="Search label, name, tag…">
+    <select id="type"><option value="">all types</option></select>
+    <label><input type="checkbox" id="hideNull"> hide items without state (NULL)</label>
+    <label><input type="checkbox" id="onlySel"> only selected</label>
+    <label><input type="checkbox" id="hideGroups" checked> hide groups</label>
+    <button id="selAll">Select shown</button>
+    <button id="selNone">Unselect shown</button>
+    <span class="count" id="count"></span>
+    <span class="hint" id="saved">loaded</span>
+  </div>
+  <div class="wrap">
+    <table>
+      <thead><tr><th></th><th>Label</th><th>Item</th><th>Type</th><th>State</th><th>Tags</th><th>For the robot: device id / description <span class="hint">(optional, filled in later otherwise)</span></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</main>
+<script>
+let DATA, sel = {}, curLoc = "", saveTimer;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function save() {
+  $("saved").textContent = "saving…";
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    try {
+      const r = await fetch("/save", { method: "POST", body: JSON.stringify(sel) });
+      $("saved").textContent = r.ok ? "saved" : "NOT saved (HTTP " + r.status + ")";
+    } catch (e) { $("saved").textContent = "NOT saved (picker server stopped?)"; }
+  }, 400);
+}
+
+async function start() {
+DATA = await (await fetch("/data")).json();
+sel = DATA.selection || {};
+
+[...new Set(DATA.items.map(i => i.type))].sort().forEach(t => $("type").insertAdjacentHTML("beforeend", `<option>${esc(t)}</option>`));
+
+function visible() {
+  const q = $("q").value.trim().toLowerCase(), t = $("type").value;
+  return DATA.items.filter(i =>
+    (!curLoc || i.location === curLoc || i.location.startsWith(curLoc + " / ")) &&
+    (!t || i.type === t) &&
+    (!$("hideGroups").checked || i.type !== "Group") &&
+    (!$("hideNull").checked || (i.state !== "NULL" && i.state !== "UNDEF")) &&
+    (!$("onlySel").checked || sel[i.name]) &&
+    (!q || (i.label + " " + i.name + " " + i.tags.join(" ") + " " + i.location).toLowerCase().includes(q)));
+}
+
+function renderLocs() {
+  const counts = {}, sc = {};
+  for (const i of DATA.items) {
+    if (i.type === "Group") continue;
+    const parts = i.location.split(" / ");
+    for (let k = 1; k <= parts.length; k++) {
+      const p = parts.slice(0, k).join(" / ");
+      counts[p] = (counts[p] || 0) + 1;
+      if (sel[i.name]) sc[p] = (sc[p] || 0) + 1;
+    }
+  }
+  const total = DATA.items.filter(i => i.type !== "Group").length;
+  const nsel = Object.keys(sel).length;
+  let h = `<div class="loc ${curLoc ? "" : "active"}" data-l=""><span>All</span><span>${nsel ? `<span class="s">${nsel} ✓</span> ` : ""}<span class="n">${total}</span></span></div>`;
+  for (const p of Object.keys(counts).sort()) {
+    const depth = p.split(" / ").length - 1, name = p.split(" / ").pop();
+    h += `<div class="loc ${p === curLoc ? "active" : ""}" data-l="${esc(p)}" style="padding-left:${8 + depth * 14}px"><span>${esc(name)}</span><span>${sc[p] ? `<span class="s">${sc[p]} ✓</span> ` : ""}<span class="n">${counts[p]}</span></span></div>`;
+  }
+  $("locs").innerHTML = h;
+}
+
+function render() {
+  const v = visible();
+  $("rows").innerHTML = v.map(i => {
+    const s = sel[i.name];
+    const st = i.state === "NULL" || i.state === "UNDEF" ? `<span class="null">${esc(i.state)}</span>` : esc(i.state);
+    return `<tr class="${s ? "on" : ""}" data-n="${esc(i.name)}">
+      <td><input type="checkbox" ${s ? "checked" : ""}></td>
+      <td>${esc(i.label) || `<span class="null">—</span>`}<div class="hint">${esc(i.location)}</div></td>
+      <td class="name">${esc(i.name)}</td>
+      <td>${esc(i.type)}${i.readOnly ? ` <span class="ro">read-only</span>` : ""}</td>
+      <td class="state" title="${esc(i.state)}">${st}</td>
+      <td>${i.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</td>
+      <td class="robot">${s ? `<input data-f="id" placeholder="device id, e.g. kitchen_light" value="${esc(s.id)}"><input data-f="description" placeholder="description, e.g. ceiling light in the kitchen" value="${esc(s.description)}">` : ""}</td>
+    </tr>`;
+  }).join("");
+  $("count").innerHTML = `${v.length} shown · <b>${Object.keys(sel).length} selected</b>`;
+  renderLocs();
+}
+
+function toggle(name, on) {
+  if (on) sel[name] = sel[name] || { item: name, id: "", description: "" };
+  else delete sel[name];
+}
+
+$("rows").addEventListener("change", e => {
+  const tr = e.target.closest("tr"), n = tr.dataset.n;
+  if (e.target.type === "checkbox") { toggle(n, e.target.checked); save(); render(); }
+});
+$("rows").addEventListener("input", e => {
+  const f = e.target.dataset.f; if (!f) return;
+  sel[e.target.closest("tr").dataset.n][f] = e.target.value; save();
+});
+$("rows").addEventListener("click", e => {
+  if (e.target.tagName === "TD" && e.target.cellIndex < 6) {
+    const cb = e.target.closest("tr").querySelector("input[type=checkbox]");
+    cb.checked = !cb.checked; cb.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+});
+$("locs").addEventListener("click", e => { const l = e.target.closest(".loc"); if (l) { curLoc = l.dataset.l; render(); } });
+["q", "type", "hideNull", "onlySel", "hideGroups"].forEach(id => $(id).addEventListener("input", render));
+$("selAll").onclick = () => { visible().forEach(i => toggle(i.name, true)); save(); render(); };
+$("selNone").onclick = () => { visible().forEach(i => toggle(i.name, false)); save(); render(); };
+render();
+}
+start();
+</script>
+</body>
+</html>

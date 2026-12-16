@@ -41,6 +41,9 @@ def parse_args():
     p.add_argument("--no-camera", action="store_true", help="disable the camera")
 
     p.add_argument("--no-skills", action="store_true", help="disable skills (smart home etc.)")
+    p.add_argument("--smart-home", default=S.SMART_HOME, choices=["openhab", "sim"],
+                   help=f"which smart home the skills operate: the real one (openHAB) or "
+                        f"the simulator in smart_home_sim (default {S.SMART_HOME})")
     p.add_argument("--no-gui", action="store_true",
                    help="console only: no window with settings, conversation and memory")
 
@@ -133,7 +136,8 @@ def main():
 
     personality = Personality(S.PERSONALITY_FILE)
     memory = MemoryStore(S.MEMORY_DIR)
-    skills = None if args.no_skills else SkillManager(S.SKILLS_FILE)
+    S.SMART_HOME = args.smart_home                 # also used when the window reloads skills.yaml
+    skills = None if args.no_skills else SkillManager(S.SKILLS_FILE, S.SMART_HOME)
 
     # ---- the robot's Raspberry Pi (face, ears, sounds, live camera) ----
     pi = None

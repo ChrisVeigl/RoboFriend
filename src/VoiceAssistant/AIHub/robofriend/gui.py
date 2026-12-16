@@ -500,7 +500,7 @@ class AssistantGui:
     def _reload_skills(self):
         from .skills import SkillManager
         try:
-            self.assistant.skills = SkillManager(S.SKILLS_FILE)
+            self.assistant.skills = SkillManager(S.SKILLS_FILE, S.SMART_HOME)
         except Exception as error:  # noqa: BLE001
             messagebox.showerror("skills.yaml", str(error))
             return
