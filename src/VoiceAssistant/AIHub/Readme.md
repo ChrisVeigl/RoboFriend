@@ -657,14 +657,46 @@ Things to say (English or German; the model maps the words to the devices):
 
 A grumpy robot refuses ("be nice first"); a request that names no room ("turn on the light") makes the model ask or pick the room of the conversation.
 
-**Choosing other items.** The item picker lists all items of the openHAB server (location tree, search, filters) and saves the choice to `config/openhab_selection.json`:
+**Adding other openHAB items.** Two helpers in `openhab\` turn openHAB items into devices of the robot: the item picker (a small web page to browse all items of the openHAB server and choose some) and `selection_to_yaml.py` (writes the `skills.yaml` entries for the chosen items). Run both from the `AIHub` folder:
 
-```powershell
-python openhab\openhab_picker.py            # --url http://172.22.0.65:8080 --port 8099
-python openhab\selection_to_yaml.py         # device entries for skills.yaml from the choice
-```
+1. **Start the item picker:**
 
-Paste the printed entries under `devices:` of the `openhab` skill and give them ids and descriptions a person would understand: the model only sees the id and the description. Then *Reload skills.yaml* in the window (or restart).
+   ```powershell
+   python openhab\openhab_picker.py
+   ```
+
+   It reads all items from openHAB and opens <http://localhost:8099> in the browser. Options: `--url http://<server>:8080` (another openHAB server, default the lab's `http://172.22.0.65:8080`), `--token <API token>` (if the server asks for one), `--port N` (another port for the page), `--no-open` (do not open the browser).
+
+2. **Choose the items.** On the left is the location tree (FHTW / building / room), above the table search, a type filter, *hide items without state* (items that report `NULL` are often not connected) and *only selected*. Tick the items the robot may use; *Select shown* / *Unselect shown* tick everything the filter shows. The items chosen before are already ticked. Each ticked item gets two fields: the **device id** the robot uses (e.g. `kitchen_ceiling_light`) and a **description** (e.g. `dimmable ceiling light of the kitchen`). Fill them in now or later in `skills.yaml`. Every change is saved at once to `config/openhab_selection.json` ("saved" at the top right). Stop the picker with Ctrl+C in its terminal; started again, it shows the same choice.
+
+3. **Make the skills.yaml entries:**
+
+   ```powershell
+   python openhab\selection_to_yaml.py
+   ```
+
+   It prints an entry for every chosen item that is not yet a device in `skills.yaml` (`--all` prints all of them), e.g.
+
+   ```yaml
+   # 17 selected, 15 already in skills.yaml, 2 printed
+         kitchen_power_outlet_stove:
+           description: Kitchen Power Outlet Stove
+           item: I_SW_SLL_Kitchen_PowerOutlet_Stove
+           kind: switch
+   ```
+
+   Without an id from the picker the id is made from the openHAB label, the description from label and room. A `# WARNING` line above an entry means that its id is already used: choose another one.
+
+4. **Paste the entries into `config/skills.yaml`**, under `devices:` of the `openhab` skill, and check each one:
+   - **id and description**: the language model sees only these, not the openHAB item. Use words a person would say, name the room, and for shutters keep `(0 = open, 100 = closed)`.
+   - **kind**: decides the commands (table above). It is guessed from the item type: Switch → `switch`, Dimmer and Color → `dimmer`, Rollershutter → `rollershutter`, a Switch tagged "Door" → `door`, read-only items and everything else → `sensor` (status only). Correct it if it does not fit, e.g. a power outlet as `switch`, a temperature as `sensor`.
+   - Device ids must be unique; `door` is the opener of door D8 in the robot's map.
+
+5. **Load them:** *Camera and skills → Reload skills.yaml* in the window, or restart the assistant. The console lists the loaded devices: `[SKILLS] 1 skill(s) (openhab), 17 device(s): ...`. Try a status question first ("Is the stove outlet on?"), then a command.
+
+6. **Update this Readme:** add the new devices to the device table and the voice commands above.
+
+To remove a device, delete its entry in `skills.yaml` (and untick it in the picker, so that the choice stays the same in both).
 
 ### 7.2 Smart home simulator
 
