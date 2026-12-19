@@ -242,6 +242,85 @@ int main() {
     sideLoad();
   }
 
+  // Side sensors correct the pose while driving (gfSideFrame, firmware 0.9.1): a wall 1 m to the right of the
+  // robot, the odometry 100 mm off across it and 2 deg off in heading. Per frame the wall line of the right
+  // sensor, as main.cpp makes it (sideWallLine, sideSegRobot).
+  {
+    auto mkNav = [](NavGraph& gs, const char* guide) {
+      navInit(gs);
+      const char* nl[] = {"NAV 2", "NODE 0 0 0 0 home", guide, "END"};
+      bool okp = true;
+      for (const char* l : nl) okp = okp && navParseLine(gs, l);
+      return okp && navFinish(gs);
+    };
+    static NavGraph gs, gw, gw3;
+    bool okp = mkNav(gs, "GUIDE -1000 -1000 8000 -1000 0 1");
+    okp = okp && mkNav(gw, "GUIDE -1000 -1000 8000 -980 0 1");      // one end drawn 20 mm off (2x GF_MAP_MM)
+    okp = okp && mkNav(gw3, "GUIDE -1000 -1000 8000 -953 0 1");     // 47 mm off: 0.3 deg, worse than assumed
+    LittleFS.files.erase("/side.bin");
+    sideLoad();
+    static GuideFix g;
+    auto run = [&](const NavGraph& nv, float yawSig, float startY, float startDeg, float trueYawDeg,
+                   float& across, float& head, int& fixes) {
+      gfInit(g);
+      float tx = 0, ex = 0, ey = startY, eth = startDeg * DEG_TO_RAD;
+      fixes = 0;
+      for (int f = 0; f < 450; f++) {                          // 4.5 m at 10 mm per frame (15 frames per second)
+        tx += 10; ex += 10 * cosf(eth); ey += 10 * sinf(eth);
+        uint16_t d[64]; uint8_t st[64];
+        sideSimFrame(trueYawDeg, TOF_SIDE_PITCH_DEG, 0, TOF_SIDE_Z_MM, sideM[0].x, sideM[0].y, tx, 0, 0, -1000, f, d, st);
+        SideLine L; GfSeg seg;
+        bool have = sideWallLine(0, d, st, L);
+        if (have) sideSegRobot(0, L, seg);
+        GfResult r = gfSideFrame(g, nv, 0, ex, ey, eth, have ? &seg : nullptr, yawSig);
+        if (r.applied) { ex += r.dx; ey += r.dy; eth += r.dth; fixes++; }
+      }
+      across = ey; head = eth * RAD_TO_DEG;
+      printf("   side wall: across %.1f mm (was %.0f), heading %.2f deg (was %.1f), %d corrections, %lu no trend, "
+             "%lu disagree, skipped %lu/%lu small, %lu/%lu implausible\n", across, startY, head, startDeg, fixes,
+             (unsigned long)g.st.sideNoTrend, (unsigned long)g.st.sideDisagree, (unsigned long)g.st.smallMm,
+             (unsigned long)g.st.smallDeg, (unsigned long)g.st.implMm, (unsigned long)g.st.implDeg);
+    };
+    const float band = GF_SIG_Z_MM * GF_MAP_MM + 5;            // corrected down to the accuracy of the plan
+    float a1, h1; int f1;
+    run(gs, 0.2f, 100, 2, -90, a1, h1, f1);
+    check(okp && fabsf(a1) < band && fabsf(h1) < 0.5f && f1 >= 2,
+          "side sensor lines: a wall beside the robot corrects the distance to it and the heading");
+    run(gs, -1, 100, 2, -90, a1, h1, f1);
+    check(fabsf(a1) < band && fabsf(h1) < 0.5f,
+          "side sensor lines: without a yaw calibration the heading from the distance trend alone");
+    run(gs, 0.2f, 100, 2, -89, a1, h1, f1);                      // the calibration is 1 deg off
+    check(fabsf(h1) < 0.5f && g.st.sideDisagree > 0,
+          "side sensor lines: a wrong yaw calibration is noticed and does not turn the pose");
+    run(gs, 0.2f, 0, 0, -90, a1, h1, f1);
+    check(f1 == 0 && fabsf(h1) < 1e-4f && fabsf(a1) < 1e-3f,
+          "side sensor lines: a pose that is right is left alone");
+    run(gw, 0.2f, 0, 0, -90, a1, h1, f1);
+    check(fabsf(h1) < 0.02f && fabsf(a1) < band,
+          "side sensor lines: a wall drawn within the assumed accuracy of the plan does not turn the pose");
+    run(gw3, 0.2f, 0, 0, -90, a1, h1, f1);
+    printf("   (a wall drawn 0.3 deg off, worse than GF_MAP_MM: the heading follows the drawing by %.2f deg)\n", h1);
+    run(gs, 0.2f, 0, 0, -90, a1, h1, f1);                      // confirmed along 4.5 m: the heading is sure ...
+    {
+      float sigBefore = g.sigTh;
+      float tx = 4500, ex = 4500, ey = 0, eth = 4.0f * DEG_TO_RAD;   // ... then it is 4 deg off at once (a glitch)
+      int bad = 0;
+      for (int f = 0; f < 200; f++) {
+        tx += 10; ex += 10 * cosf(eth); ey += 10 * sinf(eth);
+        uint16_t d[64]; uint8_t st[64];
+        sideSimFrame(-90, TOF_SIDE_PITCH_DEG, 0, TOF_SIDE_Z_MM, sideM[0].x, sideM[0].y, tx, 0, 0, -1000, f, d, st);
+        SideLine L; GfSeg seg;
+        bool have = sideWallLine(0, d, st, L);
+        if (have) sideSegRobot(0, L, seg);
+        GfResult r = gfSideFrame(g, gs, 0, ex, ey, eth, have ? &seg : nullptr, 0.2f);
+        if (r.applied) { ex += r.dx; ey += r.dy; eth += r.dth; if (fabsf(r.dth) > 0.5f * DEG_TO_RAD) bad++; }
+      }
+      printf("   sure heading (sigma %.2f deg), then 4 deg off: %d large turns in 2 m, %lu implausible, heading now %.2f\n",
+             sigBefore * RAD_TO_DEG, bad, (unsigned long)g.st.implDeg, eth * RAD_TO_DEG);
+      check(bad == 0 && g.st.implDeg > 0, "side sensor lines: while the heading is sure, a sudden 4 deg difference is not taken at once");
+    }
+  }
+
   // Heading at the time of a frame (INT): interpolated from the gyro history
   {
     yawHistN = 0;
@@ -426,7 +505,7 @@ int main() {
       if (r.applied) { cx += r.dx; cy += r.dy; cth += r.dth; nc++; maxStep = fmaxf(maxStep, hyp(r.dx, r.dy)); }
     }
     printf("   corridor 60 mm too narrow: %d corrections, along %.0f mm, across %.0f mm, largest step %.0f mm\n", nc, cx - 4000, cy, maxStep);
-    check(nc > 20 && fabsf(cx - 4000) < 60 && fabsf(cy) < 40, "two walls that disagree do not move the robot along them");
+    check(fabsf(cx - 4000) < 60 && fabsf(cy) < 40, "two walls that disagree do not move the robot along them");
     check(maxStep <= GF_MAX_STEP_MM + 1, "while tracking, no step is larger than GF_MAX_STEP_MM");
 
     // only clutter, and a wall seen from behind: nothing is corrected
@@ -466,7 +545,8 @@ int main() {
     float al, hd;
     int nf = atDoor(0, al, hd);
     printf("   closed door: %d corrections, position off by %.0f mm (was 80), heading %.2f deg\n", nf, al, hd);
-    check(nf > 5 && fabsf(al) < 20 && fabsf(hd) < 0.7f, "a closed door ahead corrects the position along the way");
+    // corrected down to the accuracy of the plan (GF_SIG_Z_MM * GF_MAP_MM), not further
+    check(nf >= 1 && fabsf(al) < fmaxf(20.0f, GF_SIG_Z_MM * GF_MAP_MM + 2) && fabsf(hd) < 0.7f, "a closed door ahead corrects the position along the way");
     bool ajarOk = true;
     for (float deg : {1.0f, 2.0f, 3.0f, 5.0f, 8.0f, 20.0f, 90.0f}) {
       int k = atDoor(deg, al, hd);

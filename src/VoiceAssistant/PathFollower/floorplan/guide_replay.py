@@ -119,6 +119,21 @@ HEADING_EVERY_M = WINDOW_M       # ... and from new points only: after a heading
                                  # has driven this far (otherwise the same points turn it again and again).
                                  # Other lines correct the distance only (as a door does). See guide_fix.h.
 PRIOR_ALONG = 1e6                # ... (the position along them is held); see GF_PARALLEL_DEG in guide_fix.h
+# When a correction is made (firmware 0.9.1, as guide_fix.h): only if it is larger than SIG_Z_* times its
+# measurement uncertainty (line noise and the accuracy of the plan), and within PLAUS_Z times the uncertainty of
+# pose and measurement together; then the Kalman share of it. The pose uncertainty grows with driving and turning.
+MAP_M = 0.01                     # accuracy of a guide surface in the plan (guides are checked against scans)
+MAP_MIN_DEG = 0.1               # the direction of a surface is never known better than this
+SIG_Z_M = 2.0
+SIG_Z_DEG = 2.0
+PLAUS_Z = 3.0
+SIG_D0_M = 0.3
+SIG_TH0_DEG = 5.0
+ODO_GROWTH = 0.02                # per m driven (m)
+GYRO_DEG_PER_M = 0.25
+GYRO_TURN_FRAC = 0.015
+SIG_D_MIN_M = 0.005
+SIG_TH_MIN_DEG = 0.05
 
 COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
        'corr': (0, 160, 60), 'match': (216, 0, 200), 'start': (0, 0, 0)}
@@ -635,6 +650,65 @@ def solve(matches, robot):
     return q, rms
 
 
+class Certainty:
+    """The pose uncertainty and the decisions of guide_fix.h (gfDecideTh, gfDecidePos)."""
+
+    def __init__(self, stats):
+        self.P = np.eye(2) * SIG_D0_M ** 2
+        self.sig_th = math.radians(SIG_TH0_DEG)
+        self.st = stats
+
+    def grow(self, step_m, turn_rad):
+        d = (ODO_GROWTH + self.sig_th) * step_m
+        sd = math.sqrt(0.5 * (self.P[0, 0] + self.P[1, 1]))
+        self.P[0, 0] += 2 * sd * d + d * d
+        self.P[1, 1] += 2 * sd * d + d * d
+        self.sig_th = min(math.radians(SIG_TH0_DEG),
+                          self.sig_th + math.radians(GYRO_DEG_PER_M) * step_m + GYRO_TURN_FRAC * abs(turn_rad))
+
+    def heading(self, nu, sig_m):
+        S = self.sig_th ** 2 + sig_m ** 2
+        mn = math.radians(SIG_TH_MIN_DEG)
+        if abs(nu) > PLAUS_Z * math.sqrt(S):
+            self.st['implausible_deg'] += 1
+            return 0.0
+        if abs(nu) < SIG_Z_DEG * sig_m:
+            self.st['small_deg'] += 1
+            r = SIG_Z_DEG * sig_m
+            self.sig_th = max(mn, math.sqrt(1 / (1 / self.sig_th ** 2 + 1 / r ** 2)))
+            return 0.0
+        K = min(self.sig_th ** 2 / S, GAIN)                  # at most GAIN, as guide_fix.h
+        self.sig_th = max(mn, math.sqrt((1 - K) ** 2 * self.sig_th ** 2 + K * K * sig_m ** 2))
+        return K * nu
+
+    def position(self, n, nu, sig_m):
+        n = np.asarray(n, float)
+        pn = self.P @ n
+        pv = float(n @ pn)
+        if abs(nu) > PLAUS_Z * math.sqrt(pv + sig_m ** 2):
+            self.st['implausible_m'] += 1
+            return np.zeros(2)
+        small = abs(nu) < SIG_Z_M * sig_m
+        r2 = (SIG_Z_M * sig_m if small else sig_m) ** 2
+        S2 = pv + r2
+        k = pn / S2
+        if pv / S2 > GAIN:
+            k = k * GAIN * S2 / pv
+        d = np.zeros(2) if small else k * nu
+        if small:
+            self.st['small_m'] += 1
+        A = np.eye(2) - np.outer(k, n)
+        self.P = A @ self.P @ A.T + np.outer(k, k) * r2
+        self.P[0, 0] = max(self.P[0, 0], SIG_D_MIN_M ** 2)
+        self.P[1, 1] = max(self.P[1, 1], SIG_D_MIN_M ** 2)
+        return d
+
+
+def map_angle(guides, k):
+    """Accuracy of the direction of surface k in the plan (rad)."""
+    return max(math.radians(MAP_MIN_DEG), math.atan(1.41 * MAP_M / max(guides.L[k], 1e-3)))
+
+
 def replay(frames, guides, mappose, seed=1):
     """
     Replays one recording. mappose = homebase in the map frame (m, m, rad).
@@ -648,7 +722,9 @@ def replay(frames, guides, mappose, seed=1):
     raw, corr, matched_pts, blinds = [], [], [], []
     stats = dict(frames=len(frames), driven_m=0.0, updates=0, applied=0, lines=0, matched=0,
                  no_line=0, no_guide=0, ambiguous=0, bad_fit=0, too_few_points=0,
-                 heading_applied=0, heading_short=0, heading_turning=0, heading_seen=0)
+                 heading_applied=0, heading_short=0, heading_turning=0, heading_seen=0,
+                 small_m=0, small_deg=0, implausible_m=0, implausible_deg=0)
+    cert = Certainty(stats)
     driven, last_match, blind_max = 0.0, 0.0, 0.0
     heading_at = -HEADING_EVERY_M                            # `driven` at the last heading correction
     unc_m, unc_deg, unc_at = 0.0, 0.0, 0.0       # pose uncertainty left after the last correction
@@ -656,7 +732,10 @@ def replay(frames, guides, mappose, seed=1):
     for k, (x, y, th, z) in enumerate(frames):
         R = M @ _T(x / 1000.0, y / 1000.0, math.radians(th))
         if raw:
-            driven += math.hypot(R[0, 2] - raw[-1][0], R[1, 2] - raw[-1][1])
+            step = math.hypot(R[0, 2] - raw[-1][0], R[1, 2] - raw[-1][1])
+            driven += step
+            cert.grow(step, math.remainder(math.radians(th) - last_th, 2 * math.pi))
+        last_th = math.radians(th)
         rng_mm = np.hypot(z[:, 0] - so.SENSOR_X_MM, z[:, 1]) if len(z) else np.zeros(0)
         keep = (z[:, 2] >= Z_MIN_MM) & (z[:, 2] <= Z_MAX_MM) & (rng_mm <= RANGE_MM) if len(z) else np.zeros(0, bool)
         win.append((driven, _apply(R, z[keep, :2] / 1000.0), math.radians(th)))
@@ -681,6 +760,7 @@ def replay(frames, guides, mappose, seed=1):
                 gate = min(GATE_MAX_M, GATE_M + unc_m + GATE_GROWTH * grown)
                 angle = min(ANGLE_MAX_DEG, MATCH_ANGLE_DEG + unc_deg + ANGLE_GROWTH_DEG * grown)
                 matches, by_door, with_heading = [], True, False
+                mguide, mheading = [], []
                 for idx in lines:
                     g = match_line(P[idx], guides, robot, gate, angle)
                     if isinstance(g, str):
@@ -695,40 +775,74 @@ def replay(frames, guides, mappose, seed=1):
                         else:
                             with_heading = True
                         matches.append((S, guides.n[g], guides.d[g]))
+                        mguide.append(g)
+                        mheading.append(not why)
                         by_door = by_door and guides.door[g]
                 if matches:
                     q, rms = solve(matches, robot)
                     if max(rms) > FIT_MAX_RMS_M:
                         stats['bad_fit'] += 1
                     else:
-                        stats['matched'] += len(matches)
-                        stats['applied'] += 1
-                        blind_max = max(blind_max, driven - last_match)
-                        last_match = driven
-                        # small steps while tracking, larger ones only as far as the gate was opened
-                        # by driving blind
+                        # measurement uncertainties (as gfFrame): line noise and the accuracy of the plan
+                        rms_fit = max(rms)
+                        n_pts = sum(len(S) for S, _, _ in matches)
+                        sig_d = math.sqrt(rms_fit ** 2 / n_pts + MAP_M ** 2)
+                        sig_th = 1e9
+                        for (S, _, _), g, ht in zip(matches, mguide, mheading):
+                            if not ht:
+                                continue
+                            c0 = S - S.mean(0)
+                            u0 = np.linalg.eigh(c0.T @ c0)[1][:, 1]
+                            L = float(np.ptp(c0 @ u0))
+                            sl = rms_fit / (L * math.sqrt(len(S) / 12.0))
+                            sig_th = min(sig_th, math.hypot(sl, map_angle(guides, g)))
                         full = q.copy()
-                        q = q * GAIN
-                        step_m = max(max_step[0], (gate - GATE_M) / 2)
-                        step_th = max(max_step[1], math.radians((angle - MATCH_ANGLE_DEG) / 2))
-                        t = math.hypot(q[0], q[1])
-                        if t > step_m:
-                            q[:2] *= step_m / t
-                        q[2] = max(-step_th, min(step_th, q[2]))
-                        # The part not applied yet may still be there: keep the gate open for it.
-                        # A door ahead corrects only along the way: the gate stays as it is for the side walls.
-                        if not by_door:
-                            unc_m = 2 * math.hypot(full[0] - q[0], full[1] - q[1])
-                            unc_deg = 2 * math.degrees(abs(full[2] - q[2]))
-                            unc_at = driven
-                        if with_heading:
-                            stats['heading_applied'] += 1
-                            heading_at = driven
-                        rot = _T(0, 0, q[2])
-                        T = _T(robot[0] + q[0], robot[1] + q[1], 0) @ rot @ _T(-robot[0], -robot[1], 0)
-                        C = T @ C
-                        for S, _, _ in matches:
-                            matched_pts.append(_apply(T, S))
+                        dth = cert.heading(float(q[2]), sig_th) if with_heading else 0.0
+                        if with_heading and dth == 0.0:          # no heading correction: the position with it held
+                            with_heading = False
+                            matches = [(door_points(S, guides.n[g], guides.d[g], guides.u[g], robot) if ht else S, n_, d_)
+                                       for (S, n_, d_), g, ht in zip(matches, mguide, mheading)]
+                            q, rms = solve(matches, robot)
+                            full = np.array([q[0], q[1], 0.0])
+                        # parallel surfaces: across them only (as solve)
+                        dbl = [2 * math.atan2(n_[1], n_[0]) for _, n_, _ in matches]
+                        cc, ss = sum(math.cos(a_) for a_ in dbl), sum(math.sin(a_) for a_ in dbl)
+                        if math.hypot(cc, ss) / len(dbl) >= math.cos(math.radians(2 * PARALLEL_DEG)):
+                            au = math.atan2(ss, cc) / 2
+                            u_ = np.array([math.cos(au), math.sin(au)])
+                            dxy = cert.position(u_, float(full[:2] @ u_), sig_d)
+                        else:
+                            dxy = cert.position((1, 0), float(full[0]), sig_d) + cert.position((0, 1), float(full[1]), sig_d)
+                        q = np.array([dxy[0], dxy[1], dth])
+                        last_match = driven
+                        if q[0] == 0 and q[1] == 0 and q[2] == 0:
+                            pass                                     # the pose is confirmed
+                        else:
+                            stats['matched'] += len(matches)
+                            stats['applied'] += 1
+                            blind_max = max(blind_max, driven - last_match)
+                            # small steps while tracking, larger ones only as far as the gate was opened
+                            # by driving blind
+                            step_m = max(max_step[0], (gate - GATE_M) / 2)
+                            step_th = max(max_step[1], math.radians((angle - MATCH_ANGLE_DEG) / 2))
+                            t = math.hypot(q[0], q[1])
+                            if t > step_m:
+                                q[:2] *= step_m / t
+                            q[2] = max(-step_th, min(step_th, q[2]))
+                            # The part not applied yet may still be there: keep the gate open for it.
+                            # A door ahead corrects only along the way: the gate stays as it is for the side walls.
+                            if not by_door:
+                                unc_m = 2 * math.hypot(full[0] - q[0], full[1] - q[1])
+                                unc_deg = 2 * math.degrees(abs(full[2] - q[2]))
+                                unc_at = driven
+                            if with_heading and q[2] != 0:
+                                stats['heading_applied'] += 1
+                                heading_at = driven
+                            rot = _T(0, 0, q[2])
+                            T = _T(robot[0] + q[0], robot[1] + q[1], 0) @ rot @ _T(-robot[0], -robot[1], 0)
+                            C = T @ C
+                            for S, _, _ in matches:
+                                matched_pts.append(_apply(T, S))
         raw.append(_pose(R))
         corr.append(_pose(C @ R))
         blinds.append(driven - last_match)

@@ -375,8 +375,15 @@ def main():
           'up to 1.5 m after a match the position across the way is within 10 cm on average')
     check(m[5] < 0.15, 'and along the way within 15 cm on average')
     check(h_cor[-1] < 1.0 and h_cor[-1] < h_raw[-1], 'the heading at the end is within 1 degree')
-    check(s['applied'] > 0.2 * s['updates'], f'corrections are applied often enough ({s["applied"]} of {s["updates"]})')
-    check(s['fit_corrected']['median_m'] < s['fit_raw']['median_m'], 'the points lie better on the guides afterwards')
+    # firmware 0.9.1: a correction is made only when it is significant; otherwise the guide confirms the pose
+    seen = s['applied'] + s['small_m']
+    check(seen > 0.2 * s['updates'] and s['applied'] > 0.05 * s['updates'],
+          f'guides are used often enough ({s["applied"]} corrections, {s["small_m"]} confirmations of {s["updates"]})')
+    # more points lie within 3 cm of a guide (the median of the points within 20 cm is no measure: the corrected
+    # pose brings far more points into that band)
+    on = {k: s[k]['points'] * s[k]['within_3cm'] for k in ('fit_raw', 'fit_corrected')}
+    check(on['fit_corrected'] > 1.5 * on['fit_raw'],
+          f'more points lie on the guides afterwards ({on["fit_raw"]:.0f} -> {on["fit_corrected"]:.0f} within 3 cm)')
 
     # two walls of a corridor, not quite parallel in the plan and 3 cm nearer than drawn: no step along them
     y = np.linspace(0.5, 2.0, 30)

@@ -64,8 +64,9 @@ What to keep in mind:
 
 The idea: the distance sensor corrects the robot's position continuously while it drives, but only against
 **guides**, known and stable surfaces of the plan (walls, fixed furniture with a flat face). Everything
-else the sensor sees (chairs, table legs, bins, people) is ignored. The robot does this while it drives
-(firmware v0.7, `../src/guide_fix.h`).
+else the sensor sees (chairs, table legs, bins, people) is ignored. How the robot does this, and when it
+corrects and when not, is described in `../README.md`, "Guide walls" (code: `../src/guide_fix.h`). This
+section is about the tools.
 
 **Everything is done in the navigation editor** (see "Navigation editor" below, and the step-by-step guide
 in `../README.md`, "Marking the guide walls"): it suggests the guides from the plan, shows them on the map,
@@ -105,12 +106,13 @@ python3 guide_replay.py --range 3.5 recordings/tof_20261207_101500.jsonl
 An existing `guides.json` is never overwritten by `--suggest` (it writes `guides_suggested.json`), unless
 `--overwrite` is given (this forgets the choices; the editor's *Reset…* does the same, with undo).
 
-**What the replay does** (each third of a second): the wall-height points of the last 0.6 m of driving
-(10 to 60 cm above the floor, up to `--range`, default 2.5 m) are searched for straight lines (RANSAC,
-at least 0.4 m, no gap over 25 cm). Each line is matched to a guide that is parallel, seen from the room
-side, and near where the guide should be; lines with no guide or with two possible guides are dropped.
-The matched lines give a small correction of x, y and heading. The heading is corrected only from lines of at least 0.8 m, seen while the robot turned less than 5°, and once per 0.6 m of driving; other lines correct only the distance to their guide (`HEADING_*`, `TURN_MAX_DEG`; firmware v0.8.6). The counters `heading_short`, `heading_turning` and `heading_seen` in `map/guide_report.json` say how often a line was kept from turning the pose. The distance allowed between line and guide
-starts at 15 cm and grows while no guide is seen, because the odometry drifts meanwhile.
+**What the replay does:** it drives each recording again from its uncorrected odometry and corrects the pose
+with the guides exactly as the robot's forward sensor would (same algorithm, same constants; see `../README.md`,
+"Guide walls"). The frames of the side sensors are not replayed yet. `map/guide_report.json` counts per
+recording, besides lines found and matched: `heading_short`, `heading_turning`, `heading_seen` (lines kept
+from turning the pose, and why), `small_m` / `small_deg` (corrections too small to be sure: the guide
+confirmed the pose) and `implausible_m` / `implausible_deg` (dropped as far larger than the drift since the
+last correction).
 
 **Output.** In the editor (*Test with recordings*): the measured way (grey dashed), the corrected way
 (black) and the matched points (cyan) on the map, and per recording how often the position was corrected,
@@ -120,12 +122,10 @@ are drawn). `guide_replay.py` prints more counters (lines found and matched, amb
 and writes `map/guide_replay.png` (recorded track grey, corrected green, matched points magenta) and
 `map/guide_report.json`.
 
-**What the simulation shows** (`python3 guide_replay_test.py`: drives of 50 to 60 m through the plan with
-chair legs, bins and a moved sideboard, odometry drifting about 1.5 m):
-
-- The mean position error drops from 0.78 m to 0.10 m in this test. Over 12 other random drives it drops from 0.58 m to 0.12 m, and to 0.17 m if only walls from 1 m are used: short sections shorten the longest stretch without a guide from about 17 m to 10 m.
-- Up to 1.5 m after a match the error across the way is about 4 cm, along the way about 6 cm. A side wall cannot tell how far the robot has driven; only crossing surfaces (corners, door jambs, a wall ahead) can.
-- The sensor looks forward with a 45° field of view, so a wall 1 m to the side only comes into view about 2.4 m ahead, at a flat angle. Along many paths through open rooms no guide is in view for 15 m and more; there the odometry alone carries the pose.
+**What the simulation shows:** `python3 guide_replay_test.py` drives simulated rounds through the plan with
+chair legs, bins and a moved sideboard and drifting odometry, and checks the correction against the true
+path; the results are in `../README.md`, "Guide walls". It also checks the pieces: line search among
+clutter, matching, doors, corridors that do not fit the plan, and the suggestion of guides.
 
 Whether the real sensor delivers clean enough lines at 2 to 3.5 m and at flat angles is what the real
 recordings must show: record a few drives along corridors and walls, press *Test with recordings* in the

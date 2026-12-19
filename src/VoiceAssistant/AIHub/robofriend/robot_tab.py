@@ -94,6 +94,21 @@ ERROR_TEXT = {
 LOW_MEMORY_BLOCK = 44 * 1024     # a map upload needs up to 32 KB in one piece, and 10 KB more to check it
 
 
+
+def guide_certainty_text(g):
+    """The part of the "guide" answer from firmware 0.9.1: skipped corrections, side sensors, pose uncertainty."""
+    sk, sd = g.get("skipped"), g.get("side")
+    if not isinstance(sk, dict):
+        return ""
+    t = (f"; not corrected: {sk.get('small_mm', 0)} + {sk.get('small_deg', 0)} too small to be sure (position, heading), "
+         f"{sk.get('implausible_mm', 0)} + {sk.get('implausible_deg', 0)} implausible; "
+         f"pose uncertain by {g.get('sigma_mm', 0):.0f} mm, {g.get('sigma_deg', 0):.2f} deg")
+    if isinstance(sd, dict) and sd.get("frames"):
+        t += (f"; side sensors: {sd.get('fixes', 0)} corrections ({sd.get('heading', 0)} of the heading) from "
+              f"{sd.get('lines', 0)} wall lines, {sd.get('disagree', 0)} times their angle disagreed with the "
+              f"distance trend (check yawcal)")
+    return t
+
 def memory_text(mem):
     """Status "mem" {free, blk, min} (bytes) -> line for the device information, or None if not reported."""
 
@@ -255,7 +270,7 @@ def describe_event(data):
         return (f"Guide walls: {g.get('surfaces')} on the map, correction {'on' if g.get('on') else 'OFF'}; "
                 f"{g.get('fixes', 0)} corrections in {g.get('updates', 0)} checks, {g.get('lines', 0)} straight walls seen, "
                 f"{g.get('no_surface', 0)} of them not on the map; last correction {g.get('blind_mm', 0) / 1000:.1f} m ago; "
-                f"longest check {g.get('max_us', 0) / 1000:.1f} ms"), "event"
+                f"longest check {g.get('max_us', 0) / 1000:.1f} ms" + guide_certainty_text(g)), "event"
     if "link" in data:
         return None                                  # shown in the status bar
     if "state" in data and "x" in data:

@@ -1340,14 +1340,14 @@ static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw = null
 // Stored in /side.bin: per side sensor the plane of its last good floor fit (normal in the sensor frame, height,
 // turn of the board) and its calibrated yaw, with the pitch and roll it was calibrated at
 struct SideRef {
-  float   n[3], h0, yawDeg, calPitchDeg, calRollDeg;
+  float   n[3], h0, yawDeg, calPitchDeg, calRollDeg, yawSigDeg;   // yawSigDeg: uncertainty of the calibrated yaw
   uint8_t row0Top, transposed, fitted, yawCal;
 };
 struct SideStore {
   uint32_t magic;
   SideRef  s[SIDE_N];
 };
-#define SIDE_MAGIC 0x53494431
+#define SIDE_MAGIC 0x53494432
 static SideStore sideStore;
 
 // In use (main loop only): floor model (fit or reference), position on the robot, yaw
@@ -1599,7 +1599,10 @@ static void sideRetryTick() {
 // The wall in one frame of side sensor k, in its horizontal frame: distance rho from the sensor and the
 // direction gam of the wall's normal (from the sensor towards the wall; 0 = straight along the sensor's view).
 // Only points in the wall band; a line through at least SWALL_MIN_PTS of them. False if there is none.
-static bool sideWallLine(int k, const uint16_t* d, const uint8_t* st, float& rho, float& gam, int& npts, float& rmsOut) {
+// Also: the middle of the line (ma, mb), its direction (da, db) and length, in the same frame.
+struct SideLine { float rho, gam, ma, mb, da, db, len, rms; int n; };
+static bool sideWallLine(int k, const uint16_t* d, const uint8_t* st, SideLine& L) {
+  float& rmsOut = L.rms;
   float pa[64], pb[64];
   int n = 0;
   for (int i = 0; i < 64; i++) {
@@ -1650,9 +1653,13 @@ static bool sideWallLine(int k, const uint16_t* d, const uint8_t* st, float& rho
   }
   rmsOut = cnt ? sqrtf(ss / cnt) : 999.0f;
   if (cnt < SWALL_MIN_PTS || tmax - tmin < SWALL_MIN_SPAN_MM || rmsOut > SWALL_RMS_MAX_MM) return false;
-  rho = na * ca + nb * cb;
-  gam = atan2f(nb, na);
-  npts = cnt;
+  L.rho = na * ca + nb * cb;
+  L.gam = atan2f(nb, na);
+  L.n = cnt;
+  L.da = da; L.db = db;
+  L.ma = ca + da * 0.5f * (tmin + tmax);
+  L.mb = cb + db * 0.5f * (tmin + tmax);
+  L.len = tmax - tmin;
   return true;
 }
 
@@ -1700,11 +1707,10 @@ static bool yawCalAdd(int k, const uint16_t* d, const uint8_t* st, float rx, flo
     c.driven += step;
   }
   c.lastX = px; c.lastY = py;
-  float rho, gam, rms;
-  int np;
-  if (!sideWallLine(k, d, st, rho, gam, np, rms)) { c.noLine++; return false; }
+  SideLine L;
+  if (!sideWallLine(k, d, st, L)) { c.noLine++; return false; }
   if (c.n >= YAWCAL_MAX_N) return false;
-  c.s[c.n++] = {px, py, (float)(th + sideM[k].yawDeg * DEG_TO_RAD), rho, gam};
+  c.s[c.n++] = {px, py, (float)(th + sideM[k].yawDeg * DEG_TO_RAD), L.rho, L.gam};
   return true;
 }
 
@@ -1797,6 +1803,7 @@ static void yawCalFinish(int k) {
     SideRef& w = sideStore.s[k];
     sideM[k].yawDeg = old - r.deltaDeg;
     w.yawDeg = sideM[k].yawDeg;
+    w.yawSigDeg = fmaxf(r.sigmaDeg, 0.15f);       // never better than the straightness of a real wall
     w.yawCal = 1;
     w.calPitchDeg = floorPitchDeg(sideM[k].fm);
     w.calRollDeg = floorRollDeg(sideM[k].fm);
@@ -1872,6 +1879,7 @@ static void yawCalCommand(const char* arg) {
       if (v < -180.0f || v > 180.0f) { emit("{\"error\":\"bad_value\"}"); continue; }
       SideRef& w = sideStore.s[i];
       sideM[i].yawDeg = w.yawDeg = v;
+      w.yawSigDeg = 0.5f;                          // by hand: not as sure
       w.yawCal = 1;
       w.calPitchDeg = floorPitchDeg(sideM[i].fm);
       w.calRollDeg = floorRollDeg(sideM[i].fm);
@@ -2274,6 +2282,57 @@ static void guideTick() {
   if (r.blindMm >= GUIDE_FOUND_MM)
     emit("{\"event\":\"guide_found\",\"after_mm\":%.0f,\"dx\":%.0f,\"dy\":%.0f,\"dth_deg\":%.1f,\"walls\":%d}",
          r.blindMm, r.dx, r.dy, r.dth * RAD_TO_DEG, r.matched);
+}
+
+// The wall line of side sensor k in the robot frame (for gfSideFrame)
+static void sideSegRobot(int k, const SideLine& L, GfSeg& g) {
+  float w = sideM[k].yawDeg * DEG_TO_RAD, c = cosf(w), s = sinf(w);
+  g.px = sideM[k].x + c * L.ma - s * L.mb;
+  g.py = sideM[k].y + s * L.ma + c * L.mb;
+  g.ux = c * L.da - s * L.db;
+  g.uy = s * L.da + c * L.db;
+  g.len = L.len;
+}
+
+// New frames of the side sensors while the robot drives: their wall lines correct the pose (gfSideFrame).
+// A sensor takes part once its floor was fitted (now or before: its reference); it turns the pose only once
+// its yaw was calibrated (yawcal).
+static uint32_t gfSideSeen[SIDE_N] = {0, 0};
+static void sideGuideTick() {
+  if (!gf) return;
+  bool driving = state == ST_FOLLOW || state == ST_ALIGN || state == ST_OVERRIDE || state == ST_MANUAL;
+  for (int k = 0; k < SIDE_N; k++) {
+    if (!sideOn[k]) continue;
+    uint16_t d[64]; uint8_t st[64];
+    float yawF;
+    uint32_t seq = tofSnapshot(1 + k, d, st, &yawF);
+    if (seq == gfSideSeen[k]) continue;
+    gfSideSeen[k] = seq;
+    if (!driving || !cfg.guideOn || !navLoaded || navSurfaces(nav) == 0 || poseUnsure == 2) continue;
+    if (!sideM[k].fm.fitted && !sideStore.s[k].fitted) continue;
+    SideLine L;
+    GfSeg seg;
+    bool have = sideWallLine(k, d, st, L);
+    if (have) sideSegRobot(k, L, seg);
+    float thF = P.yawSign * (yawF - yawRef);            // heading at the time of the frame
+    uint32_t t0 = micros();
+    GfResult r = gfSideFrame(*gf, nav, k, pose.x, pose.y, thF, have ? &seg : nullptr,
+                             sideStore.s[k].yawCal ? sideStore.s[k].yawSigDeg : -1.0f);
+    uint32_t us = micros() - t0;
+    if (us > gfMaxUs) gfMaxUs = us;
+    if (!r.applied) continue;
+    setPose(pose.x + r.dx, pose.y + r.dy, pose.th + r.dth);
+    hitVer++;
+    float step = hyp(r.dx, r.dy);
+    gfSumMm += step;
+    if (step > GUIDE_STEP_MM)
+      emit("{\"event\":\"guide_step\",\"sensor\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"dx\":%.0f,\"dy\":%.0f,\"dth_deg\":%.1f,"
+           "\"blind_mm\":%.0f,\"walls\":[[%d,%.0f]]}", SIDE_NAME[k], pose.x, pose.y, r.dx, r.dy, r.dth * RAD_TO_DEG,
+           r.blindMm, r.guide[0], r.off[0]);
+    if (r.blindMm >= GUIDE_FOUND_MM)
+      emit("{\"event\":\"guide_found\",\"sensor\":\"%s\",\"after_mm\":%.0f,\"dx\":%.0f,\"dy\":%.0f,\"dth_deg\":%.1f,\"walls\":1}",
+           SIDE_NAME[k], r.blindMm, r.dx, r.dy, r.dth * RAD_TO_DEG);
+  }
 }
 
 // The pose was set by hand (at, teach): the wall points seen so far belong to the old pose
@@ -3227,11 +3286,18 @@ static void printGuide() {
   const GfStats z = {};
   const GfStats& t = gf ? gf->st : z;
   emit("{\"guide\":{\"on\":%d,\"surfaces\":%d,\"doors\":%d,\"frames\":%lu,\"updates\":%lu,\"fixes\":%lu,\"lines\":%lu,"
-       "\"matched\":%lu,\"no_line\":%lu,\"no_surface\":%lu,\"ambiguous\":%lu,\"bad_fit\":%lu,\"blind_mm\":%.0f,\"max_us\":%lu}}",
+       "\"matched\":%lu,\"no_line\":%lu,\"no_surface\":%lu,\"ambiguous\":%lu,\"bad_fit\":%lu,\"blind_mm\":%.0f,\"max_us\":%lu,"
+       "\"side\":{\"frames\":%lu,\"lines\":%lu,\"matched\":%lu,\"fixes\":%lu,\"heading\":%lu,\"mixed\":%lu,\"spread\":%lu,"
+       "\"no_trend\":%lu,\"disagree\":%lu},\"skipped\":{\"small_mm\":%lu,\"small_deg\":%lu,\"implausible_mm\":%lu,"
+       "\"implausible_deg\":%lu},\"sigma_mm\":%.0f,\"sigma_deg\":%.2f}}",
        cfg.guideOn ? 1 : 0, navLoaded ? nav.nGuides : 0, navLoaded ? nav.nDoors : 0, (unsigned long)t.frames, (unsigned long)t.updates,
        (unsigned long)t.applied, (unsigned long)t.lines, (unsigned long)t.matched, (unsigned long)t.noLine,
        (unsigned long)t.noGuide, (unsigned long)t.ambiguous, (unsigned long)t.badFit, gf ? gfBlind(*gf) : 0.0f,
-       (unsigned long)gfMaxUs);
+       (unsigned long)gfMaxUs, (unsigned long)t.sideFrames, (unsigned long)t.sideLines, (unsigned long)t.sideMatched,
+       (unsigned long)t.sideApplied, (unsigned long)t.sideHeading, (unsigned long)t.sideMixed, (unsigned long)t.sideSpread,
+       (unsigned long)t.sideNoTrend, (unsigned long)t.sideDisagree, (unsigned long)t.smallMm, (unsigned long)t.smallDeg,
+       (unsigned long)t.implMm, (unsigned long)t.implDeg,
+       gf ? sqrtf(fmaxf(gf->P[0][0], gf->P[1][1])) : 0.0f, gf ? gf->sigTh * RAD_TO_DEG : 0.0f);
 }
 
 static void startTeach(bool merge) {
@@ -4488,6 +4554,7 @@ void loop() {
   if (controlStep()) {
     runState();
     guideTick();
+    sideGuideTick();
     floorRetryTick();
     static uint32_t lastStatus = 0;
     if (state != ST_IDLE && state != ST_CAL && millis() - lastStatus > 1000) {
