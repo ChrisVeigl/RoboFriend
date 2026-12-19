@@ -250,6 +250,9 @@ def describe_event(data):
     if event == "guide_step":
         return None                                  # only for the robot log (robot_log.py)
     if event == "relocalized_manually":
+        if not mark:
+            note = " - too far from the paths to drive by the map; drive it onto a path first" if data.get("note") else ""
+            return f"Position set by hand ({data.get('th_deg', 0):.0f} deg){note}", "warn" if note else "event"
         return f"The robot now stands on {mark}", "event"
     if event == "tofrec":
         return ("Sensor recording on" if data.get("on") else "Sensor recording off"), "event"
@@ -349,6 +352,7 @@ class RobotTab:
         self._pan = None
         self._press = None
         self._node_items = {}                # canvas item -> location
+        self._placing = None                 # placing the robot on the map, see place_start
 
         self.tab = ttk.Frame(notebook)
         notebook.add(self.tab, text="Robot")
@@ -433,7 +437,8 @@ class RobotTab:
         c.bind("<Button-5>", lambda e: self.zoom_at(e.x, e.y, 1 / 1.2))
         c.bind("<KeyPress>", self._on_key)
         c.bind("<KeyRelease>", self._on_key_release)
-        c.bind("<Escape>", lambda e: self.stop())
+        c.bind("<Motion>", self._place_motion)
+        c.bind("<Escape>", lambda e: self._place_cancel() if self._placing else self.stop())
 
     def _build_drive_page(self):
 
@@ -503,11 +508,15 @@ class RobotTab:
         self.at_box.grid(row=0, column=0, sticky="ew")
         ttk.Button(f, text="Set...", width=6, command=lambda: self.ask_at(self.at_var.get())).grid(
             row=0, column=1, padx=(4, 0))
-        ttk.Label(f, text="Use this after you carried the robot, or when its position on the map is wrong.",
-                  foreground="#777", wraplength=self.wrap, justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
+        self.place_button = ttk.Button(f, text="Place it on the map", command=self.place_start)
+        self.place_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Label(f, text="Use this after you carried the robot, or when its position on the map is wrong. "
+                          "On the map: click where it stands, then click the way it faces (Esc cancels). "
+                          "Only while the robot stands still.",
+                  foreground="#777", wraplength=self.wrap, justify="left").grid(row=3, column=0, columnspan=2, sticky="w")
         # after a reset on the way: the robot restored its position, but waits until somebody has checked it
         self.confirm_button = ttk.Button(f, text="Position on the map is right", command=self.confirm_position)
-        self.confirm_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.confirm_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.confirm_button.grid_remove()
 
         # ---- map on the robot ----
@@ -853,6 +862,8 @@ class RobotTab:
             c.create_line(x, y, x + 1.9 * r * math.cos(t), y - 1.9 * r * math.sin(t), fill=color, width=4,
                           arrow="last", arrowshape=(11, 13, 5), tags="dyn")
 
+        self._place_draw()
+
     # ============================================================
     # Sensor recording
     # ============================================================
@@ -968,16 +979,24 @@ class RobotTab:
 
     def _on_press(self, event):
         self.canvas.focus_set()
+        if self._placing is not None:
+            self._place_click(event)
+            return
         self._press = (event.x, event.y)
         self._pan_start(event)
 
     def _on_drag(self, event):
+        if self._placing is not None:
+            self._place_motion(event)
+            return
         if self._press and math.hypot(event.x - self._press[0], event.y - self._press[1]) > 4:
             self._press = None                               # a drag moves the map
         if self._press is None:
             self._pan_move(event)
 
     def _on_release(self, event):
+        if self._placing is not None:
+            return
         self._pan = None
         if self._press is None:
             self.redraw()                                    # sharp picture after moving the map
@@ -993,15 +1012,27 @@ class RobotTab:
             self.go(node["name"])
 
     def _on_right(self, event):
+        if self._placing is not None:
+            self._place_cancel()
+            return
         node = self._node_at(event.x, event.y)
         if node:
             self._node_menu(event, node)
+            return
+        menu = tk.Menu(self.canvas, tearoff=0)
+        menu.add_command(label="The robot stands here...", command=lambda: self.place_start((event.x, event.y)))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def _node_menu(self, event, node):
 
         menu = tk.Menu(self.canvas, tearoff=0)
         menu.add_command(label=f"Go to {node['name']}", command=lambda: self.go(node["name"]))
         menu.add_command(label="The robot stands here...", command=lambda: self.ask_at(node["name"]))
+        menu.add_command(label="The robot stands here, facing (click on the map)...", command=lambda: self.place_start(
+            self.w2s(*self.map.to_map(node["x"], node["y"]))))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1158,6 +1189,101 @@ class RobotTab:
         def work():
             ok, err = link.command("confirm", wait=2.0)
             return None if ok else (f"The robot did not take the command ({err}).", "error")
+
+        self._background(work)
+
+    # ---- placing the robot anywhere on the map: click the spot, then the way it faces ----
+
+    def place_start(self, at_px=None):
+        """at_px: the spot already chosen (canvas pixels); otherwise the next click chooses it."""
+
+        if not self._need_robot() or not hasattr(self, "scale"):
+            return
+        if self.link.state != "IDLE":
+            self.log_add("Stop the robot first: it can only be placed while it stands still.", "error")
+            return
+        self._placing = {"at": None, "aim": None, "node": None}
+        self.canvas.configure(cursor="crosshair")
+        self.canvas.focus_set()
+        if at_px is not None:
+            self._place_spot(*at_px)
+        else:
+            self.log_add("Click on the map where the robot stands (Esc or right click: cancel).", "own")
+
+    def _place_spot(self, px, py):
+        node = self._node_at(px, py)                     # on a location: exactly there
+        spot = self.map.to_map(node["x"], node["y"]) if node is not None else self.s2w(px, py)
+        self._placing.update(at=spot, node=node, aim=None)
+        self.log_add("Now click the way it faces" + (f" (on {node['name']})" if node else "") + ".", "own")
+        self._place_draw()
+
+    def _place_click(self, event):
+        if self._placing["at"] is None:
+            self._place_spot(event.x, event.y)
+            return
+        x0, y0 = self._placing["at"]
+        x1, y1 = self.s2w(event.x, event.y)
+        if math.hypot(x1 - x0, y1 - y0) * self.scale < 15:      # too close to tell a direction
+            return
+        self._place_send(math.degrees(math.atan2(y1 - y0, x1 - x0)))
+
+    def _place_motion(self, event):
+        if self._placing is not None and self._placing["at"] is not None:
+            self._placing["aim"] = self.s2w(event.x, event.y)
+            self._place_draw()
+
+    def _place_end(self):
+        self._placing = None
+        self.canvas.configure(cursor="")
+        self.canvas.delete("place")
+
+    def _place_cancel(self):
+        if self._placing is not None:
+            self._place_end()
+            self.log_add("Placing cancelled.", "own")
+
+    def _place_draw(self):
+
+        c = self.canvas
+        c.delete("place")
+        p = self._placing
+        if p is None or p["at"] is None or not hasattr(self, "scale"):
+            return
+        x, y = self.w2s(*p["at"])
+        r = max(8.0, 0.15 * self.scale)
+        c.create_oval(x - r, y - r, x + r, y + r, outline=COLORS["robot"], width=3, dash=(4, 3), tags="place")
+        if p["aim"] is not None:
+            ax, ay = self.w2s(*p["aim"])
+            if math.hypot(ax - x, ay - y) >= 15:
+                c.create_line(x, y, ax, ay, fill=COLORS["robot"], width=3, dash=(6, 4), arrow="last",
+                              arrowshape=(11, 13, 5), tags="place")
+
+    def _place_send(self, heading_map):
+
+        p = self._placing
+        self._place_end()
+        if not self._need_robot():
+            return
+        if self.link.state != "IDLE":
+            self.log_add("Stop the robot first: it can only be placed while it stands still.", "error")
+            return
+        heading = self.map.heading_to_home(heading_map)
+        node = p["node"]
+        link = self.link
+        if node is not None:
+            self.log_add(f"The robot stands on {node['name']}, facing {heading_map % 360:.0f} deg on the map", "own")
+
+            def work():
+                ok, err = link.at(node["name"], heading)
+                return None if ok else (f"The robot did not take the command ({err}).", "error")
+        else:
+            x, y = self.map.to_home(*p["at"])
+            self.log_add(f"The robot stands at {p['at'][0]:.2f}, {p['at'][1]:.2f} m, facing "
+                         f"{heading_map % 360:.0f} deg on the map", "own")
+
+            def work():
+                ok, err = link.place(x, y, heading)
+                return None if ok else (f"The robot did not take the command ({err}).", "error")
 
         self._background(work)
 

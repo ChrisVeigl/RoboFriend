@@ -454,6 +454,16 @@ int main(int argc, char** argv) {
     // far from every path
     setPose(5000, 5000, 0); navAtFromPose(); cmd("goto home");
     check(state == ST_IDLE && navAt < 0 && has(lastEvent(), "not_near_a_path"), "far from all paths the robot refuses to drive");
+    cmd("place 2500 -400 135");
+    check(hyp(pose.x - 2500, pose.y + 400) < 0.01f && fabsf(pose.th * RAD_TO_DEG - 135) < 0.01f && poseUnsure == 0 &&
+          has(lastEvent(), "relocalized_manually") && has(lastEvent(), "\"to_path_mm\""),
+          "place <x> <y> <deg> sets the pose anywhere");
+    cmd("place 1000 0 -90");
+    check(navAt == 1 && fabsf(pose.th * RAD_TO_DEG + 90) < 0.01f, "place on a location: the robot knows it stands there");
+    cmd("place 9000 9000 0");
+    check(has(lastEvent(), "too far from the paths"), "place far from all paths: told that it cannot drive by the map");
+    cmd("place 1 2");
+    check(hyp(pose.x - 9000, pose.y - 9000) < 0.01f && has(lastEvent(), "bad_args"), "place without a heading is refused");
     cmd("at Living room @90");
     check(hyp(pose.x - 1000, pose.y) < 0.01f && fabsf(pose.th * RAD_TO_DEG - 90) < 0.01f && navAt == 1 && has(lastEvent(), "\"heading\":\"given\""),
           "at <location> @<deg> sets position and heading");

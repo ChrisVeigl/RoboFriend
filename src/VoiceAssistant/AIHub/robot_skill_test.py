@@ -11,6 +11,7 @@ as ready-made actions. The map exported by the navigation editor
 (../PathFollower/floorplan/nav) must exist.
 """
 
+import math
 import os
 import shutil
 import sys
@@ -251,10 +252,12 @@ def main():
     def spoken():
         return [d["text"] for k, d in said if k == "robot"]
 
-    def act(command, location=None, lang="en"):
+    def act(command, location=None, lang="en", facing=None):
         action = {"type": "skill", "target": "robot", "command": command}
         if location:
             action["location"] = location
+        if facing:
+            action["facing"] = facing
         return assistant._run_actions([action], None, False, lang, None)
 
     names = skill.locations()
@@ -267,7 +270,7 @@ def main():
     check("YOUR BODY:" in prompt and all(n in prompt for n in names), "the prompt lists the places of the map")
     check(not any(n.lower().startswith("wp") and n[2:].isdigit() for n in names),
           "plain junctions (wp1, wp2, ...) are not offered as places")
-    check(schema["target"]["enum"] == ["robot"] and set(schema["command"]["enum"]) == {"go_to", "go_home", "stop", "status"}
+    check(schema["target"]["enum"] == ["robot"] and set(schema["command"]["enum"]) == {"go_to", "go_home", "stop", "status", "set_position"}
           and schema["location"]["enum"] == names and "skill" in schema["type"]["enum"],
           "the answer format allows the robot commands and exactly these places")
     order = list(schema)
@@ -323,6 +326,21 @@ def main():
 
     results = act("go_to", place)
     check(results and "already at" in results[0], "asked to go where it stands, the model is told so")
+
+    # ---- somebody carried the robot and says where it is ----
+    node, other = skill.map.node(far), skill.map.node(place)
+    results = act("set_position", far, facing=place)
+    want = math.degrees(math.atan2(other["y"] - node["y"], other["x"] - node["x"]))
+    check(results and "stand at" in results[0] and wait_for(lambda: link.location == far)
+          and abs((link.status.get("th", 0) - want + 180) % 360 - 180) < 1,
+          f"set_position puts the robot on the place, facing the other one: {results}")
+    results = act("set_position", "garage")
+    check(results and "no place called 'garage'" in results[0], "set_position on an unknown place is refused")
+    results = act("set_position", far, facing="garage")
+    check(results and "to face" in results[0], "... and an unknown place to face")
+    check(schema["facing"]["enum"] == names, "the answer format offers the places to face")
+    act("set_position", place)
+    wait_for(lambda: link.location == place)
 
     # ---- a new goal while driving, stop ----
     said.clear()

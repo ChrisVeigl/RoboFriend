@@ -130,6 +130,7 @@ class Brain:
             action["properties"]["value"] = {"type": "number"}
         if robot:
             action["properties"]["location"] = {"type": "string", "enum": robot.locations()}
+            action["properties"]["facing"] = {"type": "string", "enum": robot.locations()}
 
         # Property order matters: the rating first (the reply can already
         # follow the new mood), the reply last (can refer to the actions).

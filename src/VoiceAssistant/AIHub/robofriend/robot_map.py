@@ -213,6 +213,18 @@ class RobotMap:
 
         return (mx + c * x_mm - s * y_mm) / 1000.0, (my + s * x_mm + c * y_mm) / 1000.0
 
+    def to_home(self, x_m, y_m):
+        """Map frame (m) -> homebase frame (mm): the inverse of to_map."""
+
+        if not self.has_frame:
+            return x_m * 1000.0, y_m * 1000.0
+
+        mx, my, th = self.nav["mappose"]
+        c, s = math.cos(math.radians(th)), math.sin(math.radians(th))
+        dx, dy = x_m * 1000.0 - mx, y_m * 1000.0 - my
+
+        return c * dx + s * dy, -s * dx + c * dy
+
     def heading_to_map(self, th_deg):
         """Heading in the homebase frame -> heading in the map frame (degrees)."""
 

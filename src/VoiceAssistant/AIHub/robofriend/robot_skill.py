@@ -5,6 +5,9 @@ Robot skill: the assistant drives its PathFollower base by voice.
     "come back home"        -> ... "command": "go_home"
     "stop!"                 -> ... "command": "stop"
     "where are you?"        -> ... "command": "status"   (the answer goes back to the model)
+    "you are in the hall, facing the kitchen"
+                            -> ... "command": "set_position", "location": "hall", "facing": "kitchen"
+                               (after somebody carried the robot; only while it stands)
 
 Unlike the REST skills in skills.yaml this one is built in: the locations
 come from the map exported by the navigation editor (robot_map.RobotMap),
@@ -33,7 +36,7 @@ from .robot_map import RobotMap
 from .skills import SkillResult
 
 TARGET = "robot"
-COMMANDS = ("go_to", "go_home", "stop", "status")
+COMMANDS = ("go_to", "go_home", "stop", "status", "set_position")
 
 # What the model is told when the robot refuses (the robot's own error names).
 ERRORS = {
@@ -122,6 +125,12 @@ class RobotSkill:
             "- stop: stop driving at once",
             "- status: find out where you are and what your driving base is doing; "
             "you get the result and can then answer",
+            '- set_position with "location" and optionally "facing" (another place from the list): somebody '
+            "tells you where you stand now, e.g. after carrying you there; \"facing\" is the place you look "
+            'towards. Example for "you are in the hall, looking at the kitchen": {"type": "skill", "target": '
+            '"robot", "command": "set_position", "location": "' + names[0] + '", "facing": "'
+            + (names[1] if len(names) > 1 else names[0]) + '"}. Only when they say where you are, '
+            "not when they ask you to go somewhere. Works only while you stand still.",
             "Use the location name exactly as listed; pick the one that fits what the user said "
             "(also in another language). If no place fits, say so and send no action.",
             "You only start the drive; you will say by yourself when you have arrived. "
@@ -132,7 +141,7 @@ class RobotSkill:
             ok = "allowed" if mood in self.moods else "NOT allowed right now"
             lines.append(f"Driving somewhere is only possible when your mood is {' or '.join(self.moods)} "
                          f"({ok}). Otherwise refuse and do not send go_to or go_home. "
-                         "stop and status always work.")
+                         "stop, status and set_position always work.")
 
         return "\n".join(lines)
 
@@ -140,7 +149,7 @@ class RobotSkill:
     # Execution
     # --------------------------------------------------------
 
-    def execute(self, command, location=None, mood=None, lang="en", reply_to=None):
+    def execute(self, command, location=None, mood=None, lang="en", reply_to=None, facing=None):
         """Carry out one action of the model. Returns a skills.SkillResult."""
 
         def result(ok, detail, report=True):
@@ -157,6 +166,9 @@ class RobotSkill:
 
         if command == "status":
             return result(True, self.describe())
+
+        if command == "set_position":
+            return self._set_position(location, facing, result)
 
         if command == "go_home":
             location = "home"
@@ -221,6 +233,52 @@ class RobotSkill:
             return result(True, f"driving to {name}", False)
 
         return result(False, "not done: the driving base did not start")
+
+    def _set_position(self, location, facing, result):
+        """Somebody says where the robot stands (after carrying it): `at <location> [@heading]`."""
+
+        link = self.link
+        if not link.responding:
+            return result(False, "not done: your driving base is not connected")
+        known = ", ".join(self.locations())
+        node = self.map.node(location) if location else None
+        if node is None:
+            return result(False, (f"not done: there is no place called '{location}'. " if location else
+                                  "not done: the set_position action had no \"location\". ") + f"Known places: {known}")
+        if link.state != "IDLE":
+            return result(False, "not done: you are moving; you can only be told where you are while you stand still "
+                                 "(say stop first)")
+
+        heading = None
+        if facing:
+            other = self.map.node(facing)
+            if other is None:
+                return result(False, f"not done: there is no place called '{facing}' to face. Known places: {known}")
+            dx, dy = other["x"] - node["x"], other["y"] - node["y"]
+            if math.hypot(dx, dy) < 300:
+                return result(False, f"not done: {other['name']} is where you stand, it gives no direction")
+            heading = math.degrees(math.atan2(dy, dx))
+
+        self.drive = None
+        seq = link.last_event_seq()
+        ok, err = link.at(node["name"], heading)
+        if not ok:
+            return result(False, f"not done: the driving base did not answer ({err})")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            for _, data, _ in link.events_after(seq):
+                if data is None:
+                    continue
+                if data.get("event") == "relocalized_manually":
+                    how = {"given": f"facing {facing}", "location": "facing the way set for this place in the map",
+                           "kept": "your heading is unchanged (if it is wrong, ask which place you face)"}.get(data.get("heading"), "")
+                    return result(True, f"you now know you stand at {node['name']}" + (f", {how}" if how else ""))
+                if "error" in data:
+                    err = str(data["error"])
+                    return result(False, "not done: " + ERRORS.get(err, err.replace("_", " ")))
+            time.sleep(0.05)
+
+        return result(False, "not done: the driving base did not confirm the position")
 
     def describe(self):
         """Where the robot is and what it does, as a sentence for the model."""

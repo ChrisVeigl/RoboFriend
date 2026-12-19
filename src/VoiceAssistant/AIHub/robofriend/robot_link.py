@@ -276,6 +276,11 @@ class RobotLink:
 
         return self.command(text, wait=wait)
 
+    def place(self, x_mm, y_mm, heading_deg, wait=2.0):
+        """Tell the robot it stands here (homebase frame), anywhere on the map. Only while it stands."""
+
+        return self.command(f"place {x_mm:.0f} {y_mm:.0f} {heading_deg:.1f}", wait=wait)
+
     def request(self, what):
         """Ask the robot to send its path, scan or settings again."""
 

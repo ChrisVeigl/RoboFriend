@@ -3197,6 +3197,7 @@ static void printHelp() {
   Serial.println(F("  goto <name|id>       drive to a location of the map (or, if the map does not know it, of the taught route)"));
   Serial.println(F("  resume               (override) rejoin the path and continue"));
   Serial.println(F("  at <name|id> [@deg]  tell the robot it is standing at that location (optional heading in degrees)"));
+  Serial.println(F("  place <x> <y> <deg>  tell the robot it is standing here (homebase frame, mm; heading in degrees)"));
   Serial.println(F("  confirm              the position restored after a reset is right (it takes no goal before)"));
   Serial.println(F("  list                 locations of the map and marks of the taught route"));
   Serial.println(F("  guide                pose correction against the guide surfaces: counters, distance since the last one"));
@@ -3509,6 +3510,32 @@ static void cmdAt(char* arg) {
   emit("{\"event\":\"relocalized_manually\",\"mark\":\"%s\",\"map\":0}", path.marks[m].name);
 }
 
+// place <x_mm> <y_mm> <deg>: the robot stands here (homebase frame, heading counter-clockwise, 0 = the way it
+// faces on the homebase). Anywhere, not only on a location: after the robot was carried. Only while it stands.
+static void cmdPlace(const char* arg) {
+  if (state != ST_IDLE) { emit("{\"error\":\"busy\",\"hint\":\"stop the robot first\"}"); return; }
+  float x, y, deg;
+  if (!arg || sscanf(arg, "%f %f %f", &x, &y, &deg) != 3 || !isfinite(x) || !isfinite(y) || !isfinite(deg) ||
+      fabsf(x) > 1e6f || fabsf(y) > 1e6f) {
+    emit("{\"error\":\"bad_args\",\"usage\":\"place <x_mm> <y_mm> <deg>\"}");
+    return;
+  }
+  setPose(x, y, deg * DEG_TO_RAD);
+  guideReset();                                   // the walls seen so far belong to the old place
+  poseUnsure = 0;
+  curIdxStale = true;
+  navAtFromPose();
+  float toPath = -1;                              // how far to the nearest path: `goto` needs NAV_SNAP_MM or less
+  if (navLoaded && nav.nEdges > 0) {
+    int ek, seg;
+    NavPt c;
+    toPath = navNearestOnPaths(nav, x, y, &ek, &seg, &c);
+  }
+  emit("{\"event\":\"relocalized_manually\",\"mark\":\"\",\"map\":%d,\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,"
+       "\"heading\":\"given\",\"to_path_mm\":%.0f%s}", navLoaded ? 1 : 0, x, y, wrapPi(pose.th) * RAD_TO_DEG, toPath,
+       toPath > NAV_SNAP_MM ? ",\"note\":\"too far from the paths to drive by the map: drive it onto a path first\"" : "");
+}
+
 // confirm: the position restored after a reset is right
 static void cmdConfirm() {
   if (poseUnsure == 2) { emit("{\"error\":\"position_unknown\",\"hint\":\"lost in a reset: at <name>\"}"); return; }
@@ -3606,6 +3633,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "goto"))    startGoto(arg);
   else if (!strcmp(line, "resume"))  { if (state == ST_OVERRIDE) resumeNavigation(); else emit("{\"error\":\"not_in_override\"}"); }
   else if (!strcmp(line, "at"))      cmdAt(arg);
+  else if (!strcmp(line, "place"))   cmdPlace(arg);
   else if (!strcmp(line, "confirm")) cmdConfirm();
   else if (!strcmp(line, "guide"))   printGuide();
   else if (!strcmp(line, "yawcal"))  yawCalCommand(arg);

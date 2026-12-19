@@ -420,6 +420,20 @@ class SimRobot:
                 self.emit(event="relocalized_manually", mark=n["name"], map=1,
                           th_deg=round(math.degrees(self.th), 1),
                           heading="given" if heading is not None else "location" if n["th"] is not None else "kept")
+        elif cmd == "place":
+            try:
+                x, y, deg = (float(v) for v in arg.split())
+            except ValueError:
+                self.emit(error="bad_args", usage="place <x_mm> <y_mm> <deg>")
+                return
+            if self.state != "IDLE":
+                self.emit(error="busy", hint="stop the robot first")
+            else:
+                self.x, self.y, self.th = x, y, math.radians(deg)
+                self.node_from_pose()
+                self.pose_unsure = 0
+                self.emit(event="relocalized_manually", mark="", map=1 if self.nav else 0, x=round(x), y=round(y),
+                          th_deg=round((deg + 180) % 360 - 180, 1), heading="given")
         elif cmd == "confirm":
             if self.pose_unsure == 2:
                 self.emit(error="position_unknown")

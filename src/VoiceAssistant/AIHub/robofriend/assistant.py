@@ -666,8 +666,9 @@ class Assistant:
                         continue
 
                     result = self.robot_skill.execute(action.get("command"), action.get("location"),
-                                                      mood=self.personality.mood, lang=lang, reply_to=reply_to)
-                    place = action.get("location") if result.command == "go_to" else None
+                                                      mood=self.personality.mood, lang=lang, reply_to=reply_to,
+                                                      facing=action.get("facing"))
+                    place = action.get("location") if result.command in ("go_to", "set_position") else None
                     self.emit("action", text=f"robot {result.command}" + (f" {place}" if place else "")
                                              + (": OK" if result.ok and not result.report else f": {result.detail}"))
                     if result.report:
