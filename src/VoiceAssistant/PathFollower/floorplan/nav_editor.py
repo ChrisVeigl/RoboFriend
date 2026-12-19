@@ -1773,6 +1773,9 @@ class Editor:
             lines.append(f'{s["file"]}: {s["driven_m"]} m driven')
             lines.append(f'   position corrected {s["applied"]} times ({100 * s["applied"] / upd:.0f} % of the checks), '
                          f'longest stretch without a guide wall {s["longest_without_match_m"]} m')
+            if s.get('side_frames'):
+                lines.append(f'   side sensors: {s["side_applied"]} of these corrections ({s["side_heading"]} of the heading) '
+                             f'from {s["side_lines"]} wall lines')
             fr, fc = s.get('fit_raw'), s.get('fit_corrected')
             if fr and fr.get('points') and fc and fc.get('points'):
                 lines.append(f'   sensor points on the guide walls: {fr["median_m"] * 100:.1f} cm off without, '

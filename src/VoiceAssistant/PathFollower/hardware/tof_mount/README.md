@@ -280,8 +280,7 @@ check the yaw calibration all the time.
    guide wall, that end point fixes the position along the wall. The guide walls already have their ends;
    door frames are in the map.
 2. **Frame time from INT** for the position too, not only the heading.
-3. **The side sensors in the replay** (`floorplan/guide_replay.py`), to check them on recordings.
-4. **A look to the side before turning:** the forward sensor keeps obstacles, drop-offs and walls ahead; the
+3. **A look to the side before turning:** the forward sensor keeps obstacles, drop-offs and walls ahead; the
    side sensors could check the space before the robot turns on the spot towards their side.
 
 ## Repeating the study

@@ -1,6 +1,6 @@
 // Host test of the ToF algorithms (floor fit, obstacle/cliff, pose correction against guide surfaces).
 // Build and run from the project folder:
-//   g++ -std=gnu++17 -O1 -I test_stubs -I src -x c++ algotest.cpp -o algotest && ./algotest
+//   g++ -std=gnu++17 -O1 -I test_stubs -I src -I .pio/libdeps/lolin32/ArduinoJson/src -x c++ algotest.cpp -o algotest && ./algotest
 #include "soc/gpio_struct.h"
 #include <Arduino.h>
 #include <Wire.h>

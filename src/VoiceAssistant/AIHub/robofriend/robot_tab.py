@@ -60,6 +60,7 @@ SETTING_LABELS = {
     "obstStop": ("Stop in front of obstacles", "mm", 10), "halfWidth": ("Half robot width", "mm", 5),
     "cliffOn": ("Stop at stairs and edges", "", 0), "cliffStop": ("Stop before an edge", "mm", 10),
     "guideOn": ("Correct the position at the guide walls while driving", "", 0),
+    "sideGuideOn": ("... also with the side sensors (needs the above)", "", 0),
     "snap": ("On arrival assume the exact location (maps without guide walls)", "", 0),
     "tofOffsetX": ("ToF distance sensor in front of the axle", "mm", 5),
     "col0Left": ("ToF distance sensor: left/right as checked on the Robofriend (off = mirrored)", "", 0),
@@ -107,6 +108,8 @@ def guide_certainty_text(g):
         t += (f"; side sensors: {sd.get('fixes', 0)} corrections ({sd.get('heading', 0)} of the heading) from "
               f"{sd.get('lines', 0)} wall lines, {sd.get('disagree', 0)} times their angle disagreed with the "
               f"distance trend (check yawcal)")
+    if isinstance(sd, dict) and sd.get("on") == 0:
+        t += "; side corrections switched off (Settings)"
     return t
 
 def memory_text(mem):

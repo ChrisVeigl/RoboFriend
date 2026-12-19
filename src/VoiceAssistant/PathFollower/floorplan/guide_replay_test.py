@@ -138,12 +138,18 @@ DRIFTS = [(0.99, 0.15, 1.015), (0.99, 0.15, 0.985), (1.01, -0.15, 1.015), (0.99,
           (1.0, 0.05, 1.005)]
 
 
-def simulate(world, mp, path_mm, file, seed=7, drift=DRIFTS[0]):
+SIDE_AT = (0.045, -0.200)          # the right side sensor in the robot frame (m), looking right
+
+
+def simulate(world, mp, path_mm, file, seed=7, drift=DRIFTS[0], side=False, side_yaw_deg=0.0):
     """
     Drive along the polyline (homebase frame, mm). Writes a recording with the drifting odometry pose
     and the sensor points of the true pose. Returns the true poses (map frame, m, rad) per frame.
+    side: a right side sensor as well (one frame after each forward frame); side_yaw_deg: it looks this much
+    further left than its mounting says (an error of its yaw calibration).
     """
     rng = np.random.default_rng(seed)
+    srng = np.random.default_rng(seed + 100)
     az = np.radians((3.5 - np.arange(8)) * 5.625)
     # true start: 3 cm beside and 1 cm behind the homebase, turned 1 degree
     tx, ty, tth = (-0.01, 0.03, math.radians(1.0)) if drift else (0.0, 0.0, 0.0)
@@ -192,6 +198,25 @@ def simulate(world, mp, path_mm, file, seed=7, drift=DRIFTS[0]):
                                   round(math.sin(az[col]) * dd), z])
             f.write(json.dumps(dict(t=k * 66, x=round(ox * 1000), y=round(oy * 1000), th=round(math.degrees(oth), 2),
                                     s='FOLLOW', f=1, z=zones), separators=(',', ':')) + '\n')
+            if side:
+                # 8 columns across 45 degrees about the sensor's axis (straight to the right); three rows on a
+                # wall: 0.15, 0.35 and 0.5 m high. Points in the robot frame as the mounting says.
+                c, sn = math.cos(TH), math.sin(TH)
+                gx, gy = X + c * SIDE_AT[0] - sn * SIDE_AT[1], Y + sn * SIDE_AT[0] + c * SIDE_AT[1]
+                true_az = -math.pi / 2 + az + math.radians(side_yaw_deg)
+                d = world.cast(gx, gy, TH, true_az, max_m=2.6)
+                zones = []
+                for col in range(8):
+                    if np.isnan(d[col]):
+                        continue
+                    for row, z in ((2, 150), (3, 350), (4, 500)):
+                        dd = (d[col] + srng.normal(0, 0.006)) * 1000
+                        b = -math.pi / 2 + az[col]                       # where the robot believes it looks
+                        zones.append([row * 8 + col, 5, round(SIDE_AT[0] * 1000 + math.cos(b) * dd),
+                                      round(SIDE_AT[1] * 1000 + math.sin(b) * dd), z])
+                f.write(json.dumps(dict(t=k * 66 + 30, x=round(ox * 1000), y=round(oy * 1000),
+                                        th=round(math.degrees(oth), 2), s='FOLLOW', f=0, k='right', z=zones),
+                                   separators=(',', ':')) + '\n')
     return np.array(truth)
 
 
@@ -385,6 +410,42 @@ def main():
     check(on['fit_corrected'] > 1.5 * on['fit_raw'],
           f'more points lie on the guides afterwards ({on["fit_raw"]:.0f} -> {on["fit_corrected"]:.0f} within 3 cm)')
 
+    # ---- the side sensor (firmware 0.9.1): the same drives with a right side sensor ----
+    side_runs, side_stats = [], []
+    for i, d in enumerate(DRIFTS):
+        f = os.path.join(tmp, f'side{i}.jsonl')
+        tr = simulate(world, mp, path, f, drift=d, side=True)
+        q = gr.replay(gr.read_frames(f, sides=True)[1], guides, mp)
+        b = errors(q['corr'], tr)
+        side_runs.append((b[0].mean(), b[0].max(), b[1][-1], b[3][q['blind'] < 1.5].mean()))
+        side_stats.append(q['stats'])
+    ms = np.mean(side_runs, axis=0)
+    st0 = side_stats[0]
+    print(f'      with a right side sensor, average of {len(side_runs)} drives: corrected mean {ms[0]:.3f} max {ms[1]:.3f} m '
+          f'(forward sensor alone {m[2]:.3f} / {m[3]:.3f}), heading at the end {ms[2]:.2f} deg, across {ms[3]:.3f} m; '
+          f'first drive: {st0["side_lines"]} side lines, {st0["side_matched"]} matched, {st0["side_applied"]} '
+          f'corrections ({st0["side_heading"]} of the heading), no trend {st0["side_no_trend"]}')
+    check(all(s_['side_frames'] > 1000 and s_['side_lines'] > 0.3 * s_['side_frames'] for s_ in side_stats),
+          'the side frames are replayed and give wall lines')
+    check(sum(s_['side_applied'] for s_ in side_stats) > 0 and sum(s_['side_heading'] for s_ in side_stats) > 0,
+          'the side sensor corrects the distance and the heading')
+    check(ms[0] <= 1.05 * m[2] and ms[1] <= 1.1 * m[3], 'with the side sensor the position is not worse')
+    check(ms[2] < 1.0, 'and the heading at the end within 1 degree')
+    # a side sensor whose yaw calibration is 1 degree off: the trend alone (not calibrated) does not mind it;
+    # told it is calibrated to 0.2 degrees, its line angles disagree with the trend and are left out
+    f = os.path.join(tmp, 'side_yaw.jsonl')
+    tr = simulate(world, mp, path, f, side=True, side_yaw_deg=1.0)
+    fr_s = gr.read_frames(f, sides=True)[1]
+    q0 = gr.replay(fr_s, guides, mp)
+    q1 = gr.replay(fr_s, guides, mp, yaw_sig_deg=0.2)
+    e0, e1 = errors(q0['corr'], tr), errors(q1['corr'], tr)
+    print(f'      side sensor 1 deg off: trend alone mean {e0[0].mean():.3f} m, heading {e0[1][-1]:.2f} deg; '
+          f'"calibrated": mean {e1[0].mean():.3f} m, heading {e1[1][-1]:.2f} deg, disagree {q1["stats"]["side_disagree"]}')
+    check(e0[0].mean() <= 1.1 * side_runs[0][0] + 0.01 and e0[1][-1] < 1.0,
+          'a side sensor 1 degree off does not spoil the correction from the distance trend')
+    check(e1[1][-1] < 1.0 and e1[0].mean() <= 1.2 * side_runs[0][0] + 0.01,
+          '... nor when it is wrongly believed calibrated')
+
     # two walls of a corridor, not quite parallel in the plan and 3 cm nearer than drawn: no step along them
     y = np.linspace(0.5, 2.0, 30)
     right = np.array([1.0, 0.004]) / math.hypot(1.0, 0.004)
@@ -399,11 +460,13 @@ def main():
         for k in range(40):                                      # corrected by 30 mm to the left at frame 10, set by hand at 20
             x, y0 = 1000 + k * 10, 500 + (30 if k >= 10 else 0) + (2000 if k >= 20 else 0)
             f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=1, r=[7, -k * 10, 0.0], z=[])) + '\n')
-            # firmware 0.9.0: frames of the side sensors are left out of the replay (not part of the correction yet)
+            # the side sensors' frames are read only when asked for (read_frames(sides=True))
             f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=0, r=[7, -k * 10, 0.0], k='right',
                                     z=[[5, 5, 45, -1200, 300]])) + '\n')
     fr = gr.read_frames(rawf)[1]
-    check(len(fr) == 40, f'frames of the side sensor are not replayed ({len(fr)} frames of 80 lines)')
+    frs = gr.read_frames(rawf, sides=True)[1]
+    check(len(fr) == 40 and len(frs) == 80 and frs[1][4] == 'right' and frs[0][4] is None,
+          f'the forward frames alone, or with the side frames ({len(fr)} / {len(frs)} of 80 lines)')
     check(np.allclose(fr[0][:3], (1000, 500, 90)) and abs(fr[19][0] - 1190) < 1 and abs(fr[19][1] - 500) < 1,
           'a recording with the uncorrected odometry is replayed with it')
     check(abs(fr[20][0] - 1200) < 1 and abs(fr[20][1] - 2530) < 1, 'when the robot is told its place, the replay follows')

@@ -292,7 +292,7 @@ class SimRobot:
             "wTeleop": {"v": 1.0, "mn": 0.3, "mx": 2.0}, "lookahead": {"v": 150, "mn": 80, "mx": 350},
             "resumeMs": {"v": 3000, "mn": 0, "mx": 30000}, "obstStop": {"v": 250, "mn": 100, "mx": 800},
             "halfWidth": {"v": 100, "mn": 40, "mx": 300}, "cliffOn": {"v": 1},
-            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "guideOn": {"v": 1},
+            "cliffStop": {"v": 200, "mn": 100, "mx": 600}, "guideOn": {"v": 1}, "sideGuideOn": {"v": 1},
             "snap": {"v": 1}, "tofOffsetX": {"v": 45, "mn": -100, "mx": 300}, "col0Left": {"v": 1},
             "motorInvL": {"v": 0}, "motorInvR": {"v": 0},
         }

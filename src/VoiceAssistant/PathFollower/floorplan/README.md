@@ -107,12 +107,15 @@ An existing `guides.json` is never overwritten by `--suggest` (it writes `guides
 `--overwrite` is given (this forgets the choices; the editor's *Reset…* does the same, with undo).
 
 **What the replay does:** it drives each recording again from its uncorrected odometry and corrects the pose
-with the guides exactly as the robot's forward sensor would (same algorithm, same constants; see `../README.md`,
-"Guide walls"). The frames of the side sensors are not replayed yet. `map/guide_report.json` counts per
+with the guides exactly as the robot would (same algorithm, same constants; see `../README.md`, "Guide walls"),
+with the forward sensor and the side sensors' frames (`TOFS`, `TOFL`) in the order they came. The recording does
+not say whether a side sensor's yaw was calibrated: by default its heading comes from the distance trend alone;
+`--side-yaw-sigma 0.3` lets its line angles count as well, as on a robot after `yawcal`. `map/guide_report.json` counts per
 recording, besides lines found and matched: `heading_short`, `heading_turning`, `heading_seen` (lines kept
 from turning the pose, and why), `small_m` / `small_deg` (corrections too small to be sure: the guide
 confirmed the pose) and `implausible_m` / `implausible_deg` (dropped as far larger than the drift since the
-last correction).
+last correction), and `side_*` for the side sensors (`side_disagree`: line angle and distance trend did not
+agree, only with `--side-yaw-sigma`).
 
 **Output.** In the editor (*Test with recordings*): the measured way (grey dashed), the corrected way
 (black) and the matched points (cyan) on the map, and per recording how often the position was corrected,

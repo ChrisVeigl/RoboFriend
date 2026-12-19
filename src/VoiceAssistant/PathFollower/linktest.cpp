@@ -83,16 +83,20 @@ int main(int argc, char** argv) {
     saveSettings();
     check(LittleFS.files["/settings.bin"].size() == sizeof(Settings) && loadSettings() == 1, "converted settings are stored in the new size");
     {
-      Settings o6 = cfg; o6.magic = SETTINGS_MAGIC_V6; o6.guideOn = 0; o6.unused1 = 1; o6.vCruise = 199;
+      Settings o6 = cfg; o6.magic = SETTINGS_MAGIC_V6; o6.guideOn = 0; o6.sideGuideOn = 0; o6.vCruise = 199;
       LittleFS.files["/settings.bin"] = std::string((const char*)&o6, sizeof(o6));
-      check(loadSettings() == 3 && cfg.magic == SETTINGS_MAGIC && cfg.guideOn && !cfg.unused1 && fabsf(cfg.vCruise - 199) < 0.01f,
+      check(loadSettings() == 3 && cfg.magic == SETTINGS_MAGIC && cfg.guideOn && cfg.sideGuideOn && fabsf(cfg.vCruise - 199) < 0.01f,
             "settings.bin of firmware 0.6.0 is kept; the wall sweep switches become the guide correction (on)");
       o6.magic = SETTINGS_MAGIC_V7; o6.vCruise = 188;
       LittleFS.files["/settings.bin"] = std::string((const char*)&o6, sizeof(o6));
       check(loadSettings() == 3 && cfg.guideOn && fabsf(cfg.vCruise - 188) < 0.01f, "settings.bin of firmware 0.6.1 is converted the same way");
+      o6.magic = SETTINGS_MAGIC_V8; o6.guideOn = 0; o6.sideGuideOn = 0; o6.vCruise = 177;
+      LittleFS.files["/settings.bin"] = std::string((const char*)&o6, sizeof(o6));
+      check(loadSettings() == 4 && cfg.magic == SETTINGS_MAGIC && !cfg.guideOn && cfg.sideGuideOn && fabsf(cfg.vCruise - 177) < 0.01f,
+            "settings.bin of firmware 0.7 to 0.9.1 is kept; the side corrections are on");
     }
     LittleFS.files["/settings.bin"] = "garbage";
-    check(loadSettings() == 0 && cfg.guideOn, "the guide correction is on by default");
+    check(loadSettings() == 0 && cfg.guideOn && cfg.sideGuideOn, "the guide correction and the side corrections are on by default");
     check(loadSettings() == 0 && fabsf(cfg.vCruise - DEF_V_CRUISE_MM_S) < 0.01f, "unreadable settings fall back to the defaults");
 
     // path.bin up to firmware 0.6: every mark with a wall scan; 0.4: 16 marks, 0.5 / 0.6: 32 marks

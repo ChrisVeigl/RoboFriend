@@ -64,7 +64,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.9.1"
+#define VERSION "0.9.2"
 
 // ============================================================================
 // CONFIGURATION
@@ -270,6 +270,7 @@
 
 // ---- Pose correction while driving against the guide surfaces of the map (guide_fix.h) ----
 #define DEF_GUIDE_ON            true       // setting "guideOn"; does nothing without GUIDE lines in nav.txt
+#define DEF_SIDE_GUIDE_ON       true       // setting "sideGuideOn": the side sensors take part (with guideOn)
 #define GUIDE_STEP_MM           30.0f      // "guide_step" event (for the robot log): a correction larger than this
 #define GUIDE_FOUND_MM          2000.0f    // "guide_found" event: first correction after this distance without one
 
@@ -342,10 +343,11 @@ struct Settings {
   uint32_t magic;
   float    vCruise, vTeleop, wTeleop, lookahead, obstStop, cliffStop, halfWidth, tofOffsetX;
   uint16_t resumeMs;
-  uint8_t  cliffOn, col0Left, guideOn, unused1, snap, motorInvL, motorInvR;
+  uint8_t  cliffOn, col0Left, guideOn, sideGuideOn, snap, motorInvL, motorInvR;
 };
-#define SETTINGS_MAGIC    0x53455438
-#define SETTINGS_MAGIC_V7 0x53455437   // firmware 0.6.1: the same layout; guideOn / unused1 were the wall sweeps
+#define SETTINGS_MAGIC    0x53455439
+#define SETTINGS_MAGIC_V8 0x53455438   // firmware 0.7 to 0.9.1: the same layout; sideGuideOn was unused (0)
+#define SETTINGS_MAGIC_V7 0x53455437   // firmware 0.6.1: the same layout; guideOn / sideGuideOn were the wall sweeps
 #define SETTINGS_MAGIC_V6 0x53455436   // firmware 0.6.0: the same layout
 #define SETTINGS_MAGIC_V4 0x53455435   // firmware 0.4: the same layout followed by 196 bytes of WiFi settings
 #define SETTINGS_V4_EXTRA 196
@@ -629,13 +631,15 @@ static void settingsDefaults() {
   cfg.cliffOn = 1;
   cfg.col0Left = DEF_TOF_COL0_IS_LEFT ? 1 : 0;
   cfg.guideOn = DEF_GUIDE_ON ? 1 : 0;
+  cfg.sideGuideOn = DEF_SIDE_GUIDE_ON ? 1 : 0;
   cfg.snap = DEF_SNAP_POSE_TO_MARK ? 1 : 0;
   cfg.motorInvL = DEF_MOTOR_L_INVERT ? 1 : 0;
   cfg.motorInvR = DEF_MOTOR_R_INVERT ? 1 : 0;
 }
 
 // Returns 1 = loaded, 2 = loaded from a firmware 0.4 file (the WiFi fields at its end are dropped),
-// 3 = loaded from a firmware 0.6 file (wall sweep switches replaced by the guide correction, on), 0 = defaults
+// 3 = loaded from a firmware 0.6 file (wall sweep switches replaced by the guide correction, on),
+// 4 = loaded from a firmware 0.7 to 0.9.1 file (side corrections on), 0 = defaults
 static int loadSettings() {
   settingsDefaults();
   Settings t;
@@ -644,11 +648,17 @@ static int loadSettings() {
     cfg = t;
     return 1;
   }
+  if (n == sizeof(t) && t.magic == SETTINGS_MAGIC_V8) {
+    cfg = t;
+    cfg.magic = SETTINGS_MAGIC;
+    cfg.sideGuideOn = DEF_SIDE_GUIDE_ON ? 1 : 0;
+    return 4;
+  }
   if (n == sizeof(t) && (t.magic == SETTINGS_MAGIC_V7 || t.magic == SETTINGS_MAGIC_V6)) {   // (t was read above)
     cfg = t;
     cfg.magic = SETTINGS_MAGIC;
     cfg.guideOn = DEF_GUIDE_ON ? 1 : 0;
-    cfg.unused1 = 0;
+    cfg.sideGuideOn = DEF_SIDE_GUIDE_ON ? 1 : 0;
     return 3;
   }
   if (n == sizeof(t) + SETTINGS_V4_EXTRA && loadBlob("/settings.bin", &t, sizeof(t), n) &&
@@ -656,7 +666,7 @@ static int loadSettings() {
     cfg = t;
     cfg.magic = SETTINGS_MAGIC;
     cfg.guideOn = DEF_GUIDE_ON ? 1 : 0;
-    cfg.unused1 = 0;
+    cfg.sideGuideOn = DEF_SIDE_GUIDE_ON ? 1 : 0;
     return 2;
   }
   return 0;
@@ -2308,7 +2318,7 @@ static void sideGuideTick() {
     uint32_t seq = tofSnapshot(1 + k, d, st, &yawF);
     if (seq == gfSideSeen[k]) continue;
     gfSideSeen[k] = seq;
-    if (!driving || !cfg.guideOn || !navLoaded || navSurfaces(nav) == 0 || poseUnsure == 2) continue;
+    if (!driving || !cfg.guideOn || !cfg.sideGuideOn || !navLoaded || navSurfaces(nav) == 0 || poseUnsure == 2) continue;
     if (!sideM[k].fm.fitted && !sideStore.s[k].fitted) continue;
     SideLine L;
     GfSeg seg;
@@ -3288,13 +3298,13 @@ static void printGuide() {
   const GfStats& t = gf ? gf->st : z;
   emit("{\"guide\":{\"on\":%d,\"surfaces\":%d,\"doors\":%d,\"frames\":%lu,\"updates\":%lu,\"fixes\":%lu,\"lines\":%lu,"
        "\"matched\":%lu,\"no_line\":%lu,\"no_surface\":%lu,\"ambiguous\":%lu,\"bad_fit\":%lu,\"blind_mm\":%.0f,\"max_us\":%lu,"
-       "\"side\":{\"frames\":%lu,\"lines\":%lu,\"matched\":%lu,\"fixes\":%lu,\"heading\":%lu,\"mixed\":%lu,\"spread\":%lu,"
+       "\"side\":{\"on\":%d,\"frames\":%lu,\"lines\":%lu,\"matched\":%lu,\"fixes\":%lu,\"heading\":%lu,\"mixed\":%lu,\"spread\":%lu,"
        "\"no_trend\":%lu,\"disagree\":%lu},\"skipped\":{\"small_mm\":%lu,\"small_deg\":%lu,\"implausible_mm\":%lu,"
        "\"implausible_deg\":%lu},\"sigma_mm\":%.0f,\"sigma_deg\":%.2f}}",
        cfg.guideOn ? 1 : 0, navLoaded ? nav.nGuides : 0, navLoaded ? nav.nDoors : 0, (unsigned long)t.frames, (unsigned long)t.updates,
        (unsigned long)t.applied, (unsigned long)t.lines, (unsigned long)t.matched, (unsigned long)t.noLine,
        (unsigned long)t.noGuide, (unsigned long)t.ambiguous, (unsigned long)t.badFit, gf ? gfBlind(*gf) : 0.0f,
-       (unsigned long)gfMaxUs, (unsigned long)t.sideFrames, (unsigned long)t.sideLines, (unsigned long)t.sideMatched,
+       (unsigned long)gfMaxUs, cfg.sideGuideOn ? 1 : 0, (unsigned long)t.sideFrames, (unsigned long)t.sideLines, (unsigned long)t.sideMatched,
        (unsigned long)t.sideApplied, (unsigned long)t.sideHeading, (unsigned long)t.sideMixed, (unsigned long)t.sideSpread,
        (unsigned long)t.sideNoTrend, (unsigned long)t.sideDisagree, (unsigned long)t.smallMm, (unsigned long)t.smallDeg,
        (unsigned long)t.implMm, (unsigned long)t.implDeg,
@@ -3752,6 +3762,7 @@ static const SetDef SETDEFS[] = {
   {"cliffOn",     SF_BOOL,  &cfg.cliffOn,     0.0f,  1.0f},
   {"cliffStop",   SF_FLOAT, &cfg.cliffStop,   100.0f, 600.0f},
   {"guideOn",     SF_BOOL,  &cfg.guideOn,     0.0f,  1.0f},
+  {"sideGuideOn", SF_BOOL,  &cfg.sideGuideOn, 0.0f,  1.0f},
   {"snap",        SF_BOOL,  &cfg.snap,        0.0f,  1.0f},
   {"tofOffsetX",  SF_FLOAT, &cfg.tofOffsetX,  -100.0f, 300.0f},
   {"col0Left",    SF_BOOL,  &cfg.col0Left,    0.0f,  1.0f},

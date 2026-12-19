@@ -29,8 +29,12 @@ Everything else the distance sensor sees (chairs, table legs, bins, people) is t
    while the robot turned less than 5 degrees, once per 0.6 m of driving (heading_from); other lines
    correct the distance to their guide only, like a door.
 
-Nothing here runs on the robot: this is to see, with real recordings, whether the 8 x 8 sensor finds
-enough clean lines along the guides before the method is written into the firmware.
+5. Side sensors (frames "k": "right" / "left", firmware 0.9.0 on): each frame's wall line is matched on its
+   own; one second of matches is averaged and gives the distance across the guide, and, from the trend of
+   that distance along 0.8 m or more of it, the heading (side_frame, as gfSideFrame in guide_fix.h). Their
+   line angles count only with --side-yaw-sigma (the sensor's yaw was calibrated on the robot).
+
+The algorithm is the firmware's (../src/guide_fix.h); this is to try it, and other settings, on real recordings.
 
 Files:
     guides.json           the guide surfaces, map frame (metres), each with "use": true / false.
@@ -133,6 +137,19 @@ ODO_GROWTH = 0.02                # per m driven (m)
 GYRO_DEG_PER_M = 0.25
 GYRO_TURN_FRAC = 0.015
 SIG_D_MIN_M = 0.005
+# side sensors (main.cpp SWALL_*, guide_fix.h GF_SIDE_*)
+SIDE_POS_MM = {'right': (45.0, -200.0), 'left': (45.0, 200.0)}   # TOF_RIGHT_* / TOF_LEFT_*: for the range only
+SWALL_Z_MIN_MM, SWALL_Z_MAX_MM, SWALL_RANGE_MM = 100.0, 600.0, 2500.0
+SWALL_TOL_MM, SWALL_MIN_PTS, SWALL_MIN_SPAN_MM, SWALL_RMS_MAX_MM = 25.0, 12, 300.0, 12.0
+SIDE_BATCH = 15
+SIDE_MIN_OBS = 8
+SIDE_MIN_SHARE = 0.7
+SIDE_SPREAD_M = 0.03
+SIDE_SEG_PTS = 9
+SIDE_HIST = 12
+SIDE_SLOPE_MIN_M = 0.8
+SIDE_AGREE_Z = 2.5
+SIDE_YAW_SIG_DEG = -1.0          # yaw calibration of the side sensors: < 0 = not calibrated (--side-yaw-sigma)
 SIG_TH_MIN_DEG = 0.05
 
 COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
@@ -446,9 +463,11 @@ class Guides:
 
 
 # ================================================================ replay ============================
-def read_frames(path):
+def read_frames(path, sides=False):
     """
     Recording -> header, list of (x mm, y mm, th deg, points (k, 3) mm in the robot frame, valid only).
+    sides: also the frames of the side sensors, in the order they came, as (x, y, th, points, k) with
+    k = 'right' / 'left' (None for the forward sensor).
     From firmware 0.8.2 on the pose is the uncorrected odometry ("r"), so the replay does not work on poses the
     robot has already corrected. It is joined to the robot's pose at the first frame, and again after a jump that
     no correction makes (the robot was told where it stands).
@@ -465,8 +484,10 @@ def read_frames(path):
         for line in f:
             try:
                 fr = json.loads(line)
-                if fr.get('k'):
-                    continue                                 # a side sensor: not part of the correction yet
+                k = fr.get('k')
+                if k and not sides:
+                    continue
+                k = {'side': 'right'}.get(k, k)              # "side": the right one, in files of firmware 0.9.0
                 z = np.array([p[2:5] for p in fr['z'] if p[1] == so.VALID], float).reshape(-1, 3)
                 x, y, th = float(fr['x']), float(fr['y']), float(fr['th'])
                 if fr.get('r'):
@@ -476,7 +497,7 @@ def read_frames(path):
                     last = (x, y)
                     x, y, th = _pose(A @ O)
                     th = math.degrees(th)
-                frames.append((x, y, th, z))
+                frames.append((x, y, th, z, k) if sides else (x, y, th, z))
             except (ValueError, KeyError, TypeError, IndexError):
                 continue
     return head, frames
@@ -709,12 +730,173 @@ def map_angle(guides, k):
     return max(math.radians(MAP_MIN_DEG), math.atan(1.41 * MAP_M / max(guides.L[k], 1e-3)))
 
 
-def replay(frames, guides, mappose, seed=1):
+def side_wall_line(z, k):
+    """
+    The wall line of one side frame (as sideWallLine in main.cpp, but in the robot frame): points (n, 3) mm ->
+    (middle (2,), unit direction (2,), length) in metres, robot frame, or None.
+    """
+    if not len(z):
+        return None
+    sx, sy = SIDE_POS_MM.get(k, (0.0, 0.0))
+    keep = (z[:, 2] >= SWALL_Z_MIN_MM) & (z[:, 2] <= SWALL_Z_MAX_MM) & \
+           (np.hypot(z[:, 0] - sx, z[:, 1] - sy) <= SWALL_RANGE_MM)
+    p = z[keep, :2]
+    n = len(p)
+    if n < SWALL_MIN_PTS:
+        return None
+    # the line through two points that has the most points near it (pairs in the firmware's order)
+    I, J = np.triu_indices(n, 1)
+    u = p[J] - p[I]
+    L = np.hypot(u[:, 0], u[:, 1])
+    ok = L >= 100.0
+    if not ok.any():
+        return None
+    I, J, u, L = I[ok], J[ok], u[ok], L[ok]
+    N = np.column_stack([-u[:, 1], u[:, 0]]) / L[:, None]
+    cnt = (np.abs(N @ p.T - (N * p[I]).sum(1)[:, None]) < SWALL_TOL_MM).sum(1)
+    w = int(cnt.argmax())
+    if cnt[w] < SWALL_MIN_PTS:
+        return None
+    bi, bj = int(I[w]), int(J[w])
+    u = p[bj] - p[bi]
+    nn = np.array([-u[1], u[0]]) / np.hypot(*u)
+    q = p[np.abs(p @ nn - nn @ p[bi]) < SWALL_TOL_MM]
+    c = q.mean(0)
+    d = np.linalg.eigh(np.cov((q - c).T))[1][:, 1]           # main direction
+    nn = np.array([-d[1], d[0]])
+    res = (p - c) @ nn
+    on = np.abs(res) < SWALL_TOL_MM
+    t = (p[on] - c) @ d
+    rms = float(np.sqrt((res[on] ** 2).mean())) if on.any() else 999.0
+    if on.sum() < SWALL_MIN_PTS or np.ptp(t) < SWALL_MIN_SPAN_MM or rms > SWALL_RMS_MAX_MM:
+        return None
+    mid = c + d * 0.5 * (t.min() + t.max())
+    return mid / 1000.0, d, float(np.ptp(t)) / 1000.0
+
+
+class SideBatch:
+    """The matches of one side sensor (GfSideBatch): map frame, moved with every correction (move)."""
+
+    def __init__(self):
+        self.frames, self.obs, self.hist = 0, [], deque(maxlen=SIDE_HIST)
+        self.th0 = self.lo = self.hi = 0.0
+
+    def move(self, T, dth):
+        """A correction T (3x3, about the robot) turning by dth: what was seen moves with it (gfMoveSeen)."""
+        self.obs = [(g, h, _apply(T, c[None])[0], a - dth) for g, h, c, a in self.obs]
+        self.hist = deque(((g, _apply(T, c[None])[0]) for g, c in self.hist), maxlen=SIDE_HIST)
+        self.th0 += dth
+
+
+def side_observe(B, guides, robot, th, seg, gate, angle, stats):
+    """One side frame into its batch (the first half of gfSideFrame). robot, th: the corrected pose."""
+    if B.frames == 0:
+        B.obs, B.th0, B.lo, B.hi = [], th, 0.0, 0.0
+    B.frames += 1
+    dT = math.remainder(th - B.th0, 2 * math.pi)
+    B.lo, B.hi = min(B.lo, dT), max(B.hi, dT)
+    if seg is None or not len(guides):
+        return None
+    stats['side_lines'] += 1
+    mid, d, L = seg
+    cs, sn = math.cos(th), math.sin(th)
+    Rm = np.array([[cs, -sn], [sn, cs]])
+    w, u = robot + Rm @ mid, Rm @ d
+    S = w + np.outer(L * (np.arange(SIDE_SEG_PTS) / (SIDE_SEG_PTS - 1) - 0.5), u)
+    g = match_line(S, guides, robot, gate, angle)
+    if isinstance(g, str):
+        stats[g] += 1
+        return S
+    if len(B.obs) >= SIDE_BATCH:
+        return S
+    stats['side_matched'] += 1
+    gu = guides.u[g]
+    a = math.atan2(u[0] * gu[1] - u[1] * gu[0], u @ gu)     # the turn that lays the line onto the guide
+    if a > math.pi / 2:
+        a -= math.pi
+    elif a < -math.pi / 2:
+        a += math.pi
+    rel = w - robot
+    c = robot + np.array([math.cos(a) * rel[0] - math.sin(a) * rel[1], math.sin(a) * rel[0] + math.cos(a) * rel[1]])
+    B.obs.append((g, not guides.door[g], c, a))
+    return S
+
+
+def side_decide(B, guides, cert, yaw_sig_deg, stats):
+    """
+    A full batch (the second half of gfSideFrame) -> None, or (guide, offset m, dth wanted, sigma of it or
+    -1, position correction (2,), dth to apply). cert decides as for the forward sensor.
+    """
+    if B.frames < SIDE_BATCH:
+        return None
+    B.frames = 0
+    obs, B.obs = B.obs, []
+    if not obs:
+        return None
+    ids = [o[0] for o in obs]
+    best = max(set(ids), key=ids.count)
+    cnt = ids.count(best)
+    if cnt < SIDE_MIN_OBS:
+        return None
+    if cnt < SIDE_MIN_SHARE * len(obs):
+        stats['side_mixed'] += 1
+        return None
+    n, d0, gu, a0 = guides.n[best], guides.d[best], guides.u[best], guides.a[best]
+    C = np.array([o[2] for o in obs if o[0] == best])
+    A = np.array([o[3] for o in obs if o[0] == best])
+    e = C @ n - d0
+    off, sd_off = float(e.mean()), float(e.std())
+    a_mean, sd_a = float(A.mean()), float(A.std())
+    if sd_off > SIDE_SPREAD_M:
+        stats['side_spread'] += 1
+        return None
+    if B.hist and B.hist[-1][0] != best:
+        B.hist.clear()
+    B.hist.append((best, C.mean(0)))
+
+    dth_all, sig_all = 0.0, -1.0
+    if not guides.door[best]:
+        H = np.array([c for _, c in B.hist])
+        tt, oo = (H - a0) @ gu, H @ n - d0
+        m = len(H)
+        Stt = float(((tt - tt.mean()) ** 2).sum()) if m else 0.0
+        if math.degrees(B.hi - B.lo) > TURN_MAX_DEG:
+            stats['heading_turning'] += 1
+        elif m < 3 or np.ptp(tt) < SIDE_SLOPE_MIN_M or Stt < 1e-6:
+            stats['side_no_trend'] += 1
+        else:
+            slope = float(((tt - tt.mean()) * (oo - oo.mean())).sum()) / Stt
+            r = oo - (oo.mean() + slope * (tt - tt.mean()))
+            rms_t = max(math.sqrt(float((r * r).sum()) / max(m - 2, 1)), 0.003)
+            sig_t = rms_t / math.sqrt(Stt)
+            nJg = -n[0] * gu[1] + n[1] * gu[0]
+            dth_t = -slope * nJg                             # the turn that removes the trend
+            if yaw_sig_deg >= 0:
+                ys = math.radians(max(yaw_sig_deg, 0.05))
+                sig_l = math.sqrt(sd_a ** 2 / cnt + ys ** 2)
+                if abs(a_mean - dth_t) > SIDE_AGREE_Z * math.hypot(sig_l, sig_t):
+                    stats['side_disagree'] += 1
+                    dth_all, sig_all = dth_t, sig_t
+                else:
+                    wt, wl = 1 / sig_t ** 2, 1 / sig_l ** 2
+                    dth_all, sig_all = (wt * dth_t + wl * a_mean) / (wt + wl), math.sqrt(1 / (wt + wl))
+            else:
+                dth_all, sig_all = dth_t, sig_t
+    dth = cert.heading(dth_all, math.hypot(sig_all, map_angle(guides, best))) if sig_all > 0 else 0.0
+    dxy = cert.position(n, -off, math.sqrt(sd_off ** 2 / cnt + MAP_M ** 2))
+    return best, off, dth_all, dxy, dth
+
+
+def replay(frames, guides, mappose, seed=1, yaw_sig_deg=None):
     """
     Replays one recording. mappose = homebase in the map frame (m, m, rad).
     Returns raw and corrected poses (map frame, m, rad), the metres driven since the last match per frame,
-    the points of the matched lines and counters.
+    the points of the matched lines and counters. Frames of the side sensors (read_frames(sides=True)) take
+    part as well; the poses are those of the forward sensor's frames. yaw_sig_deg: the side sensors' yaw
+    calibration (default SIDE_YAW_SIG_DEG).
     """
+    if yaw_sig_deg is None:
+        yaw_sig_deg = SIDE_YAW_SIG_DEG
     rng = np.random.default_rng(seed)
     M = _T(*mappose)
     C = np.eye(3)                                            # correction: corrected = C * raw
@@ -723,19 +905,72 @@ def replay(frames, guides, mappose, seed=1):
     stats = dict(frames=len(frames), driven_m=0.0, updates=0, applied=0, lines=0, matched=0,
                  no_line=0, no_guide=0, ambiguous=0, bad_fit=0, too_few_points=0,
                  heading_applied=0, heading_short=0, heading_turning=0, heading_seen=0,
-                 small_m=0, small_deg=0, implausible_m=0, implausible_deg=0)
+                 small_m=0, small_deg=0, implausible_m=0, implausible_deg=0,
+                 side_frames=0, side_lines=0, side_matched=0, side_applied=0, side_heading=0, side_mixed=0,
+                 side_spread=0, side_no_trend=0, side_disagree=0)
+    side = {'right': SideBatch(), 'left': SideBatch()}
+    stats['frames'] = sum(1 for f in frames if len(f) < 5 or f[4] is None)
     cert = Certainty(stats)
     driven, last_match, blind_max = 0.0, 0.0, 0.0
     heading_at = -HEADING_EVERY_M                            # `driven` at the last heading correction
     unc_m, unc_deg, unc_at = 0.0, 0.0, 0.0       # pose uncertainty left after the last correction
     max_step = (MAX_STEP_M, math.radians(MAX_STEP_DEG))
-    for k, (x, y, th, z) in enumerate(frames):
+    last_R, k = None, -1
+    for f in frames:
+        x, y, th, z = f[:4]
+        kind = f[4] if len(f) > 4 else None
         R = M @ _T(x / 1000.0, y / 1000.0, math.radians(th))
-        if raw:
-            step = math.hypot(R[0, 2] - raw[-1][0], R[1, 2] - raw[-1][1])
+        if last_R is not None:                               # every frame, of any sensor (gfOdom)
+            step = math.hypot(R[0, 2] - last_R[0, 2], R[1, 2] - last_R[1, 2])
             driven += step
             cert.grow(step, math.remainder(math.radians(th) - last_th, 2 * math.pi))
-        last_th = math.radians(th)
+        last_th, last_R = math.radians(th), R
+
+        if kind is not None:                                 # a side sensor (gfSideFrame)
+            B = side.get(kind)
+            if B is None:
+                continue
+            stats['side_frames'] += 1
+            cx_, cy_, cth_ = _pose(C @ R)
+            robot = np.array([cx_, cy_])
+            grown = driven - unc_at
+            gate = min(GATE_MAX_M, GATE_M + unc_m + GATE_GROWTH * grown)
+            angle = min(ANGLE_MAX_DEG, MATCH_ANGLE_DEG + unc_deg + ANGLE_GROWTH_DEG * grown)
+            S = side_observe(B, guides, robot, cth_, side_wall_line(z, kind), gate, angle, stats)
+            out = side_decide(B, guides, cert, yaw_sig_deg, stats)
+            if out is None:
+                continue
+            g, off, dth_all, dxy, dth = out
+            if dxy[0] == 0 and dxy[1] == 0 and dth == 0:
+                last_match = driven                          # the pose is confirmed
+                continue
+            step_m = max(max_step[0], (gate - GATE_M) / 2)
+            step_th = max(max_step[1], math.radians((angle - MATCH_ANGLE_DEG) / 2))
+            t = math.hypot(*dxy)
+            if t > step_m:
+                dxy = dxy * step_m / t
+            dth = max(-step_th, min(step_th, dth))
+            blind_max = max(blind_max, driven - last_match)
+            stats['applied'] += 1
+            stats['side_applied'] += 1
+            stats['matched'] += 1
+            if dth != 0:
+                stats['side_heading'] += 1
+            last_match = driven
+            if not guides.door[g]:
+                full = -off * guides.n[g]
+                unc_m = 2 * math.hypot(full[0] - dxy[0], full[1] - dxy[1])
+                unc_deg = 2 * math.degrees(abs(dth_all - dth))
+                unc_at = driven
+            T = _T(robot[0] + dxy[0], robot[1] + dxy[1], 0) @ _T(0, 0, dth) @ _T(-robot[0], -robot[1], 0)
+            C = T @ C
+            for B2 in side.values():
+                B2.move(T, dth)
+            if S is not None:
+                matched_pts.append(_apply(T, S))
+            continue
+
+        k += 1
         rng_mm = np.hypot(z[:, 0] - so.SENSOR_X_MM, z[:, 1]) if len(z) else np.zeros(0)
         keep = (z[:, 2] >= Z_MIN_MM) & (z[:, 2] <= Z_MAX_MM) & (rng_mm <= RANGE_MM) if len(z) else np.zeros(0, bool)
         win.append((driven, _apply(R, z[keep, :2] / 1000.0), math.radians(th)))
@@ -841,6 +1076,8 @@ def replay(frames, guides, mappose, seed=1):
                             rot = _T(0, 0, q[2])
                             T = _T(robot[0] + q[0], robot[1] + q[1], 0) @ rot @ _T(-robot[0], -robot[1], 0)
                             C = T @ C
+                            for B2 in side.values():
+                                B2.move(T, q[2])
                             for S, _, _ in matches:
                                 matched_pts.append(_apply(T, S))
         raw.append(_pose(R))
@@ -964,7 +1201,7 @@ def replay_all(files, items, force=False):
     for path in files:
         name = os.path.basename(path)
         try:
-            head, frames = read_frames(path)
+            head, frames = read_frames(path, sides=True)
         except (OSError, ValueError) as error:
             skipped.append(dict(file=name, why=str(error)))
             continue
@@ -974,12 +1211,13 @@ def replay_all(files, items, force=False):
         if head.get('nav_crc') and head['nav_crc'] != crc and not force:
             skipped.append(dict(file=name, why='recorded with another map on the robot; use --force to take it anyway'))
             continue
-        if not frames:
-            skipped.append(dict(file=name, why='no frames'))
+        fwd = [f[:4] for f in frames if f[4] is None]
+        if not fwd:
+            skipped.append(dict(file=name, why='no frames of the forward sensor'))
             continue
         r = replay(frames, guides, (mx, my, mth))
-        r['stats']['fit_raw'] = guide_fit(frames, r["raw"], guides)
-        r['stats']['fit_corrected'] = guide_fit(frames, r["corr"], guides)
+        r['stats']['fit_raw'] = guide_fit(fwd, r["raw"], guides)
+        r['stats']['fit_corrected'] = guide_fit(fwd, r["corr"], guides)
         r['file'] = name
         results.append(r)
         out.append(dict(file=name, **r['stats']))
@@ -1010,6 +1248,11 @@ def run(files, guides_path=GUIDES_FILE, force=False, quiet=False, picture=REPLAY
         say(f'  corrections applied {s["applied"]} ({100 * s["applied"] / upd:.0f} % of the attempts), '
             f'no line {s["no_line"]}, too few points {s["too_few_points"]}, rejected fit {s["bad_fit"]}')
         say(f'  longest stretch without a match: {s["longest_without_match_m"]} m')
+        if s.get('side_frames'):
+            say(f'  side sensors: {s["side_frames"]} frames, {s["side_lines"]} wall lines, {s["side_matched"]} matched, '
+                f'{s["side_applied"]} corrections ({s["side_heading"]} of the heading); not used: mixed '
+                f'{s["side_mixed"]}, spread {s["side_spread"]}, no trend {s["side_no_trend"]}, '
+                f'disagree {s["side_disagree"]}')
         fc = s['final_correction']
         say(f'  correction at the end: dx {fc["dx_m"]:+.3f} m, dy {fc["dy_m"]:+.3f} m, heading {fc["dth_deg"]:+.2f} deg')
         fr, fc2 = s['fit_raw'], s['fit_corrected']
@@ -1033,8 +1276,12 @@ def main():
     ap.add_argument('--force', action='store_true', help='also use recordings made with another map on the robot')
     ap.add_argument('--range', type=float, default=RANGE_MM / 1000, metavar='M',
                     help='use sensor points up to this distance (default %(default)s m)')
+    ap.add_argument('--side-yaw-sigma', type=float, default=SIDE_YAW_SIG_DEG, metavar='DEG',
+                    help='the side sensors\' yaw was calibrated with this uncertainty: their line angles count for '
+                         'the heading too (default: not calibrated, the distance trend alone)')
     args = ap.parse_args()
     globals()['RANGE_MM'] = args.range * 1000
+    globals()['SIDE_YAW_SIG_DEG'] = args.side_yaw_sigma
 
     if args.suggest:
         items, doors = suggest(), suggest_doors()
