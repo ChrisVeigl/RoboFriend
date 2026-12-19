@@ -392,7 +392,11 @@ def main():
         for k in range(40):                                      # corrected by 30 mm to the left at frame 10, set by hand at 20
             x, y0 = 1000 + k * 10, 500 + (30 if k >= 10 else 0) + (2000 if k >= 20 else 0)
             f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=1, r=[7, -k * 10, 0.0], z=[])) + '\n')
+            # firmware 0.9.0: frames of the side sensor are left out of the replay (not part of the correction yet)
+            f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=0, r=[7, -k * 10, 0.0], k='side',
+                                    z=[[5, 5, 45, -1200, 300]])) + '\n')
     fr = gr.read_frames(rawf)[1]
+    check(len(fr) == 40, f'frames of the side sensor are not replayed ({len(fr)} frames of 80 lines)')
     check(np.allclose(fr[0][:3], (1000, 500, 90)) and abs(fr[19][0] - 1190) < 1 and abs(fr[19][1] - 500) < 1,
           'a recording with the uncorrected odometry is replayed with it')
     check(abs(fr[20][0] - 1200) < 1 and abs(fr[20][1] - 2530) < 1, 'when the robot is told its place, the replay follows')

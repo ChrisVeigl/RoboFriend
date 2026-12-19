@@ -124,6 +124,57 @@ int main() {
     floorRefDefaults(); floorFallback();
   }
 
+  // The side sensor (firmware 0.9.0): its zones in the robot frame from the mounting TOF_SIDE_*. A wall 1 m to
+  // the right of it, made from the physical zone order of a board with the pins at the bottom, must come out
+  // 1 m to the right; the sensor's left half (as it looks) sees the part of the wall ahead of it.
+  {
+    const float p = TOF_SIDE_PITCH_DEG * DEG_TO_RAD, w = TOF_SIDE_YAW_DEG * DEG_TO_RAD, wallY = TOF_SIDE_Y_MM - 1000.0f;
+    float worst = 0, xLeftHalf = 0, xRightHalf = 0;
+    int n = 0;
+    for (int i = 0; i < 64; i++) {
+      int r = i / 8, c = i % 8;
+      float az = (r - 3.5f) * 5.625f * DEG_TO_RAD;                 // pins at the bottom: row 0 looks right
+      float el = (3.5f - c) * 5.625f * DEG_TO_RAD;                 // column 0 looks highest
+      float v[3] = {1.0f, tanf(az), tanf(el) / cosf(az)};
+      float xp = v[0] * cosf(p) - v[2] * sinf(p), zp = v[0] * sinf(p) + v[2] * cosf(p);
+      float dy = xp * sinf(w) + v[1] * cosf(w);
+      float t = (wallY - TOF_SIDE_Y_MM) / dy;                      // perpendicular distance (x of v is 1)
+      if (TOF_SIDE_Z_MM + t * zp < 0) continue;                    // that zone sees the floor first
+      float x, y, z; sideRobot(r, c, t, x, y, z);
+      worst = fmaxf(worst, fabsf(y - wallY));
+      if (r >= 4) xLeftHalf += x; else xRightHalf += x;
+      n++;
+    }
+    check(n >= 16 && worst < 1.0f && xLeftHalf > xRightHalf,
+          "side sensor: a wall 1 m to its right comes out there, the part ahead of the robot ahead of it");
+  }
+
+  // Heading at the time of a frame (INT): interpolated from the gyro history
+  {
+    yawHistN = 0;
+    for (int k = 0; k < 10; k++) { yawHistUs[k] = 1000000u + k * 5000u; yawHist[k] = 0.01f * k; yawHistN++; }
+    g_yaw = 0.09f;
+    check(fabsf(yawAt(1000000u + 12500u) - 0.025f) < 1e-5f && yawAt(2000000u) == 0.09f && yawAt(900000u) == 0.09f,
+          "yawAt interpolates in the history, the current heading outside of it");
+    yawHistN = 0;
+  }
+
+  // INT: used only if there are about as many edges as frames
+  {
+    tofSideAvailable = true;
+    g_tofFrames[1] = 30; g_intN[1] = 31; tofIntDecided[1] = false;
+    tofIntCheck();
+    bool good = tofIntOk[1] && has(lastEvent(), "\"tof_int\"") && has(lastEvent(), "\"ok\":1");
+    g_tofFrames[1] = 30; g_intN[1] = 400; tofIntDecided[1] = false;
+    tofIntCheck();
+    bool noise = !tofIntOk[1];
+    g_tofFrames[1] = 3; g_intN[1] = 1500; tofIntDecided[1] = false;
+    tofIntCheck();
+    bool storm = !tofIntOk[1] && tofIntDecided[1];
+    check(good && noise && storm, "INT: 31 edges for 30 frames used; 400 edges, or a storm before the frames, not");
+    tofSideAvailable = false; tofIntOk[1] = false; g_tofFrames[1] = 0; g_intN[1] = 0;
+  }
+
   // 1) floor plane fit
   {
     World w = {-20.0f*DEG_TO_RAD, 0, 0, 0, 0};

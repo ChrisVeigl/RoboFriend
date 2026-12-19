@@ -7,6 +7,19 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 > Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The position correction at the guide walls was checked offline on simulated drives (`floorplan/guide_replay_test.py`, and the firmware code gives the same results as the Python prototype there); it has not driven on the real robot yet. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware now runs on the Robofriend (motors through the Raspberry Pi and the Teensy): encoders, motor speed tables (`motorcal`), the floor fit of the turned ToF sensor, the gyro heading, firmware updates over WiFi and the hub link were checked on the robot. Driving over the map on the robot is still being tuned; expect to adjust the constants at the top of `src/main.cpp`.
 
+## What is new in v0.9.0
+
+- **Two distance sensors (first part).** The firmware finds out at the start which wiring is there:
+  - **Two-sensor wiring** (`hardware/tof_mount/README.md`): both VL53L5CX on a second I2C bus (SDA 32, SCL 33), the gyro alone on 21/22. The side sensor is given address 0x2A at every start through the LPn pins (forward 25, side 26). The sensors are read in a task of their own, so a frame transfer (about 25 ms) no longer holds up the gyro.
+  - **Old wiring:** the forward sensor with the gyro on 21/22, as before. Nothing changes.
+- **The side sensor is recorded and shown, not used yet.** `tof` adds its frame (`tof_side_row`), the recording its frames (tag `TOFS`), and the voice assistant draws its points on the map. Its points use a fixed mounting (`TOF_SIDE_*` in `main.cpp`: 20 cm right of the forward sensor, looking right, 12° down, pins at the bottom). It gets no floor fit yet, and it does not take part in the obstacle stop or the correction at the guide walls (the replay in the navigation editor leaves its frames out).
+- **INT (optional).** If the INT pins are wired (forward 34, side 35) and there are about as many edges as frames, the heading of a frame is taken at the middle of its measurement, from the gyro history, instead of when it is read. Reported once after the start (`tof_int`); without INT everything works as before.
+- At the start: `{"status":"tof","forward":1,"side":1,"bus":1}`; `tof` ends with `tof_sensors` (frames, INT edges, delay from INT to the transfer); the status has `tofs` (side sensor present).
+
+## What is new in v0.8.7
+
+- **Left/right follows the turn of the ToF board.** The floor fit tests the four ways the board can be mounted (pins top, bottom, left, right), and the order of the zones follows from the turn it finds. Before, a board turned by 180° (pins at the bottom) would have seen the world mirrored. See "ToF mounting".
+
 ## What is new in v0.8.4
 
 - **Less traffic on the I2C bus.** Only the distance, the status and the number of targets are read from the distance sensor: 316 instead of 1440 bytes per frame (`VL53L5CX_DISABLE_*` in `platformio.ini`). This makes room for a second sensor. The log shows how long a frame takes (`tofus`).
@@ -84,14 +97,16 @@ All logic at 3.3 V. Common ground between ESP32, sensors, encoders and the Robof
 
 | Function | ESP32 pin |
 |---|---|
-| I2C SDA (MPU6050 + VL53L5CX) | GPIO 21 |
+| I2C SDA (MPU6050; in the old wiring also the VL53L5CX) | GPIO 21 |
 | I2C SCL | GPIO 22 |
-| VL53L5CX LPn | GPIO 25 |
+| Second I2C bus SDA / SCL (both VL53L5CX, two-sensor wiring) | GPIO 32 / GPIO 33 |
+| VL53L5CX LPn forward / side | GPIO 25 / GPIO 26 |
+| VL53L5CX INT forward / side (optional) | GPIO 34 / GPIO 35 |
 | Left encoder A / B | GPIO 19 / GPIO 23 |
 | Right encoder A / B | GPIO 18 / GPIO 5 |
 | Motors | none: USB serial to the Pi (see "Motor output") |
 
-Pins, wheel size and encoder resolution are in `src/encoders.h`.
+Pins, wheel size and encoder resolution are in `src/encoders.h`. The two-sensor wiring (supply, cable, how LPn and INT work) is described in `hardware/tof_mount/README.md`; the firmware uses whichever wiring it finds.
 
 Drivetrain (Robofriend):
 
@@ -123,7 +138,7 @@ Turn each wheel forward by hand: its count must rise, and one full turn should g
 
 ### ToF mounting (important for stairs detection)
 
-> **Planned:** a second ToF sensor, about 20 cm to the right of the first and looking to the right, both on a new mount off the chest lid at about 40 cm, with the pins at the bottom. Layout study, mount requirements and wiring (gyro and ToF sensors on separate I2C buses, LPn and INT of both sensors) are in `hardware/tof_mount/README.md`.
+> **Second sensor:** a second ToF sensor, about 20 cm to the right of the first and looking to the right, both on a new mount off the chest lid at about 40 cm, with the pins at the bottom. Layout study, mount requirements and wiring (gyro and ToF sensors on separate I2C buses, LPn and INT of both sensors) are in `hardware/tof_mount/README.md`. From v0.9.0 the firmware reads and records the side sensor; it does not use it for driving yet.
 
 - Mount the sensor at the front of the robot, at least 60 mm above the floor, **tilted down about 20-25°**. Then the lower rows see the floor between roughly 100 mm and 1 m ahead, and the upper rows see obstacles and walls.
 - Keep the ToF centred left/right and set `TOF_OFFSET_X_MM` to its distance in front of the wheel axle.
@@ -249,7 +264,7 @@ pio run -e lolin32_ota -t upload --upload-port 172.22.0.139   # if .local names 
 3. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's speed gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
-6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll). If `floorcal` fails it says why: frames, valid zones, and the floor inliers for both row orders.
+6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll, the turn of the board as `pins`). With a side sensor, its frame follows (`tof_side_row`), then `tof_sensors`: which sensors, which bus, frames read, INT edges and whether INT is used. If `floorcal` fails it says why: frames, valid zones, and the floor inliers for each turn of the board.
 7. **Left/right**: hold a sheet of paper in front of the robot's right side and look at `tof` (which rows or columns, see "ToF mounting"). The firmware takes left/right from the turn of the board that the floor fit found. If left and right are still swapped, change the setting *ToF distance sensor: left/right as checked on the Robofriend* (`col0Left`). Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
 
 ### Motor speed curves (`motorcal`)
@@ -408,7 +423,7 @@ The scripts behind these steps can still be run on their own (`floorplan/guide_r
 To judge what the distance sensor can contribute to the position while the robot drives, its data can be recorded during a normal drive.
 
 - `tofrec on` / `tofrec off` (or *Start recording* in the Robot tab, page *Service*). The recording also ends when the hub connection is lost.
-- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 478 bytes each (about 7 KB per second). Driving is not affected.
+- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 478 bytes each (about 7 KB per second). Driving is not affected. With a side sensor (v0.9.0) its frames come as well, with the tag `TOFS` and `"k":"side"` in the file; their points are drawn on the map, the replay of the guide correction leaves them out.
 - A frame holds the time, the pose (x, y, heading at the time of the frame), the state, and for each of the 64 zones the status and the measured point in the robot frame: x forward from the axle centre, y to the left, z above the floor, in mm. The floor fit and the sensor offset are already applied, so these are the same points the obstacle and wall detection use.
 - At the end of each frame is the uncorrected odometry (wheels and gyro only). *Test with recordings* replays the drive from it, so it does not matter whether the correction was on during the recording.
 - The recordings are also the basis for correcting the floor plan: the navigation editor (*Recordings*) and `floorplan/scan_overlay.py` lay them over the drawing (`floorplan/README.md`, "Correcting the plan with the robot's sensor").
@@ -487,7 +502,7 @@ Change a `GF_*` constant in `src/guide_fix.h` and the matching one at the top of
 - **The correction needs guide walls in view.** In open rooms, or where furniture hides the walls, nothing is corrected and the odometry drifts as before. A side wall does not correct the position along it. A wrongly drawn or wrongly marked guide wall pulls the robot off; the gate, the ambiguity check and the fit check catch most of that, not all.
 - **Not tried on the real robot yet.** Whether the real sensor gives clean enough wall lines at flat angles and 2 to 2.5 m is what recordings and `guide` will show.
 - **No absolute reference beyond the plan.** The pose is relative to the homebase; the guide walls only help if the homebase and the plan are right.
-- **IMU gaps:** reading a ToF frame blocks the I2C bus for about 25 ms. A second I2C bus (`Wire1`) for the MPU6050 would remove this.
+- **IMU gaps (old wiring only):** reading a ToF frame blocks the I2C bus for about 25 ms. With the two-sensor wiring (v0.9.0) the ToF sensors have their own bus and task, and the gyro is no longer held up.
 - **The wheel base and the gyro scale** are calibrated against each other. Gyro scale error (a few percent) is not corrected.
 
 ## Host tests

@@ -61,6 +61,14 @@ def main():
     check(rec.cells == {(48, -44): 1},
           f"a valid point at wall height lands in the right cell of the homebase frame; invalid ones are dropped: {rec.cells}")
 
+    # the side sensor (firmware 0.9.0): the same frame tagged "TOFS"; its points are drawn, the track is not extended
+    sdata = robot_recording.pack_frame(123500, 1600, -250, -90.5, "FOLLOW", False, {5: (5, 45, -1200, 300)}, side=True)
+    sframe = robot_recording.parse_frame(sdata)
+    n_track = len(rec.track)
+    rec.add(sframe)
+    check(sdata[:4] == b"TOFS" and sframe["k"] == "side" and "k" not in frame and len(rec.track) == n_track
+          and len(rec.cells) == 2, "a frame of the side sensor is read, its point drawn, the track left alone")
+
     # ---- recording a drive ----
     port = free_port()
     server = RemoteAudioServer(host="127.0.0.1", port=port, token=None, accept_audio=False)

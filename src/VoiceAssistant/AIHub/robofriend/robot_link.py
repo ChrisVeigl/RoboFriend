@@ -33,7 +33,7 @@ robot -> hub
              the stored route while a new one is recorded
   scan       v, n, followed by binary frames "SCAN" (same layout): the wall points the robot matched to
              guide walls lately (at most once a second)
-  binary frames "TOFR": the distance sensor while recording (robot_recording.py)
+  binary frames "TOFR" / "TOFS": the forward / side distance sensor while recording (robot_recording.py)
   settings   values {key: {v, mn, mx}}  (switches have only v)
   ack        id, ok, err      answer to a cmd with an id
   file_ok / file_error        name, err
@@ -619,7 +619,7 @@ class RobotLink:
 
         tag = data[:4].decode("ascii", "replace")
 
-        if tag == "TOFR":
+        if tag in ("TOFR", "TOFS"):                 # forward / side distance sensor
             frame = parse_frame(data)
             with self._lock:
                 if frame is not None and self.recording is not None and self.recording.open:

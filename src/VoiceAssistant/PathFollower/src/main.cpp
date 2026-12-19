@@ -23,8 +23,11 @@
  * Motors  : drive commands "D <left> <right> <duration>" on the USB serial port. The Raspberry Pi
  *           passes them on to the Teensy motor controller (src/Pi/python/pathFollowerModule.py).
  *
- * Wiring (see README.md):
- *   I2C (MPU6050 + VL53L5CX) : SDA 21, SCL 22, LPn 25
+ * Wiring (see README.md and hardware/tof_mount/README.md):
+ *   I2C bus 0 (Wire)  : SDA 21, SCL 22: MPU6050 (and the forward VL53L5CX in the old, single-sensor wiring)
+ *   I2C bus 1 (Wire1) : SDA 32, SCL 33: VL53L5CX forward (0x29) and side (0x2A, set at every start)
+ *   VL53L5CX LPn      : forward 25, side 26        INT: forward 34, side 35 (optional)
+ *   The firmware finds out at the start which wiring is there.
  *   Left  encoder: A 19, B 23           Right encoder: A 18, B 5   (internal pull-ups, see encoders.h)
  *
  * Serial commands (115200 baud): type "help".
@@ -61,7 +64,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.8.7"
+#define VERSION "0.9.0"
 
 // ============================================================================
 // CONFIGURATION
@@ -70,7 +73,12 @@
 // ---- Pins ----
 #define SDA_PIN 21
 #define SCL_PIN 22
-#define LPN_PIN 25         // VL53L5CX LPn (not connected on the Robofriend; the breakout keeps it high)
+#define LPN_PIN 25         // forward VL53L5CX: LPn (not connected in the old wiring; the board keeps it high)
+#define LPN_SIDE_PIN 26    // side VL53L5CX: LPn
+#define TOF_SDA_PIN 32     // second I2C bus (Wire1): both VL53L5CX, without the gyro
+#define TOF_SCL_PIN 33
+#define INT_PIN 34         // forward VL53L5CX: INT (frame ready, pulled low); input only, pulled up on the board
+#define INT_SIDE_PIN 35    // side VL53L5CX: INT
 // Encoder pins, wheel size, ticks per revolution and wheel base: src/encoders.h
 #include "encoders.h"
 
@@ -99,6 +107,10 @@
 
 // ---- I2C ----
 #define I2C_SPEED 400000   // MPU6050 limit
+#define TOF_I2C_SPEED 400000
+#define TOF_ADDR       0x29   // 7 bit, as the SparkFun library counts: the address after power-up
+#define TOF_ADDR_SIDE  0x2A   // given to the side sensor at every start; kept by it until its power is cut
+#define TOF_FRAME_US   66667  // 15 frames a second: a frame is measured over this time before INT
 
 // ---- IMU ----
 #define MPU_ADDR_PRIMARY    0x68
@@ -134,6 +146,16 @@
 //                    lines see the floor, close to each other: a few mm of noise tilt such a plane by 4 deg.)
 // Otherwise it is reported (fit_rejected, with the reason) and tried again while the robot stands still; the
 // robot does not drive by itself until a plane is used. It never drives with an assumed one.
+// The side sensor (second VL53L5CX, hardware/tof_mount/README.md). Until it gets a floor fit of its own its
+// points use this mounting: right of the forward sensor, looking to the right, turned with the pins at the
+// bottom (TOF_ROW0_IS_TOP). x, y: from the middle of the wheel axle, y + = left; z above the floor.
+#define TOF_SIDE_X_MM          45.0f
+#define TOF_SIDE_Y_MM          -200.0f
+#define TOF_SIDE_Z_MM          400.0f
+#define TOF_SIDE_YAW_DEG       -90.0f
+#define TOF_SIDE_PITCH_DEG     -12.0f
+#define TOF_SIDE_ROW0_TOP      true     // pins at the bottom
+#define TOF_SIDE_TRANSPOSED    true
 #define TOF_MOUNT_HEIGHT_MM    468.0f   // 47 cm, tape measure
 #define TOF_MOUNT_PITCH_DEG    -35.0f   // fitted on 2026-12-16 (it was -24 on 2026-12-14: the lid)
 #define FLOOR_HEIGHT_MIN_MM    380.0f
@@ -347,8 +369,19 @@ static bool     tofStale = true;
 static float    obstThr = 0;                  // stop distance in use (mm), for the events
 
 // Sensors
-SparkFun_VL53L5CX sensor;
+SparkFun_VL53L5CX sensor;                      // forward
 VL53L5CX_ResultsData measurementData;
+SparkFun_VL53L5CX sensorSide;                  // side (only with the two-sensor wiring)
+VL53L5CX_ResultsData sideData;
+static bool tofOnBus1 = false;                 // the forward sensor is on Wire1 (two-sensor wiring), not on Wire
+static bool tofSideAvailable = false;
+static bool tofIntOk[2] = {false, false};      // INT of the forward / side sensor is wired and works
+static volatile uint32_t g_intUs[2] = {0, 0};  // micros() of the last INT edge
+static volatile uint32_t g_intN[2] = {0, 0};   // INT edges since the start
+static volatile int32_t  g_tofLagUs[2] = {-1, -1};   // last frame: from INT to the start of its transfer (-1: no INT)
+static volatile uint32_t g_tofFrames[2] = {0, 0};    // frames read since the start
+static volatile uint32_t g_tofBeat = 0;        // millis() of the last round of the ToF task
+static TaskHandle_t tofTaskH = nullptr;
 #ifdef VL53L5CX_MAX_RESULTS_SIZE
 static_assert(VL53L5CX_MAX_RESULTS_SIZE == 316, "the VL53L5CX_DISABLE_* flags of platformio.ini are missing");
 #endif
@@ -374,6 +407,11 @@ static volatile uint32_t g_tofLastMs = 0;
 static volatile uint16_t g_tofSnap[64];
 static volatile uint8_t  g_tofSt[64];
 static volatile bool     g_tofRec = false;     // "tofrec on": every ToF frame is sent to the hub
+static volatile uint32_t g_sideSeq = 0;        // the side sensor's last frame (not used for driving yet)
+static volatile uint32_t g_sideLastMs = 0;
+static volatile uint16_t g_sideSnap[64];
+static volatile uint8_t  g_sideSt[64];
+static volatile float    g_sideYaw = 0;
 static FloorModel        fm;                   // written by control side, copied by sensor task
 
 // IMU filter state (sensor task only)
@@ -381,6 +419,11 @@ static float gyroBiasX = 0, gyroBiasY = 0, gyroBiasZ = 0;
 static float upX = 0, upY = 0, upZ = 1;          // unit "up" vector in the sensor frame (from the accelerometer)
 static unsigned long lastImuUs = 0;
 static float yawAccum = 0;
+// The last 64 gyro headings (every 5 ms: 0.32 s), to take the heading at the time a ToF frame was measured
+#define YAW_HIST 64
+static uint32_t yawHistUs[YAW_HIST];
+static float    yawHist[YAW_HIST];
+static int      yawHistN = 0;                  // entries written so far (the ring wraps)
 static volatile float g_yawRate = 0;            // rad/s, for "imu"
 static uint8_t  imuAddr = MPU_ADDR_PRIMARY;
 static int16_t  gyroHist[2][3];                 // the two previous gyro samples (spike filter)
@@ -762,7 +805,31 @@ static void updateImu() {
   rate = (((float)gx - gyroBiasX) * upX + ((float)gy - gyroBiasY) * upY + ((float)gz - gyroBiasZ) * upZ) * k;
   g_yawRate = rate;
   if (!still) yawAccum += rate * dt;                 // standing still: the heading does not change
+  portENTER_CRITICAL(&g_mux);
   g_yaw = yawAccum;
+  yawHistUs[yawHistN % YAW_HIST] = (uint32_t)now;
+  yawHist[yawHistN % YAW_HIST] = yawAccum;
+  yawHistN++;
+  portEXIT_CRITICAL(&g_mux);
+}
+
+// Gyro heading at the time `us` (micros()), interpolated; the current one if it is newer than the last sample
+// or older than the history
+static float yawAt(uint32_t us) {
+  float y = g_yaw;
+  portENTER_CRITICAL(&g_mux);
+  int n = yawHistN < YAW_HIST ? yawHistN : YAW_HIST;
+  for (int k = 1; k < n; k++) {                      // newest first
+    int i1 = (yawHistN - k) % YAW_HIST, i0 = (yawHistN - k - 1) % YAW_HIST;
+    int32_t a = (int32_t)(us - yawHistUs[i0]), b = (int32_t)(yawHistUs[i1] - us);
+    if (a >= 0 && b >= 0) {
+      uint32_t span = yawHistUs[i1] - yawHistUs[i0];
+      y = span ? yawHist[i0] + (yawHist[i1] - yawHist[i0]) * (float)a / (float)span : yawHist[i1];
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&g_mux);
+  return y;
 }
 
 // "imu": mounting, bias and the current rates, to check the gyro
@@ -787,27 +854,27 @@ static void printImu() {
 // its byte; a STOP condition then frees the bus.
 // ============================================================================
 
-static void i2cBusRecover() {
-  pinMode(SDA_PIN, INPUT_PULLUP);
-  pinMode(SCL_PIN, INPUT_PULLUP);
+static void i2cBusRecover(int sda, int scl, int bus) {
+  pinMode(sda, INPUT_PULLUP);
+  pinMode(scl, INPUT_PULLUP);
   delayMicroseconds(10);
-  if (digitalRead(SDA_PIN) == HIGH && digitalRead(SCL_PIN) == HIGH) return;     // bus free
-  bool sclStuck = digitalRead(SCL_PIN) == LOW;
-  pinMode(SCL_PIN, OUTPUT_OPEN_DRAIN);
+  if (digitalRead(sda) == HIGH && digitalRead(scl) == HIGH) return;     // bus free
+  bool sclStuck = digitalRead(scl) == LOW;
+  pinMode(scl, OUTPUT_OPEN_DRAIN);
   int pulses = 0;
-  for (; pulses < 9 && digitalRead(SDA_PIN) == LOW; pulses++) {
-    digitalWrite(SCL_PIN, LOW);  delayMicroseconds(10);
-    digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10);
+  for (; pulses < 9 && digitalRead(sda) == LOW; pulses++) {
+    digitalWrite(scl, LOW);  delayMicroseconds(10);
+    digitalWrite(scl, HIGH); delayMicroseconds(10);
   }
-  pinMode(SDA_PIN, OUTPUT_OPEN_DRAIN);                // STOP: SDA low -> high while SCL is high
-  digitalWrite(SDA_PIN, LOW);  delayMicroseconds(10);
-  digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10);
-  digitalWrite(SDA_PIN, HIGH); delayMicroseconds(10);
-  pinMode(SDA_PIN, INPUT_PULLUP);
-  pinMode(SCL_PIN, INPUT_PULLUP);
+  pinMode(sda, OUTPUT_OPEN_DRAIN);                    // STOP: SDA low -> high while SCL is high
+  digitalWrite(sda, LOW);  delayMicroseconds(10);
+  digitalWrite(scl, HIGH); delayMicroseconds(10);
+  digitalWrite(sda, HIGH); delayMicroseconds(10);
+  pinMode(sda, INPUT_PULLUP);
+  pinMode(scl, INPUT_PULLUP);
   delayMicroseconds(10);
-  emit("{\"i2c\":\"recovered\",\"pulses\":%d,\"scl_was_low\":%d,\"sda_now\":%d}",
-       pulses, sclStuck ? 1 : 0, digitalRead(SDA_PIN));
+  emit("{\"i2c\":\"recovered\",\"bus\":%d,\"pulses\":%d,\"scl_was_low\":%d,\"sda_now\":%d}",
+       bus, pulses, sclStuck ? 1 : 0, digitalRead(sda));
 }
 
 // ============================================================================
@@ -1226,7 +1293,8 @@ static void floorRetryTick() {
 // ToF processing (sensor task): obstacles and drop-offs relative to the floor plane
 // ============================================================================
 
-static void processTof() {
+// yaw: gyro heading at the time the frame was measured (from INT), else the current one
+static void processTof(float yaw = g_yaw) {
   FloorModel m;
   portENTER_CRITICAL(&g_mux);
   m = fm;
@@ -1300,25 +1368,70 @@ static void processTof() {
   g_tofMinMm = minObst;
   g_obstZone = obstZone; g_obstN = obstN; g_obstZ = obstZ; g_obstY = obstY;
   g_cliffMm = cliffOut;
-  g_tofYaw = g_yaw;
+  g_tofYaw = yaw;
   g_tofLastMs = millis();
   g_tofSeq = g_tofSeq + 1;
   portEXIT_CRITICAL(&g_mux);
 }
 
-// Sensor task: the only code that touches the I2C bus after setup()
+// The side sensor's frame: kept for "tof" and the recording (not used for driving yet)
+static void processSide(float yaw) {
+  portENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < 64; i++) { g_sideSnap[i] = sideData.distance_mm[i]; g_sideSt[i] = sideData.target_status[i]; }
+  g_sideYaw = yaw;
+  g_sideLastMs = millis();
+  g_sideSeq = g_sideSeq + 1;
+  portEXIT_CRITICAL(&g_mux);
+}
+
+// INT of the ToF sensors: the time of the falling edge = the end of a frame
+static void IRAM_ATTR onTofIntFwd()  { g_intUs[0] = micros(); g_intN[0] = g_intN[0] + 1; }
+static void IRAM_ATTR onTofIntSide() { g_intUs[1] = micros(); g_intN[1] = g_intN[1] + 1; }
+
+// Reads a frame of sensor k (0 forward, 1 side) if it has one. yaw: the gyro heading in the middle of the
+// frame, if INT tells when it ended (the transfer starts a few ms to tens of ms later); else the current one.
+static bool tofRead(int k, float& yaw) {
+  SparkFun_VL53L5CX& s = k ? sensorSide : sensor;
+  if (!s.isDataReady()) return false;
+  uint32_t t0 = micros();
+  bool got = s.getRangingData(k ? &sideData : &measurementData);
+  uint32_t us = micros() - t0;
+  if (us > g_tofReadUs) g_tofReadUs = us;
+  if (!got) return false;
+  g_tofFrames[k] = g_tofFrames[k] + 1;
+  yaw = g_yaw;
+  int32_t lag = -1;
+  if (tofIntOk[k]) {
+    uint32_t edge = g_intUs[k];
+    lag = (int32_t)(t0 - edge);
+    if (lag >= 0 && lag < TOF_FRAME_US) yaw = yawAt(edge - TOF_FRAME_US / 2);
+    else lag = -1;                                    // no edge for this frame: missed, or not wired after all
+  }
+  g_tofLagUs[k] = lag;
+  return true;
+}
+
+// Sensor task: the gyro, and the forward ToF sensor if it shares the gyro's bus (old wiring)
 static void sensorTask(void*) {
   for (;;) {
     g_sensBeat = millis();
     if (g_i2cQuiet) { vTaskDelay(5); continue; }       // a restart is coming: no transfer may be cut off
     if (imuAvailable) updateImu();
-    if (tofAvailable && sensor.isDataReady()) {
-      uint32_t t0 = micros();
-      bool got = sensor.getRangingData(&measurementData);
-      uint32_t us = micros() - t0;
-      if (us > g_tofReadUs) g_tofReadUs = us;
-      if (got) processTof();
-    }
+    float yaw;
+    if (tofAvailable && !tofOnBus1 && tofRead(0, yaw)) processTof(yaw);
+    vTaskDelay(1);
+  }
+}
+
+// ToF task: the sensors on the second bus. Reading a frame takes about 25 ms; in its own task, at a lower
+// priority, it no longer holds up the gyro (the I2C driver waits for the transfer without blocking the core).
+static void tofTask(void*) {
+  for (;;) {
+    g_tofBeat = millis();
+    if (g_i2cQuiet) { vTaskDelay(5); continue; }
+    float yaw;
+    if (tofAvailable && tofOnBus1 && tofRead(0, yaw)) processTof(yaw);
+    if (tofSideAvailable && tofRead(1, yaw)) processSide(yaw);
     vTaskDelay(1);
   }
 }
@@ -2404,10 +2517,10 @@ static void printHelp() {
 
 static void printStatus() {
   emit("{\"state\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th_deg\":%.1f,\"idx\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f,"
-       "\"blocked\":%d,\"cliff\":%d,\"imu\":%d,\"tof\":%d,\"floor\":%d,\"calibrated\":%d,\"marks\":%d,\"runs\":%d}",
+       "\"blocked\":%d,\"cliff\":%d,\"imu\":%d,\"tof\":%d,\"tof_side\":%d,\"floor\":%d,\"calibrated\":%d,\"marks\":%d,\"runs\":%d}",
        STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, curIdx,
        dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
-       imuAvailable ? 1 : 0, tofAvailable ? 1 : 0, fm.fitted ? 1 : 0, P.calibrated, path.nMarks, path.runs);
+       imuAvailable ? 1 : 0, tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, fm.fitted ? 1 : 0, P.calibrated, path.nMarks, path.runs);
 }
 
 static void printMarks() {
@@ -2449,6 +2562,27 @@ static void printTof() {
        asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, fm.transposed ? 1 : 0,
        tofPinsName(fm.row0Top, fm.transposed), tofAz0Left(fm.row0Top, fm.transposed) ? 1 : 0, cfg.col0Left ? 1 : 0,
        dbObst.hist[0], dbCliff.hist[0]);
+  if (tofSideAvailable) {
+    portENTER_CRITICAL(&g_mux);
+    for (int i = 0; i < 64; i++) { d[i] = g_sideSnap[i]; s[i] = g_sideSt[i]; }
+    portEXIT_CRITICAL(&g_mux);
+    for (int r = 0; r < 8; r++) {                     // the side sensor, the same way (its own key)
+      char ln[200];
+      int o = snprintf(ln, sizeof(ln), "{\"tof_side_row\":%d,\"mm\":[", r);
+      for (int c = 0; c < 8; c++) o += snprintf(ln + o, sizeof(ln) - o, c ? ",%u" : "%u", d[r * 8 + c]);
+      o += snprintf(ln + o, sizeof(ln) - o, "],\"st\":[");
+      for (int c = 0; c < 8; c++) o += snprintf(ln + o, sizeof(ln) - o, c ? ",%u" : "%u", s[r * 8 + c]);
+      snprintf(ln + o, sizeof(ln) - o, "]}");
+      emit("%s", ln);
+    }
+  }
+  // which sensors, on which bus; INT: wired and working, edges, and the last delay from INT to the transfer
+  emit("{\"tof_sensors\":{\"forward\":%d,\"side\":%d,\"bus\":%d,\"frames\":[%lu,%lu],\"int_ok\":[%d,%d],"
+       "\"int_edges\":[%lu,%lu],\"int_lag_ms\":[%.1f,%.1f],\"side_age_ms\":%ld}}",
+       tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, tofOnBus1 ? 1 : 0,
+       (unsigned long)g_tofFrames[0], (unsigned long)g_tofFrames[1], tofIntOk[0] ? 1 : 0, tofIntOk[1] ? 1 : 0,
+       (unsigned long)g_intN[0], (unsigned long)g_intN[1], g_tofLagUs[0] * 0.001f, g_tofLagUs[1] * 0.001f,
+       tofSideAvailable ? (long)(millis() - g_sideLastMs) : -1L);
 }
 
 // guide: what the pose correction against the guide surfaces did so far
@@ -2980,7 +3114,7 @@ static void sendStatus() {
   char b[1000];
   snprintf(b, sizeof(b),
     "{\"type\":\"status\",\"s\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"th\":%.1f,\"v\":%.0f,\"w\":%.2f,\"idx\":%d,"
-    "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"imu\":%d,"
+    "\"tgt\":\"%s\",\"at\":\"%s\",\"obst\":%.0f,\"cliff\":%.0f,\"blk\":%d,\"clf\":%d,\"fl\":%d,\"tof\":%d,\"tofs\":%d,\"imu\":%d,"
     "\"cal\":%d,\"pu\":%d,\"nm\":%d,\"pv\":%lu,\"sv\":%lu,\"ev\":%lu,\"src\":\"%s\",\"rssi\":%d,"
     "\"nav\":{\"ok\":%d,\"crc\":%lu,\"nodes\":%d,\"edges\":%d,\"grid\":%d,\"guides\":%d,\"doors\":%d},"
     "\"gf\":{\"on\":%d,\"n\":%lu,\"blind\":%.0f,\"sum\":%.0f,\"bad\":%lu},"
@@ -2989,7 +3123,7 @@ static void sendStatus() {
     "\"rec\":%d,\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
-    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, (int)poseUnsure, path.nMarks,
+    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, (int)poseUnsure, path.nMarks,
     (unsigned long)pathVer, (unsigned long)hitVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
@@ -3074,7 +3208,9 @@ static void sendHits() {
 }
 
 // Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 478 bytes).
-//   "TOFR", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
+// "TOFR" for the forward sensor, "TOFS" for the side sensor (from firmware 0.9.0; the same layout, its points from
+// the mounting TOF_SIDE_*, flags bit 0 = 0).
+//   "TOFR" / "TOFS", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
 //   uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones (row * 8 + column):
 //   uint8 status (5 = valid), int16 x, y, z in mm: the point in the robot frame (x forward from the axle
 //   centre, y left, z above the floor); 0 0 0 without a distance.
@@ -3082,20 +3218,38 @@ static void sendHits() {
 //   (start of the robot). With it, other settings of the guide correction can be tried out on the recording.
 #define TOFREC_HEAD  20
 #define TOFREC_BYTES (TOFREC_HEAD + 64 * 7 + 10)
-static uint32_t tofRecSeq = 0;
+static uint32_t tofRecSeq = 0, sideRecSeq = 0;
 
-static void sendTofRec() {
+// Point of zone (r, c) of the side sensor at distance d, robot frame (as zoneRobot + TOF_OFFSET_X_MM forward)
+static void sideRobot(int r, int c, float d, float& x, float& y, float& z) {
+  float v[3];
+  zoneDir(r, c, TOF_SIDE_ROW0_TOP, v, TOF_SIDE_TRANSPOSED);   // sensor frame: x along its axis, y left, z up
+  const float p = TOF_SIDE_PITCH_DEG * DEG_TO_RAD, w = TOF_SIDE_YAW_DEG * DEG_TO_RAD;
+  float xp = v[0] * cosf(p) - v[2] * sinf(p), zp = v[0] * sinf(p) + v[2] * cosf(p);
+  x = TOF_SIDE_X_MM + d * (xp * cosf(w) - v[1] * sinf(w));
+  y = TOF_SIDE_Y_MM + d * (xp * sinf(w) + v[1] * cosf(w));
+  z = TOF_SIDE_Z_MM + d * zp;
+}
+
+static void sendTofRec(bool side) {
   uint32_t seq;
   float yawF;
   uint16_t d[64];
   uint8_t st[64];
   FloorModel m;
   portENTER_CRITICAL(&g_mux);
-  seq = g_tofSeq; yawF = g_tofYaw; m = fm;
-  for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; st[i] = g_tofSt[i]; }
+  m = fm;
+  if (side) {
+    seq = g_sideSeq; yawF = g_sideYaw;
+    for (int i = 0; i < 64; i++) { d[i] = g_sideSnap[i]; st[i] = g_sideSt[i]; }
+  } else {
+    seq = g_tofSeq; yawF = g_tofYaw;
+    for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; st[i] = g_tofSt[i]; }
+  }
   portEXIT_CRITICAL(&g_mux);
-  if (seq == tofRecSeq) return;
-  tofRecSeq = seq;
+  uint32_t& sent = side ? sideRecSeq : tofRecSeq;
+  if (seq == sent) return;
+  sent = seq;
 
   static uint8_t buf[TOFREC_BYTES];
   uint8_t* q = buf;
@@ -3106,16 +3260,17 @@ static void sendTofRec() {
   };
   auto put32 = [&q](uint32_t v) { for (int i = 0; i < 4; i++) { *q++ = v & 0xFF; v >>= 8; } };
 
-  memcpy(q, "TOFR", 4); q += 4;
+  memcpy(q, side ? "TOFS" : "TOFR", 4); q += 4;
   put32(millis());
   put32((uint32_t)(int32_t)lroundf(pose.x));
   put32((uint32_t)(int32_t)lroundf(pose.y));
   put16(lroundf(wrapPi(P.yawSign * (yawF - yawRef)) * RAD_TO_DEG * 100.0f));
   *q++ = (uint8_t)state;
-  *q++ = m.fitted ? 1 : 0;
+  *q++ = (!side && m.fitted) ? 1 : 0;
   for (int i = 0; i < 64; i++) {
     float xr = 0, yr = 0, zr = 0;
-    if (d[i] >= 20) { zoneRobot(m, i / 8, i % 8, d[i], xr, yr, zr); xr += TOF_OFFSET_X_MM; }
+    if (d[i] >= 20 && side) sideRobot(i / 8, i % 8, d[i], xr, yr, zr);
+    else if (d[i] >= 20) { zoneRobot(m, i / 8, i % 8, d[i], xr, yr, zr); xr += TOF_OFFSET_X_MM; }
     *q++ = st[i];
     put16(lroundf(xr)); put16(lroundf(yr)); put16(lroundf(zr));
   }
@@ -3432,7 +3587,8 @@ static void linkTick() {
     sendHits();
   }
   if (settingsSendReq) { settingsSendReq = false; sendSettings(); }
-  if (g_tofRec && tofAvailable) sendTofRec();
+  if (g_tofRec && tofAvailable) sendTofRec(false);
+  if (g_tofRec && tofSideAvailable) sendTofRec(true);
 }
 
 static void linkTask(void*) {
@@ -3507,6 +3663,86 @@ static void processLinkRequests() {
 // SETUP / LOOP
 // ============================================================================
 
+// ============================================================================
+// ToF sensors at the start: which wiring is there, addresses, INT (hardware/tof_mount/README.md)
+// ============================================================================
+
+static bool i2cAnswers(TwoWire& w, uint8_t addr) {
+  w.beginTransmission(addr);
+  return w.endTransmission() == 0;
+}
+
+// Loads the sensor's firmware (about 2.5 s at 400 kHz) and sets it up; ranging starts later
+static bool tofSetup(SparkFun_VL53L5CX& s, uint8_t addr, TwoWire& w) {
+  if (!s.begin(addr, w)) return false;
+  s.setResolution(64);
+  s.setRangingFrequency(15);
+  // Continuous mode: the emitter is on for the whole frame (the default, autonomous mode, only for a short
+  // integration time). Needed for the floor ahead: at a shallow angle it returns only a weak echo.
+  s.setRangingMode(SF_VL53L5CX_RANGING_MODE::CONTINUOUS);
+  return true;
+}
+
+// Two-sensor wiring: both VL53L5CX on Wire1 (32/33), the side one moved to 0x2A while the forward one is held
+// off the bus with its LPn. Old wiring: the forward sensor on Wire (21/22) with the gyro. Whatever answers on
+// Wire1 is used; the forward sensor is looked for on Wire only if it is not there.
+static void tofBegin() {
+  pinMode(LPN_PIN, OUTPUT);       digitalWrite(LPN_PIN, LOW);       // both off the bus
+  pinMode(LPN_SIDE_PIN, OUTPUT);  digitalWrite(LPN_SIDE_PIN, LOW);
+  delay(10);
+  i2cBusRecover(TOF_SDA_PIN, TOF_SCL_PIN, 1);
+  Wire1.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_SPEED);
+
+  // side sensor, alone on the bus: still at 0x2A from an earlier start (no power cut), or at 0x29
+  digitalWrite(LPN_SIDE_PIN, HIGH);
+  delay(10);
+  uint8_t sideAt = i2cAnswers(Wire1, TOF_ADDR_SIDE) ? TOF_ADDR_SIDE : i2cAnswers(Wire1, TOF_ADDR) ? TOF_ADDR : 0;
+  if (sideAt) {
+    tofSideAvailable = tofSetup(sensorSide, sideAt, Wire1) &&
+                       (sideAt == TOF_ADDR_SIDE || sensorSide.setAddress(TOF_ADDR_SIDE));
+    if (!tofSideAvailable) emit("{\"error\":\"tof_side_init_failed\",\"addr\":%u}", sideAt);
+  }
+
+  // forward sensor: on Wire1 (two-sensor wiring), else on Wire (old wiring, LPn not connected)
+  digitalWrite(LPN_PIN, HIGH);
+  delay(10);
+  tofOnBus1 = i2cAnswers(Wire1, TOF_ADDR);
+  tofAvailable = tofSetup(sensor, TOF_ADDR, tofOnBus1 ? Wire1 : Wire);
+  if (tofAvailable) sensor.startRanging();
+  if (tofSideAvailable) sensorSide.startRanging();
+  emit("{\"status\":\"tof\",\"forward\":%d,\"side\":%d,\"bus\":%d,\"note\":\"%s\"}",
+       tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, tofOnBus1 ? 1 : 0,
+       tofOnBus1 ? "two-sensor wiring: ToF on SDA 32 / SCL 33, the gyro alone on 21 / 22"
+                 : "old wiring: forward ToF with the gyro on SDA 21 / SCL 22");
+  if (tofAvailable) emit("{\"status\":\"tof_ready\"}");
+  else emit("{\"error\":\"tof_init_failed\"}");
+
+  // INT: listen on both pins of the sensors on Wire1; tofIntCheck() decides after the first frames whether
+  // the edges belong to the frames (an open input-only pin may pick up noise instead)
+  if (tofAvailable && tofOnBus1) { pinMode(INT_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_PIN), onTofIntFwd, FALLING); }
+  if (tofSideAvailable) { pinMode(INT_SIDE_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_SIDE_PIN), onTofIntSide, FALLING); }
+}
+
+// Main loop: after 30 frames of a sensor, are there as many INT edges as frames? Then INT gives the frame time;
+// if not, it is switched off for that sensor. Reported once ("tof_int").
+static bool tofIntDecided[2] = {false, false};
+static void tofIntCheck() {
+  const bool present[2] = {tofAvailable && tofOnBus1, tofSideAvailable};
+  const int pins[2] = {INT_PIN, INT_SIDE_PIN};
+  for (int k = 0; k < 2; k++) {
+    if (!present[k] || tofIntDecided[k]) continue;
+    uint32_t frames = g_tofFrames[k], edges = g_intN[k];
+    if (frames < 30 && edges < 1000) continue;
+    tofIntDecided[k] = true;
+    bool ok = frames >= 30 && edges * 10 >= frames * 8 && edges * 10 <= frames * 13;
+    if (!ok) detachInterrupt(digitalPinToInterrupt(pins[k]));
+    tofIntOk[k] = ok;
+    emit("{\"status\":\"tof_int\",\"sensor\":\"%s\",\"pin\":%d,\"ok\":%d,\"frames\":%lu,\"edges\":%lu%s}",
+         k ? "side" : "forward", pins[k], ok ? 1 : 0, (unsigned long)frames, (unsigned long)edges,
+         ok ? "" : ",\"note\":\"not wired or not working: frames are timed when they are read\"");
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(800);
@@ -3540,25 +3776,10 @@ void setup() {
   encodersInit();
 
   // I2C + sensors
-  pinMode(LPN_PIN, OUTPUT);
-  digitalWrite(LPN_PIN, HIGH);
-  delay(10);
-  i2cBusRecover();                                    // a sensor may still hold SDA low after a restart
+  i2cBusRecover(SDA_PIN, SCL_PIN, 0);                 // a sensor may still hold SDA low after a restart
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(I2C_SPEED);
-
-  if (sensor.begin()) {
-    sensor.setResolution(64);
-    sensor.setRangingFrequency(15);
-    // Continuous mode: the emitter is on for the whole frame (the default, autonomous mode, only for a short
-    // integration time). Needed for the floor ahead: at a shallow angle it returns only a weak echo.
-    sensor.setRangingMode(SF_VL53L5CX_RANGING_MODE::CONTINUOUS);
-    sensor.startRanging();
-    tofAvailable = true;
-    emit("{\"status\":\"tof_ready\"}");
-  } else {
-    emit("{\"error\":\"tof_init_failed\"}");
-  }
+  tofBegin();
 
   imu = MPU6050(MPU_ADDR_PRIMARY);
   imu.initialize();
@@ -3583,6 +3804,8 @@ void setup() {
 
   floorFallback();                                    // valid model before the sensor task starts
   xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, nullptr, 2, &sensorTaskH, 0);
+  if (tofOnBus1 || tofSideAvailable)
+    xTaskCreatePinnedToCore(tofTask, "tof", 6144, nullptr, 1, &tofTaskH, 0);
 
   // Fit the real floor plane (robot standing still on the homebase)
   if (tofAvailable) {
@@ -3607,6 +3830,7 @@ void setup() {
 
 void loop() {
   diagTick();
+  tofIntCheck();
   // Firmware update over WiFi in progress: robot stopped, no commands until the restart
   static bool otaWas = false;
   static uint8_t otaShown = 0;

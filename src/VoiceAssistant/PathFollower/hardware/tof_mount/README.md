@@ -5,8 +5,9 @@ off the chest lid. Nothing of this is built or tried on the robot yet. The numbe
 geometric study on the real floor plan (`layout_study.py`, results in `layout_study.json`), not from
 measurements. The mounting plate itself is designed separately; the requirements for it are below.
 
-Firmware 0.8.7 already handles the boards turned with their pins at the bottom (see "Sensor orientation").
-The firmware for the second sensor is not written yet.
+Firmware 0.8.7 handles the boards turned with their pins at the bottom (see "Sensor orientation").
+Firmware 0.9.0 reads both sensors with the wiring below (and still works with the old wiring). It records and
+shows the side sensor but does not use it for driving yet: see "Firmware" at the end.
 
 ## Why the correction still goes wrong
 
@@ -169,19 +170,21 @@ Wire **each board's LPn to its own ESP32 pin**, directly, with no resistor (both
 firmware drives them as outputs. While the ESP32 starts, before the firmware runs, its pins float: the
 pull-ups keep both sensors on, and both answer at 0x29. That is harmless as long as nobody talks to them.
 
-What the firmware will do at every start:
+What the firmware does at every start (from 0.9.0, `tofBegin()` in `main.cpp`):
 
 1. GPIO 25 and 26 low: both sensors off the bus. Wait 10 ms.
 2. GPIO 26 high (side sensor). Ask at 0x2A: if it answers, it still has its address from an earlier start
    without a power cut. If not, talk to it at 0x29 and give it 0x2A.
-3. GPIO 25 high (forward sensor). It stays at 0x29.
-4. Load the firmware into both and start them (about 2.5 s each at 400 kHz; `Wire1` can run at 1 MHz for
-   this).
+3. GPIO 25 high (forward sensor). If it answers at 0x29 on the second bus, this is the two-sensor wiring.
+   If not, the forward sensor is looked for on 21/22 with the gyro (the old wiring, LPn not connected).
+4. Load the firmware into both and start them (about 2.5 s each at 400 kHz).
+5. Report it: `{"status":"tof","forward":1,"side":1,"bus":1}` (`bus` 1 = the second bus). A side sensor that
+   answers but cannot be set up is reported as `tof_side_init_failed`.
 
-The SparkFun library counts addresses in 8 bits: 0x52 for 0x29 and 0x54 for 0x2A.
+The SparkFun library takes 7-bit addresses, as written here (0x29, 0x2A).
 
-Until that firmware exists, do not connect the second board: with only the present firmware, both would
-answer at 0x29.
+Firmware before 0.9.0 knows only the old wiring: do not connect the second board to it, both would answer
+at 0x29.
 
 ### INT: when the frame was measured
 
@@ -190,11 +193,17 @@ the board, so wire it **straight to the ESP32 pin**: GPIO 34 for the forward sen
 sensor, nothing else. GPIO 34 and 35 have no pull-ups of their own and need none here. If the cable is long
 and the edge turns out slow, add 10 kΩ to 3.3 V at the ESP32.
 
-The firmware will catch the falling edge (`attachInterrupt(..., FALLING)`) and note the time. A frame is
-measured over the 66 ms before INT, so the robot's pose is taken at the middle of that interval, not at the
-time the frame is read (which can be 25 ms or more later). This removes the timing offset that bent lines
-while turning (see the commit of v0.8.6). It also lets the firmware read a sensor only when it has a frame,
-instead of asking it over the bus. Wire INT even if the first firmware still polls.
+The firmware (0.9.0) catches the falling edge and notes the time. A frame is measured over the 66 ms before
+INT, so its heading is taken from the gyro history at the middle of that interval, not when the frame is read
+(which can be 25 ms or more later). This addresses the timing offset that bent lines while turning (see the
+commit of v0.8.6). The position at that time is not corrected yet (at 0.1 m/s, 50 ms are 5 mm).
+
+An INT pin that is not connected floats and may pick up noise, so INT is used only if it proves itself: after
+30 frames of a sensor, there must be about as many edges as frames (0.8 to 1.3 per frame). Otherwise the
+interrupt is switched off for that sensor and its frames are timed when they are read, as before. The result
+is reported once: `{"status":"tof_int","sensor":"side","pin":35,"ok":1,...}`; `tof` shows the count and the
+last delay from INT to the transfer (`tof_sensors`). The sensors are still read when they say so over the bus;
+INT only gives the time.
 
 ### Power
 
@@ -220,13 +229,26 @@ limitation). Two sensors on that bus would make it twice as bad. With the gyro a
 disappear. Two frames of 316 bytes, 15 times a second, use about a quarter of `Wire1` at 400 kHz. One ToF
 per bus would avoid the address change but leave one ToF on the gyro's bus.
 
-## Firmware plan for the second sensor (not written yet)
+## Firmware
+
+**Done in 0.9.0:** wiring detection, both buses, the address change, a ToF task of its own (the gyro is no
+longer held up by frame transfers), INT timestamps, the side sensor's frames in `tof` (`tof_side_row`), in
+the recording (`TOFS`) and on the map of the voice assistant. Its points use the fixed mounting `TOF_SIDE_*`
+in `main.cpp` (x 45 mm, y -200 mm, 400 mm high, yaw -90°, 12° down, pins at the bottom): change those to
+the real mount. The replay of the guide correction leaves its frames out.
+
+**Bench test after wiring:** after the start, the log must show `"status":"tof"` with `forward 1, side 1,
+bus 1`, and a few seconds later `tof_int` for each sensor (`ok 1` if INT is wired). `tof` must show both
+frames; a hand in front of the side sensor must change `tof_side_row`. A recording (`tofrec on`) with the
+robot standing beside a wall must draw that wall on the map, on the right side, at the right distance.
+
+**Still to do:**
 
 1. **One pipeline, two sensors.** Each sensor gets its own position on the robot (forward offset, sideways
    offset: about -200 mm for the side sensor, height) and its own yaw: 0° forward, -90° side. Each fits its
    own floor plane (pitch, roll, height, turn of the board) and stores its own reference. Every zone becomes
-   a robot-frame point as now. Frames and recordings carry the sensor id. The hub, `guide_replay.py` and
-   the scan overlay learn to read two sensors.
+   a robot-frame point as now. (Frames and recordings already carry the sensor; the hub and the scan
+   overlay already read both.)
 2. **Yaw calibration of the side sensor.** This is the one number that matters most: a 1° error in its yaw
    is a 1° heading error at every correction. The floor fit cannot find it. Drive 2 m straight beside a long
    guide wall: the wall must come out parallel to the gyro track. Store the yaw like the floor reference
@@ -238,7 +260,7 @@ per bus would avoid the address change but leave one ToF on the gyro's bus.
 4. **Along the path from edges.** Where the side sensor's wall line ends at a door jamb or a corner of a
    guide wall, that end point fixes the position along the wall. The guide walls already have their ends;
    door frames are in the map since v0.8.
-5. **Frame time from INT**, as above.
+5. **Frame time from INT** for the position too, not only the heading.
 6. **The forward sensor** keeps obstacles, drop-offs and walls ahead. The side sensor adds a look before the
    robot turns on the spot towards its side.
 

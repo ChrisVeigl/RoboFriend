@@ -19,13 +19,14 @@
 #define HIGH 1
 #define LOW 0
 #define CHANGE 3
+#define FALLING 2
 #define F(x) x
 unsigned long millis(); unsigned long micros(); void delay(unsigned long); void delayMicroseconds(unsigned int); long random(long);
 #include <algorithm>
 using std::min; using std::max;                // the ESP32 core provides min/max as templates too
 uint32_t esp_random();
 void pinMode(uint8_t,uint8_t); void digitalWrite(uint8_t,uint8_t); int digitalRead(uint8_t); int digitalPinToInterrupt(int);
-void attachInterruptArg(uint8_t, void(*)(void*), void*, int);
+void attachInterruptArg(uint8_t, void(*)(void*), void*, int); void attachInterrupt(uint8_t, void(*)(), int); void detachInterrupt(uint8_t);
 void ledcSetup(int,int,int); void ledcAttachPin(int,int); void ledcWrite(int,uint32_t);
 struct portMUX_TYPE { int x; };
 #define portMUX_INITIALIZER_UNLOCKED {0}
