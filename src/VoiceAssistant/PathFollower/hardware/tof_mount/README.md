@@ -78,12 +78,67 @@ looking straight to the right (90°), tilted 12° down.**
 - **What the outward pair would have going for it:** symmetric, and a guide wall in view 5 to 8 % more
   often. But it sees those walls at 20 to 45° incidence, and the heading is what is missing.
 
+## A third sensor looking left (planned)
+
+Once the right sensor works on the robot, a third VL53L5CX about 20 cm to the **left** of the forward sensor,
+looking 90° to the left and tilted 12° down, mirrors it. Same study, same paths:
+
+| Layout | heading < 1° | < 2° | < 4° | across | along | longest without heading |
+|---|---|---|---|---|---|---|
+| forward + right | 17 % | 34 % | 39 % | 51 % | 21 % | 6.7 m |
+| forward + left | 17 % | 36 % | 40 % | 50 % | 19 % | 6.7 m |
+| **forward + right + left** | **30 %** | **52 %** | **57 %** | **67 %** | **25 %** | **6.3 m** |
+| right + left, no forward sensor | 29 % | 48 % | 53 % | 62 % | 17 % | 6.3 m |
+
+- **Heading on half the path** (under 2°) instead of a third; under 1° nearly doubles.
+- **Both walls of a corridor at once:** the distance to both and two independent wall lines. The lateral
+  position no longer depends on the corridor's width in the map being exact, which is why the correction
+  between parallel walls is limited to the direction across them today.
+- **No preferred driving direction:** with one side sensor a route is covered well one way and poorly the
+  other way.
+- **The two yaw calibrations check each other:** in a corridor both walls must come out parallel.
+- **What it does not fix:** the longest stretches without any heading shrink only from 6.7 to 6.3 m. They
+  are open areas with no guide wall within 2.5 m; there more guide walls help, not more sensors.
+- **The forward sensor stays:** without it the side pair gives almost the same heading, but no obstacle and
+  no drop-off detection.
+
+**Same bus, no alternating needed.** A frame is 316 bytes, about 8 to 10 ms on the bus at 400 kHz (the
+status shows the measured time as `tofus`). Three sensors at 15 frames a second use about 40 % of `Wire1`
+at 400 kHz, under 20 % at 1 MHz, which the sensors support. Left and right look in opposite directions and
+cannot disturb each other. Taking turns would only halve each side's frame rate. If the bus turns out
+tight, the side sensors can run at 10 frames a second each.
+
+What does cost bus time with three sensors is **asking whether a frame is ready**: a short transfer per
+sensor every few milliseconds. From firmware 0.9.1 a sensor is asked only from 50 ms after its last frame on
+(a frame takes 66 ms), or right after its INT edge if INT is wired.
+
+**Wiring of the left sensor:** like the right one, on `Wire1`.
+
+| Board pin | Left sensor |
+|---|---|
+| VIN, GND, SDA, SCL | as the other two (3.3 V regulator, GPIO 32 / 33) |
+| LPn | **GPIO 27** |
+| INT | **GPIO 13** |
+| address | **0x2B**, set at every start like 0x2A for the right one |
+
+GPIO 36 and 39 are free inputs too, but not usable for INT: the ESP32 produces false interrupts on them
+while WiFi is on. The cable gets two more cores (LPn L, INT L).
+
+**Current:** three sensors draw about 300 mA, up to 450 mA, at 3.3 V. Use a **1 A** step-down regulator
+(for example Pololu D24V10F3) instead of the 500 mA one. From the 5 V rail that is about 0.25 to 0.35 A.
+
+**Firmware:** from 0.9.1 the side sensors are handled as a list (right, left), each with its own mounting,
+floor fit, yaw calibration and recording tag (`TOFS` right, `TOFL` left). A left sensor that answers at
+start is used like the right one.
+
 ## Requirements for the mount
 
 - **Height:** both sensor centres about 400 mm above the floor (the floor fit measures the exact value).
 - **Forward sensor:** on the centre line, tilted 20° down, looking straight ahead.
 - **Side sensor:** about 200 mm to the right of the forward sensor, at about the same distance in front of
-  the axle, looking 90° to the right, tilted 12° down.
+  the axle, looking 90° to the right, tilted 12° down. **Left sensor (planned):** the mirror image, about
+  200 mm to the left, looking 90° to the left. Leave room for it, and check that the panel does not block
+  its view either; the exact position goes into its mounting values (`TOF_LEFT_*`).
 - **Clear view:** nothing of the mount, the robot or the panel within about 34° of either sensor's axis
   (the field of view is 45° x 45°, 65° across the diagonal: half of that is 32.5°). A recess or a frame
   around the board must not rise above the sensor window inside that cone.
@@ -136,7 +191,7 @@ Put the gyro and the two ToF sensors on **separate I2C buses**. The ESP32 has tw
 | Bus | Pins | Speed | Devices |
 |---|---|---|---|
 | `Wire` | SDA 21, SCL 22 (as now) | 400 kHz | MPU6050 only |
-| `Wire1` | SDA 32, SCL 33 | 400 kHz (1 MHz possible) | both VL53L5CX: forward 0x29, side 0x2A |
+| `Wire1` | SDA 32, SCL 33 | 400 kHz (1 MHz possible) | the VL53L5CX: forward 0x29, right 0x2A (left 0x2B, planned) |
 
 Connections of each Pololu 3417 (8 pins; 6 are used):
 
@@ -209,9 +264,9 @@ INT only gives the time.
 
 The carrier shifts SDA and SCL to its **VIN** level and pulls them up to VIN. VIN must therefore be 3.3 V,
 or the ESP32 pins see 5 V. Each sensor draws about 100 mA, up to 150 mA. The Lolin32's 3.3 V regulator
-already feeds the ESP32 and its WiFi, and the reset logged on 2026-12-14 was a brownout. So feed both
-sensors from a small 5 V to 3.3 V step-down regulator of 500 mA or more (for example a Pololu D24V5F3),
-with a common ground. Add 100 µF and 100 nF near the sensors.
+already feeds the ESP32 and its WiFi, and the reset logged on 2026-12-14 was a brownout. So feed the
+sensors from a small 5 V to 3.3 V step-down regulator: 500 mA or more for two (for example a Pololu
+D24V5F3), **1 A for three** (D24V10F3), with a common ground. Add 100 µF and 100 nF near the sensors.
 
 ### Cable
 
@@ -224,10 +279,11 @@ with a common ground. Add 100 µF and 100 nF near the sensors.
 
 ### Why two buses
 
-Reading a frame blocks the bus for about 25 ms. Today the gyro shares it, and its readings wait (a known
-limitation). Two sensors on that bus would make it twice as bad. With the gyro alone on `Wire` the gaps
-disappear. Two frames of 316 bytes, 15 times a second, use about a quarter of `Wire1` at 400 kHz. One ToF
-per bus would avoid the address change but leave one ToF on the gyro's bus.
+Reading a frame blocks the bus (the status shows how long as `tofus`: up to 25 ms with the full frame
+before 0.8.4, about 8 to 10 ms for the 316 bytes read now). Today the gyro shares the bus, and its readings
+wait (a known limitation). Two or three sensors on that bus would make it worse. With the gyro alone on
+`Wire` the gaps disappear. Two frames 15 times a second use about a quarter of `Wire1` at 400 kHz, three
+about 40 %. One ToF per bus would avoid the address change but leave one ToF on the gyro's bus.
 
 ## Firmware
 
@@ -237,32 +293,49 @@ the recording (`TOFS`) and on the map of the voice assistant. Its points use the
 in `main.cpp` (x 45 mm, y -200 mm, 400 mm high, yaw -90°, 12° down, pins at the bottom): change those to
 the real mount. The replay of the guide correction leaves its frames out.
 
-**Bench test after wiring:** after the start, the log must show `"status":"tof"` with `forward 1, side 1,
-bus 1`, and a few seconds later `tof_int` for each sensor (`ok 1` if INT is wired). `tof` must show both
+**Bench test after wiring:** after the start, the log must show `"status":"tof"` with `forward 1, right 1,
+bus 1` (from 0.9.1; `left 1` with the third sensor), and a few seconds later `tof_int` for each sensor (`ok 1` if INT is wired). `tof` must show both
 frames; a hand in front of the side sensor must change `tof_side_row`. A recording (`tofrec on`) with the
 robot standing beside a wall must draw that wall on the map, on the right side, at the right distance.
 
+**Done in 0.9.1:** the side sensors as a list (right, and left if wired), each with its own position
+(`TOF_RIGHT_*`, `TOF_LEFT_*`), floor fit and yaw; the poll throttle for three sensors on one bus; the yaw
+calibration (`yawcal`); recordings `TOFS` (right) and `TOFL` (left). The floor fit and the calibrated yaw of
+each side sensor are kept in `/side.bin`.
+
+**Floor fit of a side sensor.** As for the forward sensor (four turns of the board), with its own limits:
+300–550 mm high, pitch -35° to -2°, roll within 6°, at least 16 floor zones on 3 lines. A side sensor often has
+a wall in view, and the lowest zones of the wall are within the loose tolerance of the plane fit; a plane
+tilted towards the wall then holds more zones than the floor. So the floor zones are chosen by how well they
+fit a plane (squared misfits, capped at a tight tolerance), and only those go into the fit. In the host test,
+a sensor at 415 mm, 14° down and 1.5° roll, with a wall 1.8 m away, comes out exact; with a wall 0.6 m away
+too little floor is in view, and the fit in use stays. The fit is for the z of each point (what is wall, what
+is floor) and to notice a loose sensor (`yaw_cal_stale`); it does not give the yaw.
+
+**Yaw calibration.** Per frame: the wall line in the sensor's horizontal frame (points 100–600 mm above the
+floor, within 2.5 m; a line through at least 12 of them, 300 mm long, rms ≤ 12 mm): its distance ρ and the
+direction γ of its normal. With the sensor's position P (odometry plus the mounting, turned by the heading)
+and the believed direction ψ (heading + yaw), the wall in the odometry frame is the line n(φ)·P + ρ = c.
+ρ and P do not depend on the yaw, so φ (the true direction of the wall's normal) is found from the distances
+alone: the φ for which ρ + n(φ)·P is most nearly the same in every frame. The yaw error is the mean of
+ψ + γ − φ. This needs the sensor to move along the wall (1.2 m or more): standing still, nothing tells φ
+apart. Frames while turning (> 3°/s) or without movement are left out; frames far off the wall line (a door,
+a chair) are dropped once. The heading comes from the gyro, so a gyro drift during the run (about 0.1° in
+10 s) is part of the result. In the host test a 1.2° error is found within 0.01°, both driving parallel and
+at 1.5° to the wall.
+
 **Still to do:**
 
-1. **One pipeline, two sensors.** Each sensor gets its own position on the robot (forward offset, sideways
-   offset: about -200 mm for the side sensor, height) and its own yaw: 0° forward, -90° side. Each fits its
-   own floor plane (pitch, roll, height, turn of the board) and stores its own reference. Every zone becomes
-   a robot-frame point as now. (Frames and recordings already carry the sensor; the hub and the scan
-   overlay already read both.)
-2. **Yaw calibration of the side sensor.** This is the one number that matters most: a 1° error in its yaw
-   is a 1° heading error at every correction. The floor fit cannot find it. Drive 2 m straight beside a long
-   guide wall: the wall must come out parallel to the gyro track. Store the yaw like the floor reference
-   and check it again with a command.
-3. **Single-frame lines from the side sensor.** Fit the wall line in each frame and require 5 or more
-   columns on it. That gives the distance to the wall and the heading, without collecting points over
-   0.6 m. Average the heading corrections over about 1 s and apply them gently, as now. The gate,
-   ambiguity and fit checks of `guide_fix.h` stay.
-4. **Along the path from edges.** Where the side sensor's wall line ends at a door jamb or a corner of a
+1. **Single-frame lines from the side sensors** for the correction while driving. The wall line of the yaw
+   calibration (`sideWallLine`) already gives the distance to the wall and its direction per frame. Average
+   the heading corrections over about 1 s and apply them gently, as now. The gate, ambiguity and fit checks
+   of `guide_fix.h` stay.
+2. **Along the path from edges.** Where the side sensor's wall line ends at a door jamb or a corner of a
    guide wall, that end point fixes the position along the wall. The guide walls already have their ends;
    door frames are in the map since v0.8.
-5. **Frame time from INT** for the position too, not only the heading.
-6. **The forward sensor** keeps obstacles, drop-offs and walls ahead. The side sensor adds a look before the
-   robot turns on the spot towards its side.
+3. **Frame time from INT** for the position too, not only the heading.
+4. **The forward sensor** keeps obstacles, drop-offs and walls ahead. The side sensors add a look before the
+   robot turns on the spot towards their side.
 
 ## Repeating the study
 

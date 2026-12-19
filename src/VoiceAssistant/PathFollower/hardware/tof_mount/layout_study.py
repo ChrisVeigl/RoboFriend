@@ -58,6 +58,8 @@ LAYOUTS = {
     'REC20: as REC, side sensor 20 cm right': [(0, -20, 0.40), (-90, -12, 0.40, -0.20)],
     'REC20L: as REC20, but on the left': [(0, -20, 0.40), (90, -12, 0.40, 0.20)],
     'REC20 75: side sensor 20 cm right, 75 deg': [(0, -20, 0.40), (-75, -12, 0.40, -0.20)],
+    'THREE: forward + right + left, 20 cm out': [(0, -20, 0.40), (-90, -12, 0.40, -0.20), (90, -12, 0.40, 0.20)],
+    'RL: right + left only (no forward)': [(-90, -12, 0.40, -0.20), (90, -12, 0.40, 0.20)],
     'A75: forward + side 75': [(0, -18, 0.40), (-75, -18, 0.40)],
     'A60: forward + side 60': [(0, -18, 0.40), (-60, -18, 0.40)],
     'B15: both 15 out (15 deg overlap)': [(15, -18, 0.40), (-15, -18, 0.40)],

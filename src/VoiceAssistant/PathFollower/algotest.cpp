@@ -58,6 +58,34 @@ static void floorFrame(float h0, float pitchDeg, bool transposed, bool row0Top, 
     md[i] = ok[i] ? h0 / -ndu + (i % 3 - 1) * 3 : 0;         // a little noise
   }
 }
+// A frame of a side sensor as it really sits: yaw (robot frame, + = left), pitch (- = down), roll about its view,
+// height h0, at (mx, my) on the robot; the robot at (rx, ry, th) in the world; floor z = 0, a wall along the world
+// x axis at y = wallY (from the floor up). Board with the pins at the bottom: row 0 looks right, column 0 highest.
+// Distances perpendicular to the sensor, with a few mm of noise (seed).
+static void sideSimFrame(float yawDeg, float pitchDeg, float rollDeg, float h0, float mx, float my,
+                         float rx, float ry, float th, float wallY, int seed, uint16_t* d, uint8_t* st) {
+  const float p = pitchDeg * DEG_TO_RAD, w = yawDeg * DEG_TO_RAD, ro = rollDeg * DEG_TO_RAD;
+  float sy = ry + mx * sinf(th) + my * cosf(th);                       // the wall runs along x
+  for (int i = 0; i < 64; i++) {
+    int r = i / 8, c = i % 8;
+    float az = (r - 3.5f) * 5.625f * DEG_TO_RAD, el = (3.5f - c) * 5.625f * DEG_TO_RAD;
+    float v[3] = {1.0f, tanf(az), tanf(el) / cosf(az)};
+    float v1 = v[1] * cosf(ro) - v[2] * sinf(ro), v2 = v[1] * sinf(ro) + v[2] * cosf(ro);
+    float xp = v[0] * cosf(p) - v2 * sinf(p), zp = v[0] * sinf(p) + v2 * cosf(p);
+    float bx = xp * cosf(w) - v1 * sinf(w), by = xp * sinf(w) + v1 * cosf(w);
+    float wx = bx * cosf(th) - by * sinf(th), wy = bx * sinf(th) + by * cosf(th);
+    (void)wx;
+    float t = 1e9f;
+    if (zp < 0) t = h0 / -zp;
+    if (wy * (wallY - sy) > 0) {
+      float tw = (wallY - sy) / wy;
+      if (h0 + tw * zp >= 0 && tw < t) t = tw;
+    }
+    if (t < 4000) { d[i] = (uint16_t)lroundf(t + ((i * 7 + seed * 3) % 7 - 3)); st[i] = 5; }
+    else { d[i] = 0; st[i] = 255; }
+  }
+}
+
 // floorEvaluate() on these values, as if they were collected over FLOOR_FRAMES frames while standing still
 static bool evaluateFloor(const float* md, const bool* ok) {
   memset(&fc, 0, sizeof(fc)); fc.frames = FLOOR_FRAMES;
@@ -124,29 +152,94 @@ int main() {
     floorRefDefaults(); floorFallback();
   }
 
-  // The side sensor (firmware 0.9.0): its zones in the robot frame from the mounting TOF_SIDE_*. A wall 1 m to
-  // the right of it, made from the physical zone order of a board with the pins at the bottom, must come out
-  // 1 m to the right; the sensor's left half (as it looks) sees the part of the wall ahead of it.
+  // Side sensors (firmware 0.9.1): geometry from their model, floor fit, yaw calibration. The frames are made
+  // from the physical zone order of a board with the pins at the bottom (sideSimFrame), not from zoneDir.
   {
-    const float p = TOF_SIDE_PITCH_DEG * DEG_TO_RAD, w = TOF_SIDE_YAW_DEG * DEG_TO_RAD, wallY = TOF_SIDE_Y_MM - 1000.0f;
-    float worst = 0, xLeftHalf = 0, xRightHalf = 0;
-    int n = 0;
-    for (int i = 0; i < 64; i++) {
-      int r = i / 8, c = i % 8;
-      float az = (r - 3.5f) * 5.625f * DEG_TO_RAD;                 // pins at the bottom: row 0 looks right
-      float el = (3.5f - c) * 5.625f * DEG_TO_RAD;                 // column 0 looks highest
-      float v[3] = {1.0f, tanf(az), tanf(el) / cosf(az)};
-      float xp = v[0] * cosf(p) - v[2] * sinf(p), zp = v[0] * sinf(p) + v[2] * cosf(p);
-      float dy = xp * sinf(w) + v[1] * cosf(w);
-      float t = (wallY - TOF_SIDE_Y_MM) / dy;                      // perpendicular distance (x of v is 1)
-      if (TOF_SIDE_Z_MM + t * zp < 0) continue;                    // that zone sees the floor first
-      float x, y, z; sideRobot(r, c, t, x, y, z);
-      worst = fmaxf(worst, fabsf(y - wallY));
-      if (r >= 4) xLeftHalf += x; else xRightHalf += x;
-      n++;
+    LittleFS.files.erase("/side.bin");
+    sideLoad();                                              // no file: the mounting defaults
+    // a wall 1 m beside each side sensor comes out there; for the right sensor its left half (as it looks)
+    // sees the part of the wall ahead of the robot, for the left sensor the part behind
+    bool geo = true;
+    for (int k = 0; k < SIDE_N; k++) {
+      float sgn = k == 0 ? -1.0f : 1.0f, my = sideM[k].y, wallY = my + sgn * 1000.0f;
+      uint16_t d[64]; uint8_t st[64];
+      sideSimFrame(sgn * 90.0f, TOF_SIDE_PITCH_DEG, 0, TOF_SIDE_Z_MM, sideM[k].x, my, 0, 0, 0, wallY, 0, d, st);
+      float worst = 0, xl = 0, xr = 0; int n = 0;
+      for (int i = 0; i < 64; i++) {
+        if (st[i] != 5) continue;
+        float x, y, z; sideRobot(k, i / 8, i % 8, d[i], x, y, z);
+        if (z < 30) continue;                                  // the floor
+        worst = fmaxf(worst, fabsf(y - wallY));
+        if (i / 8 >= 4) xl += x; else xr += x;
+        n++;
+      }
+      geo = geo && n >= 16 && worst < 5.0f && (k == 0 ? xl > xr : xl < xr);   // 3 mm noise
     }
-    check(n >= 16 && worst < 1.0f && xLeftHalf > xRightHalf,
-          "side sensor: a wall 1 m to its right comes out there, the part ahead of the robot ahead of it");
+    check(geo, "side sensors: a wall 1 m beside each comes out there, the right one sees ahead with its left half");
+
+    // floor fit: 14 deg down, 1.5 deg roll, 415 mm, a wall 1.8 m away
+    float trueP = -14.0f, trueR = 1.5f, trueH = 415.0f;
+    FloorCollect c; memset(&c, 0, sizeof(c)); c.active = true;
+    for (int f = 0; f < FLOOR_FRAMES; f++) {
+      uint16_t d[64]; uint8_t st[64];
+      sideSimFrame(-90, trueP, trueR, trueH, sideM[0].x, sideM[0].y, 0, 0, 0, sideM[0].y - 1800.0f, f, d, st);
+      c.frames++;
+      for (int i = 0; i < 64; i++) if (st[i] == 5) { c.sum[i] += d[i]; c.cnt[i]++; }
+    }
+    bool used = sideFloorEvaluate(0, c);
+    const FloorModel& m = sideM[0].fm;
+    printf("   side floor fit: %s\n", lastEvent().c_str());
+    check(used && m.fitted && fabsf(m.h0 - trueH) < 8 && fabsf(floorPitchDeg(m) - trueP) < 0.7f &&
+          fabsf(floorRollDeg(m) - trueR) < 0.7f && m.row0Top && m.transposed && has(lastEvent(), "\"pins\":\"bottom\"") &&
+          LittleFS.files.count("/side.bin") == 1 && sideStore.s[0].fitted,
+          "side floor fit: height, pitch, roll and the turn of the board found, stored as its reference");
+    // beside a wall 0.6 m away little floor is in view: not used, the fit in use stays
+    FloorModel keep = sideM[0].fm;
+    memset(&c, 0, sizeof(c)); c.active = true;
+    for (int f = 0; f < FLOOR_FRAMES; f++) {
+      uint16_t d[64]; uint8_t st[64];
+      sideSimFrame(-90, trueP, trueR, trueH, sideM[0].x, sideM[0].y, 0, 0, 0, sideM[0].y - 600.0f, f, d, st);
+      c.frames++;
+      for (int i = 0; i < 64; i++) if (st[i] == 5) { c.sum[i] += d[i]; c.cnt[i]++; }
+    }
+    bool weak = sideFloorEvaluate(0, c);
+    printf("   close wall: %s\n", lastEvent().c_str());
+    check((weak && has(lastEvent(), "near_reference")) || (!weak && sideM[0].fm.h0 == keep.h0),
+          "side floor fit beside a close wall: only near the reference, else the fit in use stays");
+    sideM[0].fm = keep;
+
+    // yaw calibration: the sensor really looks 1.2 deg further forward than believed (-88.8 instead of -90)
+    auto drive = [&](float trueYaw, float th, float len, float wallDist) {
+      yawCalStart(0);
+      float wallY = sideM[0].y - wallDist;
+      for (float sd = 0; sd <= len; sd += 30.0f) {
+        float rx = sd * cosf(th), ry = sd * sinf(th);
+        uint16_t d[64]; uint8_t st[64];
+        sideSimFrame(trueYaw, trueP, trueR, trueH, sideM[0].x, sideM[0].y, rx, ry, th, wallY, (int)(sd / 30), d, st);
+        yawCalAdd(0, d, st, rx, ry, th);
+      }
+      yawCalFinish(0);
+      printf("   %s\n", lastEvent().c_str());
+    };
+    sideM[0].yawDeg = sideStore.s[0].yawDeg = -90.0f;
+    drive(-88.8f, -1.5f * DEG_TO_RAD, 2400, 1000);
+    bool angled = has(lastEvent(), "\"yawcal\":\"done\"") && fabsf(sideM[0].yawDeg + 88.8f) < 0.15f && sideStore.s[0].yawCal;
+    sideM[0].yawDeg = -90.0f;
+    drive(-88.8f, 0, 2400, 1300);
+    bool parallel = has(lastEvent(), "\"yawcal\":\"done\"") && fabsf(sideM[0].yawDeg + 88.8f) < 0.15f;
+    float before = sideM[0].yawDeg;
+    drive(-88.8f, 0, 800, 1000);
+    bool shortRun = has(lastEvent(), "\"why\":\"too_short\"") && sideM[0].yawDeg == before;
+    check(angled && parallel && shortRun,
+          "yaw calibration: 1.2 deg error found driving at an angle and parallel to the wall; 0.8 m is too short");
+    // by hand
+    sideOn[0] = true;
+    yawCalCommand("right -89.5");
+    check(sideM[0].yawDeg == -89.5f && sideStore.s[0].yawDeg == -89.5f && has(lastEvent(), "\"yawcal\":\"set\""),
+          "yawcal right <deg> sets the yaw by hand");
+    sideOn[0] = false;
+    LittleFS.files.erase("/side.bin");
+    sideLoad();
   }
 
   // Heading at the time of a frame (INT): interpolated from the gyro history
@@ -161,7 +254,7 @@ int main() {
 
   // INT: used only if there are about as many edges as frames
   {
-    tofSideAvailable = true;
+    sideOn[0] = true;
     g_tofFrames[1] = 30; g_intN[1] = 31; tofIntDecided[1] = false;
     tofIntCheck();
     bool good = tofIntOk[1] && has(lastEvent(), "\"tof_int\"") && has(lastEvent(), "\"ok\":1");
@@ -172,7 +265,7 @@ int main() {
     tofIntCheck();
     bool storm = !tofIntOk[1] && tofIntDecided[1];
     check(good && noise && storm, "INT: 31 edges for 30 frames used; 400 edges, or a storm before the frames, not");
-    tofSideAvailable = false; tofIntOk[1] = false; g_tofFrames[1] = 0; g_intN[1] = 0;
+    sideOn[0] = false; tofIntOk[1] = false; g_tofFrames[1] = 0; g_intN[1] = 0;
   }
 
   // 1) floor plane fit

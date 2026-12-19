@@ -1,5 +1,5 @@
 /*
- * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.8.4
+ * Teach-and-Repeat indoor navigation for a 2-wheel differential-drive robot (ESP32)  v0.9.1
  *
  * Sensors : wheel encoders (quadrature), MPU6050 (gyro heading), VL53L5CX (8x8 ToF)
  *
@@ -25,8 +25,8 @@
  *
  * Wiring (see README.md and hardware/tof_mount/README.md):
  *   I2C bus 0 (Wire)  : SDA 21, SCL 22: MPU6050 (and the forward VL53L5CX in the old, single-sensor wiring)
- *   I2C bus 1 (Wire1) : SDA 32, SCL 33: VL53L5CX forward (0x29) and side (0x2A, set at every start)
- *   VL53L5CX LPn      : forward 25, side 26        INT: forward 34, side 35 (optional)
+ *   I2C bus 1 (Wire1) : SDA 32, SCL 33: VL53L5CX forward (0x29), right (0x2A) and left (0x2B; set at every start)
+ *   VL53L5CX LPn      : forward 25, right 26, left 27     INT: forward 34, right 35, left 13 (optional)
  *   The firmware finds out at the start which wiring is there.
  *   Left  encoder: A 19, B 23           Right encoder: A 18, B 5   (internal pull-ups, see encoders.h)
  *
@@ -64,7 +64,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.9.0"
+#define VERSION "0.9.1"
 
 // ============================================================================
 // CONFIGURATION
@@ -74,11 +74,13 @@
 #define SDA_PIN 21
 #define SCL_PIN 22
 #define LPN_PIN 25         // forward VL53L5CX: LPn (not connected in the old wiring; the board keeps it high)
-#define LPN_SIDE_PIN 26    // side VL53L5CX: LPn
-#define TOF_SDA_PIN 32     // second I2C bus (Wire1): both VL53L5CX, without the gyro
+#define LPN_RIGHT_PIN 26   // right VL53L5CX: LPn
+#define LPN_LEFT_PIN 27    // left VL53L5CX: LPn
+#define TOF_SDA_PIN 32     // second I2C bus (Wire1): the VL53L5CX, without the gyro
 #define TOF_SCL_PIN 33
 #define INT_PIN 34         // forward VL53L5CX: INT (frame ready, pulled low); input only, pulled up on the board
-#define INT_SIDE_PIN 35    // side VL53L5CX: INT
+#define INT_RIGHT_PIN 35   // right VL53L5CX: INT
+#define INT_LEFT_PIN 13    // left VL53L5CX: INT (not 36 / 39: false interrupts there while WiFi is on)
 // Encoder pins, wheel size, ticks per revolution and wheel base: src/encoders.h
 #include "encoders.h"
 
@@ -109,8 +111,10 @@
 #define I2C_SPEED 400000   // MPU6050 limit
 #define TOF_I2C_SPEED 400000
 #define TOF_ADDR       0x29   // 7 bit, as the SparkFun library counts: the address after power-up
-#define TOF_ADDR_SIDE  0x2A   // given to the side sensor at every start; kept by it until its power is cut
+#define TOF_ADDR_RIGHT 0x2A   // given to the side sensors at every start; kept until their power is cut
+#define TOF_ADDR_LEFT  0x2B
 #define TOF_FRAME_US   66667  // 15 frames a second: a frame is measured over this time before INT
+#define TOF_POLL_GAP_US 50000 // a sensor is asked for a frame only from this long after its last one (or at INT)
 
 // ---- IMU ----
 #define MPU_ADDR_PRIMARY    0x68
@@ -146,16 +150,46 @@
 //                    lines see the floor, close to each other: a few mm of noise tilt such a plane by 4 deg.)
 // Otherwise it is reported (fit_rejected, with the reason) and tried again while the robot stands still; the
 // robot does not drive by itself until a plane is used. It never drives with an assumed one.
-// The side sensor (second VL53L5CX, hardware/tof_mount/README.md). Until it gets a floor fit of its own its
-// points use this mounting: right of the forward sensor, looking to the right, turned with the pins at the
-// bottom (TOF_ROW0_IS_TOP). x, y: from the middle of the wheel axle, y + = left; z above the floor.
-#define TOF_SIDE_X_MM          45.0f
-#define TOF_SIDE_Y_MM          -200.0f
+// The side sensors (hardware/tof_mount/README.md): right of the forward sensor looking right, and (planned)
+// left looking left, both turned with the pins at the bottom (TOF_ROW0_IS_TOP). x, y: from the middle of the
+// wheel axle, y + = left; z above the floor. Height, pitch, roll and the turn of the board come from the side
+// floor fit once it has run on free floor (stored in /side.bin); the yaw from "yawcal". These are the start.
+#define TOF_RIGHT_X_MM         45.0f
+#define TOF_RIGHT_Y_MM         -200.0f
+#define TOF_LEFT_X_MM          45.0f
+#define TOF_LEFT_Y_MM          200.0f
 #define TOF_SIDE_Z_MM          400.0f
-#define TOF_SIDE_YAW_DEG       -90.0f
 #define TOF_SIDE_PITCH_DEG     -12.0f
 #define TOF_SIDE_ROW0_TOP      true     // pins at the bottom
 #define TOF_SIDE_TRANSPOSED    true
+// Floor fit of a side sensor. Beside a wall only the floor up to the wall is in view, so fewer lines are
+// asked for than in front. A side sensor never stops the robot: without a fit its reference is used.
+#define SIDE_HEIGHT_MIN_MM     300.0f
+#define SIDE_HEIGHT_MAX_MM     550.0f
+#define SIDE_PITCH_MIN_DEG     -35.0f
+#define SIDE_PITCH_MAX_DEG     -2.0f
+#define SIDE_ROLL_TOL_DEG      6.0f
+#define SIDE_GOOD_ZONES        16
+#define SIDE_GOOD_LINES        3
+#define SIDE_RETRY_MS          30000    // no fit used yet: tried again this often while the robot stands still
+#define SIDE_CAL_STALE_DEG     1.5f     // pitch or roll this far from the yaw calibration: calibrate again
+// Yaw calibration of a side sensor ("yawcal"): drive straight beside a straight wall, at least
+// YAWCAL_MIN_SPAN_MM along it. The distances to the wall give its true direction, the wall lines seen give the
+// direction the sensor believes; the difference is the yaw error.
+#define YAWCAL_STOP_MM         2500.0f  // ends by itself after this much driving
+#define YAWCAL_MIN_SPAN_MM     1200.0f
+#define YAWCAL_MAX_N           400
+#define YAWCAL_RMS_MAX_MM      15.0f
+#define YAWCAL_SIGMA_MAX_DEG   0.5f
+#define YAWCAL_MAX_CHANGE_DEG  10.0f
+#define YAWCAL_TURN_DPS        3.0f     // frames taken while turning faster are left out
+#define SWALL_Z_MIN_MM         100.0f   // wall points of a side frame: height band and range
+#define SWALL_Z_MAX_MM         600.0f
+#define SWALL_RANGE_MM         2500.0f
+#define SWALL_TOL_MM           25.0f
+#define SWALL_MIN_PTS          12
+#define SWALL_MIN_SPAN_MM      300.0f
+#define SWALL_RMS_MAX_MM       12.0f
 #define TOF_MOUNT_HEIGHT_MM    468.0f   // 47 cm, tape measure
 #define TOF_MOUNT_PITCH_DEG    -35.0f   // fitted on 2026-12-16 (it was -24 on 2026-12-14: the lid)
 #define FLOOR_HEIGHT_MIN_MM    380.0f
@@ -371,15 +405,20 @@ static float    obstThr = 0;                  // stop distance in use (mm), for 
 // Sensors
 SparkFun_VL53L5CX sensor;                      // forward
 VL53L5CX_ResultsData measurementData;
-SparkFun_VL53L5CX sensorSide;                  // side (only with the two-sensor wiring)
-VL53L5CX_ResultsData sideData;
+#define SIDE_N 2                               // side sensors: 0 = right, 1 = left
+#define TOF_N  (1 + SIDE_N)                    // ToF sensor k: 0 = forward, 1 + side
+static const char* const SIDE_NAME[SIDE_N] = {"right", "left"};
+SparkFun_VL53L5CX sideDev[SIDE_N];             // only with the two-sensor wiring
+VL53L5CX_ResultsData sideData[SIDE_N];
 static bool tofOnBus1 = false;                 // the forward sensor is on Wire1 (two-sensor wiring), not on Wire
-static bool tofSideAvailable = false;
-static bool tofIntOk[2] = {false, false};      // INT of the forward / side sensor is wired and works
-static volatile uint32_t g_intUs[2] = {0, 0};  // micros() of the last INT edge
-static volatile uint32_t g_intN[2] = {0, 0};   // INT edges since the start
-static volatile int32_t  g_tofLagUs[2] = {-1, -1};   // last frame: from INT to the start of its transfer (-1: no INT)
-static volatile uint32_t g_tofFrames[2] = {0, 0};    // frames read since the start
+static bool sideOn[SIDE_N] = {false, false};
+static inline int sideCount() { int n = 0; for (int k = 0; k < SIDE_N; k++) n += sideOn[k]; return n; }
+static bool tofIntOk[TOF_N] = {false, false, false};     // INT of sensor k is wired and works
+static volatile uint32_t g_intUs[TOF_N] = {0, 0, 0};     // micros() of the last INT edge
+static volatile uint32_t g_intN[TOF_N] = {0, 0, 0};      // INT edges since the start
+static volatile int32_t  g_tofLagUs[TOF_N] = {-1, -1, -1};   // last frame: from INT to its transfer (-1: no INT)
+static volatile uint32_t g_tofFrames[TOF_N] = {0, 0, 0};     // frames read since the start
+static uint32_t          tofReadAtUs[TOF_N] = {0, 0, 0};     // start of the last frame transfer (ToF reads only)
 static volatile uint32_t g_tofBeat = 0;        // millis() of the last round of the ToF task
 static TaskHandle_t tofTaskH = nullptr;
 #ifdef VL53L5CX_MAX_RESULTS_SIZE
@@ -407,11 +446,11 @@ static volatile uint32_t g_tofLastMs = 0;
 static volatile uint16_t g_tofSnap[64];
 static volatile uint8_t  g_tofSt[64];
 static volatile bool     g_tofRec = false;     // "tofrec on": every ToF frame is sent to the hub
-static volatile uint32_t g_sideSeq = 0;        // the side sensor's last frame (not used for driving yet)
-static volatile uint32_t g_sideLastMs = 0;
-static volatile uint16_t g_sideSnap[64];
-static volatile uint8_t  g_sideSt[64];
-static volatile float    g_sideYaw = 0;
+static volatile uint32_t g_sideSeq[SIDE_N];    // the side sensors' last frames (not used for driving yet)
+static volatile uint32_t g_sideLastMs[SIDE_N];
+static volatile uint16_t g_sideSnap[SIDE_N][64];
+static volatile uint8_t  g_sideSt[SIDE_N][64];
+static volatile float    g_sideYaw[SIDE_N];
 static FloorModel        fm;                   // written by control side, copied by sensor task
 
 // IMU filter state (sensor task only)
@@ -1251,7 +1290,9 @@ static bool floorEvaluate() {
 }
 
 // Averages a few frames and fits the floor plane (start, "floorcal"); blocks for about a second
+static void sideFloorCalibrate();
 static bool floorCalibrate() {
+  sideFloorCalibrate();
   if (!tofAvailable) { emit("{\"floor\":\"failed\",\"reason\":\"no_tof\"}"); return false; }
   floorCollectStart();
   while (fc.frames < FLOOR_FRAMES && millis() - fc.t0 < 4000) {
@@ -1287,6 +1328,572 @@ static void floorRetryTick() {
   floorNextMs = now + wait;
   emit("{\"floor\":\"retry\",\"tries\":%u,\"next_s\":%lu,\"note\":\"no floor plane: the robot does not drive by itself; "
        "put it on free floor\"}", floorTries, (unsigned long)(wait / 1000));
+}
+
+// The newest frame of sensor src (0 forward, 1 + side): distances, status, gyro yaw of the frame; its number
+static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw = nullptr);
+
+// ============================================================================
+// SIDE SENSORS: model, floor fit, yaw calibration (hardware/tof_mount/README.md)
+// ============================================================================
+
+// Stored in /side.bin: per side sensor the plane of its last good floor fit (normal in the sensor frame, height,
+// turn of the board) and its calibrated yaw, with the pitch and roll it was calibrated at
+struct SideRef {
+  float   n[3], h0, yawDeg, calPitchDeg, calRollDeg;
+  uint8_t row0Top, transposed, fitted, yawCal;
+};
+struct SideStore {
+  uint32_t magic;
+  SideRef  s[SIDE_N];
+};
+#define SIDE_MAGIC 0x53494431
+static SideStore sideStore;
+
+// In use (main loop only): floor model (fit or reference), position on the robot, yaw
+struct SideModel {
+  FloorModel fm;
+  float      x, y, yawDeg;
+};
+static SideModel sideM[SIDE_N];
+static FloorCollect sfc[SIDE_N];
+static uint32_t sideNextMs[SIDE_N] = {0, 0};
+
+static void sideRefDefaults(int k) {
+  SideRef& r = sideStore.s[k];
+  memset(&r, 0, sizeof(r));
+  float p = TOF_SIDE_PITCH_DEG * DEG_TO_RAD;
+  r.n[0] = sinf(p); r.n[1] = 0; r.n[2] = cosf(p);
+  r.h0 = TOF_SIDE_Z_MM;
+  r.yawDeg = k == 0 ? -90.0f : 90.0f;
+  r.row0Top = TOF_SIDE_ROW0_TOP ? 1 : 0;
+  r.transposed = TOF_SIDE_TRANSPOSED ? 1 : 0;
+}
+
+// The model from the reference (no floor zones, not fitted)
+static void sideFromRef(int k) {
+  const SideRef& r = sideStore.s[k];
+  SideModel& m = sideM[k];
+  memset(&m.fm, 0, sizeof(m.fm));
+  for (int i = 0; i < 3; i++) m.fm.n[i] = r.n[i];
+  m.fm.h0 = r.h0;
+  m.fm.row0Top = r.row0Top != 0;
+  m.fm.transposed = r.transposed != 0;
+  m.fm.fitted = false;
+  floorBasis(m.fm);
+  m.x = k == 0 ? TOF_RIGHT_X_MM : TOF_LEFT_X_MM;
+  m.y = k == 0 ? TOF_RIGHT_Y_MM : TOF_LEFT_Y_MM;
+  m.yawDeg = r.yawDeg;
+}
+
+static bool sideLoad() {
+  bool ok = loadBlob("/side.bin", &sideStore, sizeof(sideStore)) && sideStore.magic == SIDE_MAGIC;
+  if (!ok) {
+    memset(&sideStore, 0, sizeof(sideStore));
+    sideStore.magic = SIDE_MAGIC;
+    for (int k = 0; k < SIDE_N; k++) sideRefDefaults(k);
+  }
+  for (int k = 0; k < SIDE_N; k++) sideFromRef(k);
+  return ok;
+}
+
+static bool sideSave() {
+  if (saveBlob("/side.bin", &sideStore, sizeof(sideStore))) return true;
+  emit("{\"error\":\"side_save_failed\"}");
+  return false;
+}
+
+// Point of zone (r, c) of side sensor k at distance d, robot frame (x forward from the axle, y left, z above
+// the floor). a, b: the same point in the sensor's horizontal frame (a along its view, b to its left).
+static void sideLocal(int k, int r, int c, float d, float& a, float& b, float& z) {
+  const FloorModel& m = sideM[k].fm;
+  float v[3];
+  zoneDir(r, c, m.row0Top, v, m.transposed);
+  a = d * dot3(m.xh, v);
+  b = d * dot3(m.yh, v);
+  z = d * dot3(m.n, v) + m.h0;
+}
+
+static void sideRobot(int k, int r, int c, float d, float& x, float& y, float& z) {
+  float a, b;
+  sideLocal(k, r, c, d, a, b, z);
+  float w = sideM[k].yawDeg * DEG_TO_RAD;
+  x = sideM[k].x + a * cosf(w) - b * sinf(w);
+  y = sideM[k].y + a * sinf(w) + b * cosf(w);
+}
+
+// ---- Floor fit of a side sensor: collected while the robot stands still, like the forward one ----
+
+static void collectStart(FloorCollect& c, int src) {
+  memset(&c, 0, sizeof(c));
+  c.active = true;
+  uint16_t d[64]; uint8_t st[64];
+  c.lastSeq = tofSnapshot(src, d, st);
+  c.t0 = millis();
+  c.ticks0[0] = ticks(0);
+  c.ticks0[1] = ticks(1);
+}
+
+// Takes the newest frame of sensor src if it was not taken yet. False if the robot moved.
+static bool collectStep(FloorCollect& c, int src) {
+  if (abs(ticks(0) - c.ticks0[0]) > 2 || abs(ticks(1) - c.ticks0[1]) > 2) return false;
+  uint16_t d[64]; uint8_t st[64];
+  uint32_t seq = tofSnapshot(src, d, st);
+  if (seq != c.lastSeq) {
+    c.lastSeq = seq;
+    c.frames++;
+    for (int i = 0; i < 64; i++)
+      if (st[i] == 5 && d[i] >= 20) { c.sum[i] += d[i]; c.cnt[i]++; }
+  }
+  return true;
+}
+
+static const char* sideWhyNot(const FloorModel& m, int inl) {
+  if (fabsf(floorRollDeg(m)) > SIDE_ROLL_TOL_DEG) return "leans_sideways";
+  if (m.h0 < SIDE_HEIGHT_MIN_MM || m.h0 > SIDE_HEIGHT_MAX_MM) return "height_out_of_range";
+  if (floorPitchDeg(m) < SIDE_PITCH_MIN_DEG || floorPitchDeg(m) > SIDE_PITCH_MAX_DEG) return "pitch_out_of_range";
+  if (inl < SIDE_GOOD_ZONES) return "too_few_floor_zones";
+  if (m.rows < SIDE_GOOD_LINES) return "too_few_lines";
+  if (m.rms > FLOOR_RMS_MAX_MM) return "not_flat";
+  return nullptr;
+}
+
+static bool sideNearRef(int k, const FloorModel& m) {
+  const SideRef& r = sideStore.s[k];
+  float rp = asinf(constrain(r.n[0], -1.0f, 1.0f)) * RAD_TO_DEG, rr = asinf(constrain(r.n[1], -1.0f, 1.0f)) * RAD_TO_DEG;
+  return (r.row0Top != 0) == m.row0Top && (r.transposed != 0) == m.transposed &&
+         fabsf(m.h0 - r.h0) <= FLOOR_REF_HEIGHT_TOL_MM && fabsf(floorPitchDeg(m) - rp) <= FLOOR_REF_PITCH_TOL_DEG &&
+         fabsf(floorRollDeg(m) - rr) <= FLOOR_REF_PITCH_TOL_DEG;
+}
+
+// The zones that see the floor, for one turn of the board. A side sensor often has a wall in view, and the
+// zones at its foot lie within the loose tolerance of fitFloor: a plane tilted towards the wall then holds more
+// zones than the floor itself. So planes are judged by how well the zones fit (sum of the squared misfits, capped
+// at a tight tolerance), not by how many fit; fitFloor then runs on the zones of the best one.
+static void sideFloorZones(bool top, bool tr, const float* md, const bool* ok, bool* okf) {
+  float pts[64][3];
+  int idx[64], n = 0;
+  for (int i = 0; i < 64; i++) {
+    okf[i] = false;
+    if (!ok[i]) continue;
+    float v[3];
+    zoneDir(i / 8, i % 8, top, v, tr);
+    for (int j = 0; j < 3; j++) pts[n][j] = md[i] * v[j];
+    idx[n++] = i;
+  }
+  if (n < 12) return;
+  float bn[3] = {0, 0, 1}, bd = 0;
+  double bestCost = 1e300;
+  for (int it = 0; it < 200; it++) {
+    int a = random(n), b = random(n), c = random(n);
+    if (a == b || b == c || a == c) continue;
+    float v1[3], v2[3], nn[3];
+    for (int k = 0; k < 3; k++) { v1[k] = pts[b][k] - pts[a][k]; v2[k] = pts[c][k] - pts[a][k]; }
+    nn[0] = v1[1] * v2[2] - v1[2] * v2[1];
+    nn[1] = v1[2] * v2[0] - v1[0] * v2[2];
+    nn[2] = v1[0] * v2[1] - v1[1] * v2[0];
+    float len = sqrtf(dot3(nn, nn));
+    if (len < 1e-2f) continue;
+    for (int k = 0; k < 3; k++) nn[k] /= len;
+    if (nn[2] < 0) for (int k = 0; k < 3; k++) nn[k] = -nn[k];
+    if (nn[2] < 0.5f) continue;
+    float d0 = dot3(nn, pts[a]);
+    if (d0 > -15.0f || d0 < -600.0f) continue;
+    double cost = 0;
+    int cnt = 0;
+    for (int j = 0; j < n; j++) {
+      float tol = 10.0f + 0.01f * sqrtf(dot3(pts[j], pts[j]));
+      float r = fabsf(dot3(nn, pts[j]) - d0);
+      if (r < tol) { cost += (double)r * r; cnt++; } else cost += (double)tol * tol;
+    }
+    if (cnt >= 10 && cost < bestCost) { bestCost = cost; bn[0] = nn[0]; bn[1] = nn[1]; bn[2] = nn[2]; bd = d0; }
+  }
+  if (bestCost >= 1e299) return;
+  for (int j = 0; j < n; j++) {
+    float tol = 10.0f + 0.01f * sqrtf(dot3(pts[j], pts[j]));
+    okf[idx[j]] = fabsf(dot3(bn, pts[j]) - bd) < tol;
+  }
+}
+
+// Fits the floor in the collected frames of side sensor k: the four turns of the board. A good fit is used and
+// becomes the reference; a weaker one only near the reference; else the reference stays in use. True if a fit
+// is used.
+static bool sideFloorEvaluate(int k, FloorCollect& c) {
+  c.active = false;
+  const char* nm = SIDE_NAME[k];
+  if (c.frames < 6) { emit("{\"side_floor\":\"failed\",\"sensor\":\"%s\",\"reason\":\"too_few_frames\",\"frames\":%d}", nm, c.frames); return false; }
+  float md[64];
+  bool ok[64];
+  for (int i = 0; i < 64; i++) {
+    ok[i] = c.cnt[i] >= c.frames / 2;
+    md[i] = ok[i] ? c.sum[i] / c.cnt[i] : 0;
+  }
+  const SideRef& r = sideStore.s[k];
+  FloorModel h[4];
+  int inl[4], best = -1;
+  bool good[4];
+  const char* why = "no_plane";
+  for (int q = 0; q < 4; q++) {
+    bool tr  = (q < 2) ? r.transposed : !r.transposed;
+    bool top = (q % 2 == 0) ? r.row0Top : !r.row0Top;
+    bool okf[64];
+    sideFloorZones(top, tr, md, ok, okf);
+    inl[q] = fitFloor(top, md, okf, h[q], tr);
+    const char* w = inl[q] ? sideWhyNot(h[q], inl[q]) : "no_plane";
+    good[q] = w == nullptr;
+    bool usable = good[q] || (inl[q] >= 10 && sideNearRef(k, h[q]));
+    if (!usable) { if (q == 0) why = w; continue; }
+    if (best < 0 || inl[q] > inl[best] + 3) best = q;
+  }
+  if (best < 0) {
+    emit("{\"side_floor\":\"not_used\",\"sensor\":\"%s\",\"why\":\"%s\",\"note\":\"its reference is used; floor beside "
+         "the robot must be free for a fit\"}", nm, why);
+    return false;
+  }
+  FloorModel& m = h[best];
+  float pitch = floorPitchDeg(m), roll = floorRollDeg(m);
+  bool saved = false;
+  SideRef& w = sideStore.s[k];
+  if (good[best]) {
+    bool changed = fabsf(m.h0 - w.h0) > 5.0f || fabsf(m.n[0] - w.n[0]) > 0.005f || fabsf(m.n[1] - w.n[1]) > 0.005f ||
+                   (w.row0Top != 0) != m.row0Top || (w.transposed != 0) != m.transposed || !w.fitted;
+    for (int i = 0; i < 3; i++) w.n[i] = m.n[i];
+    w.h0 = m.h0;
+    w.row0Top = m.row0Top ? 1 : 0;
+    w.transposed = m.transposed ? 1 : 0;
+    w.fitted = 1;
+    if (changed) saved = sideSave();
+  }
+  float yaw = sideM[k].yawDeg;
+  sideM[k].fm = m;
+  sideM[k].yawDeg = yaw;
+  emit("{\"side_floor\":\"fitted\",\"sensor\":\"%s\",\"quality\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,"
+       "\"roll_deg\":%.1f,\"inliers\":%d,\"lines\":%u,\"rms_mm\":%.1f,\"pins\":\"%s\",\"ref_saved\":%d}",
+       nm, good[best] ? "good" : "near_reference", m.h0, pitch, roll, inl[best], m.rows, m.rms,
+       tofPinsName(m.row0Top, m.transposed), saved ? 1 : 0);
+  if (w.yawCal && (fabsf(pitch - w.calPitchDeg) > SIDE_CAL_STALE_DEG || fabsf(roll - w.calRollDeg) > SIDE_CAL_STALE_DEG))
+    emit("{\"warning\":\"yaw_cal_stale\",\"sensor\":\"%s\",\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"cal_pitch_deg\":%.1f,"
+         "\"cal_roll_deg\":%.1f,\"note\":\"the sensor sits differently than at its yaw calibration: run yawcal again\"}",
+         nm, pitch, roll, w.calPitchDeg, w.calRollDeg);
+  return true;
+}
+
+// No fit used yet for a side sensor: try again while the robot stands still (main loop, never blocks)
+static void sideRetryTick() {
+  uint32_t now = millis();
+  for (int k = 0; k < SIDE_N; k++) {
+    FloorCollect& c = sfc[k];
+    if (!sideOn[k] || sideM[k].fm.fitted || state != ST_IDLE) { c.active = false; continue; }
+    if (!c.active) {
+      if ((int32_t)(now - sideNextMs[k]) >= 0) collectStart(c, 1 + k);
+      continue;
+    }
+    if (!collectStep(c, 1 + k)) { c.active = false; sideNextMs[k] = now + 5000; continue; }
+    if (c.frames < FLOOR_FRAMES && now - c.t0 < 4000) continue;
+    if (!sideFloorEvaluate(k, c)) sideNextMs[k] = now + SIDE_RETRY_MS;
+  }
+}
+
+// ---- Wall line in one side frame ----
+
+// The wall in one frame of side sensor k, in its horizontal frame: distance rho from the sensor and the
+// direction gam of the wall's normal (from the sensor towards the wall; 0 = straight along the sensor's view).
+// Only points in the wall band; a line through at least SWALL_MIN_PTS of them. False if there is none.
+static bool sideWallLine(int k, const uint16_t* d, const uint8_t* st, float& rho, float& gam, int& npts, float& rmsOut) {
+  float pa[64], pb[64];
+  int n = 0;
+  for (int i = 0; i < 64; i++) {
+    if (st[i] != 5 || d[i] < 20) continue;
+    float a, b, z;
+    sideLocal(k, i / 8, i % 8, d[i], a, b, z);
+    if (z < SWALL_Z_MIN_MM || z > SWALL_Z_MAX_MM || a * a + b * b > SWALL_RANGE_MM * SWALL_RANGE_MM) continue;
+    pa[n] = a; pb[n] = b; n++;
+  }
+  if (n < SWALL_MIN_PTS) return false;
+  // the line through two points that has the most points near it
+  int bestCnt = 0, bi = 0, bj = 1;
+  for (int i = 0; i < n; i++)
+    for (int j = i + 1; j < n; j++) {
+      float ua = pa[j] - pa[i], ub = pb[j] - pb[i], l = sqrtf(ua * ua + ub * ub);
+      if (l < 100.0f) continue;
+      float na = -ub / l, nb = ua / l, c0 = na * pa[i] + nb * pb[i];
+      int cnt = 0;
+      for (int q = 0; q < n; q++) if (fabsf(na * pa[q] + nb * pb[q] - c0) < SWALL_TOL_MM) cnt++;
+      if (cnt > bestCnt) { bestCnt = cnt; bi = i; bj = j; }
+    }
+  if (bestCnt < SWALL_MIN_PTS) return false;
+  float ua = pa[bj] - pa[bi], ub = pb[bj] - pb[bi], l = sqrtf(ua * ua + ub * ub);
+  float na = -ub / l, nb = ua / l, c0 = na * pa[bi] + nb * pb[bi];
+  // refit through the points near it: centre and main direction
+  double sa = 0, sb = 0, m = 0;
+  for (int q = 0; q < n; q++) if (fabsf(na * pa[q] + nb * pb[q] - c0) < SWALL_TOL_MM) { sa += pa[q]; sb += pb[q]; m++; }
+  float ca = sa / m, cb = sb / m;
+  double saa = 0, sab = 0, sbb = 0;
+  for (int q = 0; q < n; q++)
+    if (fabsf(na * pa[q] + nb * pb[q] - c0) < SWALL_TOL_MM) {
+      double xa = pa[q] - ca, xb = pb[q] - cb;
+      saa += xa * xa; sab += xa * xb; sbb += xb * xb;
+    }
+  float th = 0.5f * atan2f(2.0f * sab, saa - sbb);     // direction of the line
+  float da = cosf(th), db = sinf(th);
+  na = -db; nb = da;
+  if (na * ca + nb * cb < 0) { na = -na; nb = -nb; }   // normal from the sensor towards the wall
+  float tmin = 1e9f, tmax = -1e9f;
+  double ss = 0;
+  int cnt = 0;
+  for (int q = 0; q < n; q++) {
+    float res = na * (pa[q] - ca) + nb * (pb[q] - cb);
+    if (fabsf(res) >= SWALL_TOL_MM) continue;
+    float t = da * (pa[q] - ca) + db * (pb[q] - cb);
+    tmin = fminf(tmin, t); tmax = fmaxf(tmax, t);
+    ss += (double)res * res; cnt++;
+  }
+  rmsOut = cnt ? sqrtf(ss / cnt) : 999.0f;
+  if (cnt < SWALL_MIN_PTS || tmax - tmin < SWALL_MIN_SPAN_MM || rmsOut > SWALL_RMS_MAX_MM) return false;
+  rho = na * ca + nb * cb;
+  gam = atan2f(nb, na);
+  npts = cnt;
+  return true;
+}
+
+// ---- Yaw calibration ("yawcal") ----
+// Drive straight beside a straight wall. Per frame: the sensor's position (odometry frame), the heading it is
+// believed to look in, and the wall line it sees. The distance to a wall does not depend on the sensor's yaw
+// (turning the sensor about itself does not move the wall nearer), so the distances along the drive give the
+// true direction of the wall; the lines seen give the direction the sensor believes. The difference is its
+// yaw error. The robot need not drive parallel to the wall.
+struct YawSample { float px, py, psi, rho, gam; };
+struct YawCal {
+  bool       active;
+  int        n;
+  YawSample* s;
+  uint32_t   lastSeq, frames, noLine, turning;
+  float      lastX, lastY, driven;
+};
+static YawCal yc[SIDE_N];
+
+static void yawCalAbort(int k) {
+  free(yc[k].s);
+  memset(&yc[k], 0, sizeof(yc[k]));
+}
+
+static bool yawCalStart(int k) {
+  yawCalAbort(k);
+  yc[k].s = (YawSample*)malloc(sizeof(YawSample) * YAWCAL_MAX_N);
+  if (!yc[k].s) { emit("{\"error\":\"yawcal_no_memory\"}"); return false; }
+  yc[k].active = true;
+  uint16_t d[64]; uint8_t st[64];
+  yc[k].lastSeq = tofSnapshot(1 + k, d, st);
+  yc[k].lastX = 1e9f;
+  return true;
+}
+
+// One frame of side sensor k with the robot at (rx, ry, th) (odometry frame, mm, rad). True if it was taken.
+static bool yawCalAdd(int k, const uint16_t* d, const uint8_t* st, float rx, float ry, float th) {
+  YawCal& c = yc[k];
+  c.frames++;
+  float px = rx + cosf(th) * sideM[k].x - sinf(th) * sideM[k].y;
+  float py = ry + sinf(th) * sideM[k].x + cosf(th) * sideM[k].y;
+  if (c.lastX < 1e8f) {
+    float step = sqrtf((px - c.lastX) * (px - c.lastX) + (py - c.lastY) * (py - c.lastY));
+    if (step < 20.0f) return false;                   // standing: no new information
+    c.driven += step;
+  }
+  c.lastX = px; c.lastY = py;
+  float rho, gam, rms;
+  int np;
+  if (!sideWallLine(k, d, st, rho, gam, np, rms)) { c.noLine++; return false; }
+  if (c.n >= YAWCAL_MAX_N) return false;
+  c.s[c.n++] = {px, py, (float)(th + sideM[k].yawDeg * DEG_TO_RAD), rho, gam};
+  return true;
+}
+
+// Sum of squared misfits of the distances for a wall with normal direction phi; c: its best offset
+static double yawCalCost(const YawCal& c, float phi, const bool* use, double& off) {
+  float nx = cosf(phi), ny = sinf(phi);
+  double s = 0; int m = 0;
+  for (int i = 0; i < c.n; i++) if (use[i]) { s += c.s[i].rho + nx * c.s[i].px + ny * c.s[i].py; m++; }
+  off = m ? s / m : 0;
+  double e = 0;
+  for (int i = 0; i < c.n; i++)
+    if (use[i]) { double r = c.s[i].rho + nx * c.s[i].px + ny * c.s[i].py - off; e += r * r; }
+  return e;
+}
+
+struct YawResult { float deltaDeg, sigmaDeg, rmsMm, spanMm; int used; const char* why; };
+
+static YawResult yawCalSolve(int k) {
+  YawCal& c = yc[k];
+  YawResult res = {0, 0, 0, 0, 0, nullptr};
+  if (c.n < 30) { res.why = c.driven < YAWCAL_MIN_SPAN_MM ? "too_short" : "too_few_frames"; res.used = c.n; return res; }
+  // direction of the wall's normal as the sensor believes it (circular mean)
+  double sx = 0, sy = 0;
+  for (int i = 0; i < c.n; i++) { sx += cos(c.s[i].psi + c.s[i].gam); sy += sin(c.s[i].psi + c.s[i].gam); }
+  float phiMeas = atan2f(sy, sx);
+  bool* use = (bool*)malloc(c.n);
+  if (!use) { res.why = "no_memory"; return res; }
+  for (int i = 0; i < c.n; i++) use[i] = true;
+  float phi = phiMeas;
+  double off = 0, rms = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    // the true direction from the distances: coarse, then fine search around the believed one
+    float best = phiMeas;
+    double be = 1e300;
+    for (float t = -YAWCAL_MAX_CHANGE_DEG; t <= YAWCAL_MAX_CHANGE_DEG; t += 0.1f) {
+      double e = yawCalCost(c, phiMeas + t * DEG_TO_RAD, use, off);
+      if (e < be) { be = e; best = phiMeas + t * DEG_TO_RAD; }
+    }
+    float centre = best;
+    for (float t = -0.1f; t <= 0.1f; t += 0.002f) {
+      double e = yawCalCost(c, centre + t * DEG_TO_RAD, use, off);
+      if (e < be) { be = e; best = centre + t * DEG_TO_RAD; }
+    }
+    phi = best;
+    yawCalCost(c, phi, use, off);
+    int m = 0;
+    for (int i = 0; i < c.n; i++) m += use[i];
+    rms = sqrt(be / (m > 0 ? m : 1));
+    if (pass == 0) {                                  // drop frames far off the wall (a door, something in front)
+      float nx = cosf(phi), ny = sinf(phi), lim = fmaxf(3.0f * rms, 30.0f);
+      for (int i = 0; i < c.n; i++) use[i] = fabsf(c.s[i].rho + nx * c.s[i].px + ny * c.s[i].py - off) < lim;
+    }
+  }
+  // spread along the wall, the measured direction relative to the true one, uncertainties
+  float ux = -sinf(phi), uy = cosf(phi);
+  double s1 = 0, s2 = 0, dm = 0, dm2 = 0; int m = 0;
+  float tmin = 1e9f, tmax = -1e9f;
+  for (int i = 0; i < c.n; i++) {
+    if (!use[i]) continue;
+    float t = ux * c.s[i].px + uy * c.s[i].py;
+    tmin = fminf(tmin, t); tmax = fmaxf(tmax, t);
+    s1 += t; s2 += (double)t * t;
+    float dd = wrapPi(c.s[i].psi + c.s[i].gam - phi);
+    dm += dd; dm2 += (double)dd * dd; m++;
+  }
+  free(use);
+  res.used = m;
+  res.rmsMm = rms;
+  res.spanMm = tmax - tmin;
+  if (m < 30) { res.why = "too_few_frames"; return res; }
+  double spread = s2 - s1 * s1 / m;
+  double mean = dm / m, var = fmax(dm2 / m - mean * mean, 0.0);
+  double sigSlope = spread > 1.0 ? rms / sqrt(spread) : 1.0;
+  double sigMeas = sqrt(var / m);
+  res.deltaDeg = mean * RAD_TO_DEG;
+  res.sigmaDeg = sqrt(sigSlope * sigSlope + sigMeas * sigMeas) * RAD_TO_DEG;
+  if (res.spanMm < YAWCAL_MIN_SPAN_MM) res.why = "too_short";
+  else if (rms > YAWCAL_RMS_MAX_MM) res.why = "not_one_straight_wall";
+  else if (fabsf(res.deltaDeg) > YAWCAL_MAX_CHANGE_DEG - 0.5f) res.why = "too_far_off";
+  else if (res.sigmaDeg > YAWCAL_SIGMA_MAX_DEG) res.why = "too_noisy";
+  return res;
+}
+
+// Ends the calibration of side sensor k: solves, stores a good result, reports
+static void yawCalFinish(int k) {
+  if (!yc[k].active) return;
+  YawResult r = yawCalSolve(k);
+  float old = sideM[k].yawDeg;
+  if (!r.why) {
+    SideRef& w = sideStore.s[k];
+    sideM[k].yawDeg = old - r.deltaDeg;
+    w.yawDeg = sideM[k].yawDeg;
+    w.yawCal = 1;
+    w.calPitchDeg = floorPitchDeg(sideM[k].fm);
+    w.calRollDeg = floorRollDeg(sideM[k].fm);
+    sideSave();
+  }
+  emit("{\"yawcal\":\"%s\",\"sensor\":\"%s\",%s%s%s\"yaw_deg\":%.2f,\"was_deg\":%.2f,\"change_deg\":%.2f,\"sigma_deg\":%.2f,"
+       "\"along_mm\":%.0f,\"rms_mm\":%.1f,\"frames\":%d,\"seen\":%lu,\"no_line\":%lu,\"turning\":%lu,\"driven_mm\":%.0f}",
+       r.why ? "failed" : "done", SIDE_NAME[k], r.why ? "\"why\":\"" : "", r.why ? r.why : "", r.why ? "\"," : "",
+       sideM[k].yawDeg, old, -r.deltaDeg, r.sigmaDeg, r.spanMm, r.rmsMm, r.used, (unsigned long)yc[k].frames,
+       (unsigned long)yc[k].noLine, (unsigned long)yc[k].turning, yc[k].driven);
+  yawCalAbort(k);
+}
+
+// Main loop: new side frames into a running calibration
+static void yawCalTick() {
+  for (int k = 0; k < SIDE_N; k++) {
+    YawCal& c = yc[k];
+    if (!c.active) continue;
+    uint16_t d[64]; uint8_t st[64];
+    float yawF;
+    uint32_t seq = tofSnapshot(1 + k, d, st, &yawF);
+    if (seq == c.lastSeq) continue;
+    c.lastSeq = seq;
+    if (fabsf(g_yawRate) > YAWCAL_TURN_DPS * DEG_TO_RAD) { c.turning++; continue; }
+    float th = imuAvailable ? P.yawSign * yawF : rawPose.th;
+    yawCalAdd(k, d, st, rawPose.x, rawPose.y, th);
+    if (c.driven >= YAWCAL_STOP_MM || c.n >= YAWCAL_MAX_N) yawCalFinish(k);
+  }
+}
+
+// Start and "floorcal": collects about a second of frames of the side sensors and fits their floor
+static void sideFloorCalibrate() {
+  bool any = false;
+  for (int k = 0; k < SIDE_N; k++) if (sideOn[k]) { collectStart(sfc[k], 1 + k); any = true; }
+  if (!any) return;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 4000) {
+    bool more = false;
+    for (int k = 0; k < SIDE_N; k++) {
+      if (!sfc[k].active) continue;
+      if (!collectStep(sfc[k], 1 + k)) {
+        sfc[k].active = false;
+        emit("{\"side_floor\":\"failed\",\"sensor\":\"%s\",\"reason\":\"robot_moved\"}", SIDE_NAME[k]);
+      } else if (sfc[k].frames < FLOOR_FRAMES) more = true;
+    }
+    if (!more) break;
+    delay(10);
+  }
+  for (int k = 0; k < SIDE_N; k++)
+    if (sfc[k].active && !sideFloorEvaluate(k, sfc[k])) sideNextMs[k] = millis() + SIDE_RETRY_MS;
+}
+
+// "yawcal [right|left] [stop|abort|<deg>]": start (all side sensors, or one), end now, drop, or set by hand
+static void yawCalCommand(const char* arg) {
+  char w1[12] = "", w2[16] = "";
+  if (arg) sscanf(arg, "%11s %15s", w1, w2);
+  int k = !strcmp(w1, "right") ? 0 : !strcmp(w1, "left") ? 1 : -1;
+  const char* what = k >= 0 ? w2 : w1;
+  for (int i = 0; i < SIDE_N; i++) {
+    if (k >= 0 && i != k) continue;
+    if (!strcmp(what, "stop")) { yawCalFinish(i); continue; }
+    if (!strcmp(what, "abort")) {
+      if (yc[i].active) emit("{\"yawcal\":\"aborted\",\"sensor\":\"%s\"}", SIDE_NAME[i]);
+      yawCalAbort(i);
+      continue;
+    }
+    if (!sideOn[i]) {
+      if (k >= 0) emit("{\"error\":\"no_side_sensor\",\"sensor\":\"%s\"}", SIDE_NAME[i]);
+      continue;
+    }
+    if (what[0] && (isdigit((unsigned char)what[0]) || what[0] == '-' || what[0] == '+')) {   // by hand
+      float v = atof(what);
+      if (v < -180.0f || v > 180.0f) { emit("{\"error\":\"bad_value\"}"); continue; }
+      SideRef& w = sideStore.s[i];
+      sideM[i].yawDeg = w.yawDeg = v;
+      w.yawCal = 1;
+      w.calPitchDeg = floorPitchDeg(sideM[i].fm);
+      w.calRollDeg = floorRollDeg(sideM[i].fm);
+      sideSave();
+      emit("{\"yawcal\":\"set\",\"sensor\":\"%s\",\"yaw_deg\":%.2f}", SIDE_NAME[i], v);
+      continue;
+    }
+    if (what[0]) { emit("{\"error\":\"bad_args\",\"usage\":\"yawcal [right|left] [stop|abort|<deg>]\"}"); return; }
+    if (yawCalStart(i))
+      emit("{\"yawcal\":\"started\",\"sensor\":\"%s\",\"yaw_deg\":%.2f,\"note\":\"drive straight beside a straight "
+           "wall (0.4 to 2 m away), at least 1.5 m; ends by itself after 2.5 m, or with yawcal stop\"}", SIDE_NAME[i], sideM[i].yawDeg);
+  }
+  if (k < 0 && !what[0] && !sideCount()) emit("{\"error\":\"no_side_sensor\"}");
+}
+
+static void printSideModel(int k) {
+  const SideModel& m = sideM[k];
+  const SideRef& r = sideStore.s[k];
+  emit("{\"side_model\":\"%s\",\"on\":%d,\"fitted\":%d,\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,"
+       "\"pins\":\"%s\",\"x_mm\":%.0f,\"y_mm\":%.0f,\"yaw_deg\":%.2f,\"yaw_cal\":%d,\"ref_fitted\":%d,\"yawcal_running\":%d}",
+       SIDE_NAME[k], sideOn[k] ? 1 : 0, m.fm.fitted ? 1 : 0, m.fm.h0, floorPitchDeg(m.fm), floorRollDeg(m.fm),
+       tofPinsName(m.fm.row0Top, m.fm.transposed), m.x, m.y, m.yawDeg, r.yawCal, r.fitted, yc[k].active ? 1 : 0);
 }
 
 // ============================================================================
@@ -1374,30 +1981,56 @@ static void processTof(float yaw = g_yaw) {
   portEXIT_CRITICAL(&g_mux);
 }
 
-// The side sensor's frame: kept for "tof" and the recording (not used for driving yet)
-static void processSide(float yaw) {
+// A side sensor's frame: kept for "tof", the recording, the floor fit and the yaw calibration (not used for
+// driving yet)
+static void processSide(int k, float yaw) {
   portENTER_CRITICAL(&g_mux);
-  for (int i = 0; i < 64; i++) { g_sideSnap[i] = sideData.distance_mm[i]; g_sideSt[i] = sideData.target_status[i]; }
-  g_sideYaw = yaw;
-  g_sideLastMs = millis();
-  g_sideSeq = g_sideSeq + 1;
+  for (int i = 0; i < 64; i++) { g_sideSnap[k][i] = sideData[k].distance_mm[i]; g_sideSt[k][i] = sideData[k].target_status[i]; }
+  g_sideYaw[k] = yaw;
+  g_sideLastMs[k] = millis();
+  g_sideSeq[k] = g_sideSeq[k] + 1;
   portEXIT_CRITICAL(&g_mux);
 }
 
-// INT of the ToF sensors: the time of the falling edge = the end of a frame
-static void IRAM_ATTR onTofIntFwd()  { g_intUs[0] = micros(); g_intN[0] = g_intN[0] + 1; }
-static void IRAM_ATTR onTofIntSide() { g_intUs[1] = micros(); g_intN[1] = g_intN[1] + 1; }
+// The newest frame of sensor src (0 forward, 1 + side): distances, status; returns its number
+static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw) {
+  uint32_t seq;
+  portENTER_CRITICAL(&g_mux);
+  if (src == 0) {
+    seq = g_tofSeq;
+    for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; st[i] = g_tofSt[i]; }
+    if (yaw) *yaw = g_tofYaw;
+  } else {
+    int k = src - 1;
+    seq = g_sideSeq[k];
+    for (int i = 0; i < 64; i++) { d[i] = g_sideSnap[k][i]; st[i] = g_sideSt[k][i]; }
+    if (yaw) *yaw = g_sideYaw[k];
+  }
+  portEXIT_CRITICAL(&g_mux);
+  return seq;
+}
 
-// Reads a frame of sensor k (0 forward, 1 side) if it has one. yaw: the gyro heading in the middle of the
+// INT of the ToF sensors: the time of the falling edge = the end of a frame
+static void IRAM_ATTR onTofInt0() { g_intUs[0] = micros(); g_intN[0] = g_intN[0] + 1; }
+static void IRAM_ATTR onTofInt1() { g_intUs[1] = micros(); g_intN[1] = g_intN[1] + 1; }
+static void IRAM_ATTR onTofInt2() { g_intUs[2] = micros(); g_intN[2] = g_intN[2] + 1; }
+
+// Reads a frame of sensor k (0 forward, 1 + side) if it has one. yaw: the gyro heading in the middle of the
 // frame, if INT tells when it ended (the transfer starts a few ms to tens of ms later); else the current one.
+// A sensor is asked only from TOF_POLL_GAP_US after its last frame on (a frame takes 66 ms), or as soon as its
+// INT came: each question is a short transfer, and with three sensors they would add up.
 static bool tofRead(int k, float& yaw) {
-  SparkFun_VL53L5CX& s = k ? sensorSide : sensor;
+  SparkFun_VL53L5CX& s = k ? sideDev[k - 1] : sensor;
+  uint32_t now = micros();
+  bool edge = tofIntOk[k] && (int32_t)(g_intUs[k] - tofReadAtUs[k]) > 0;
+  if (!edge && g_tofFrames[k] && (int32_t)(now - tofReadAtUs[k]) < TOF_POLL_GAP_US) return false;
   if (!s.isDataReady()) return false;
   uint32_t t0 = micros();
-  bool got = s.getRangingData(k ? &sideData : &measurementData);
+  bool got = s.getRangingData(k ? &sideData[k - 1] : &measurementData);
   uint32_t us = micros() - t0;
   if (us > g_tofReadUs) g_tofReadUs = us;
   if (!got) return false;
+  tofReadAtUs[k] = t0;
   g_tofFrames[k] = g_tofFrames[k] + 1;
   yaw = g_yaw;
   int32_t lag = -1;
@@ -1423,7 +2056,7 @@ static void sensorTask(void*) {
   }
 }
 
-// ToF task: the sensors on the second bus. Reading a frame takes about 25 ms; in its own task, at a lower
+// ToF task: the sensors on the second bus. Reading a frame takes 8 to 25 ms; in its own task, at a lower
 // priority, it no longer holds up the gyro (the I2C driver waits for the transfer without blocking the core).
 static void tofTask(void*) {
   for (;;) {
@@ -1431,7 +2064,8 @@ static void tofTask(void*) {
     if (g_i2cQuiet) { vTaskDelay(5); continue; }
     float yaw;
     if (tofAvailable && tofOnBus1 && tofRead(0, yaw)) processTof(yaw);
-    if (tofSideAvailable && tofRead(1, yaw)) processSide(yaw);
+    for (int k = 0; k < SIDE_N; k++)
+      if (sideOn[k] && tofRead(1 + k, yaw)) processSide(k, yaw);
     vTaskDelay(1);
   }
 }
@@ -2509,6 +3143,8 @@ static void printHelp() {
   Serial.println(F("  guide                pose correction against the guide surfaces: counters, distance since the last one"));
   Serial.println(F("  clear                delete the stored path"));
   Serial.println(F("  tofrec on|off        send every distance sensor frame to the hub (recording for analysis)"));
+  Serial.println(F("  yawcal [right|left] [stop|abort|<deg>]  calibrate the yaw of the side sensors: drive straight"));
+  Serial.println(F("                       beside a straight wall, 1.5 m or more (ends by itself after 2.5 m)"));
   Serial.println(F("  !                    emergency stop / abort (any time)"));
   Serial.println(F("Keys (single keypress) in teach mode AND while driving a route:"));
   Serial.println(F("  8 fwd, 2 back, 4 spin left, 6 spin right, 7 arc left, 9 arc right, 5/space stop,"));
@@ -2520,7 +3156,7 @@ static void printStatus() {
        "\"blocked\":%d,\"cliff\":%d,\"imu\":%d,\"tof\":%d,\"tof_side\":%d,\"floor\":%d,\"calibrated\":%d,\"marks\":%d,\"runs\":%d}",
        STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, curIdx,
        dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
-       imuAvailable ? 1 : 0, tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, fm.fitted ? 1 : 0, P.calibrated, path.nMarks, path.runs);
+       imuAvailable ? 1 : 0, tofAvailable ? 1 : 0, sideCount(), fm.fitted ? 1 : 0, P.calibrated, path.nMarks, path.runs);
 }
 
 static void printMarks() {
@@ -2562,27 +3198,28 @@ static void printTof() {
        asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, fm.transposed ? 1 : 0,
        tofPinsName(fm.row0Top, fm.transposed), tofAz0Left(fm.row0Top, fm.transposed) ? 1 : 0, cfg.col0Left ? 1 : 0,
        dbObst.hist[0], dbCliff.hist[0]);
-  if (tofSideAvailable) {
-    portENTER_CRITICAL(&g_mux);
-    for (int i = 0; i < 64; i++) { d[i] = g_sideSnap[i]; s[i] = g_sideSt[i]; }
-    portEXIT_CRITICAL(&g_mux);
-    for (int r = 0; r < 8; r++) {                     // the side sensor, the same way (its own key)
+  for (int k = 0; k < SIDE_N; k++) {                  // the side sensors, the same way (own keys), and their models
+    if (!sideOn[k]) continue;
+    tofSnapshot(1 + k, d, s);
+    for (int r = 0; r < 8; r++) {
       char ln[200];
-      int o = snprintf(ln, sizeof(ln), "{\"tof_side_row\":%d,\"mm\":[", r);
+      int o = snprintf(ln, sizeof(ln), "{\"tof_%s_row\":%d,\"mm\":[", SIDE_NAME[k], r);
       for (int c = 0; c < 8; c++) o += snprintf(ln + o, sizeof(ln) - o, c ? ",%u" : "%u", d[r * 8 + c]);
       o += snprintf(ln + o, sizeof(ln) - o, "],\"st\":[");
       for (int c = 0; c < 8; c++) o += snprintf(ln + o, sizeof(ln) - o, c ? ",%u" : "%u", s[r * 8 + c]);
       snprintf(ln + o, sizeof(ln) - o, "]}");
       emit("%s", ln);
     }
+    printSideModel(k);
   }
   // which sensors, on which bus; INT: wired and working, edges, and the last delay from INT to the transfer
-  emit("{\"tof_sensors\":{\"forward\":%d,\"side\":%d,\"bus\":%d,\"frames\":[%lu,%lu],\"int_ok\":[%d,%d],"
-       "\"int_edges\":[%lu,%lu],\"int_lag_ms\":[%.1f,%.1f],\"side_age_ms\":%ld}}",
-       tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, tofOnBus1 ? 1 : 0,
-       (unsigned long)g_tofFrames[0], (unsigned long)g_tofFrames[1], tofIntOk[0] ? 1 : 0, tofIntOk[1] ? 1 : 0,
-       (unsigned long)g_intN[0], (unsigned long)g_intN[1], g_tofLagUs[0] * 0.001f, g_tofLagUs[1] * 0.001f,
-       tofSideAvailable ? (long)(millis() - g_sideLastMs) : -1L);
+  emit("{\"tof_sensors\":{\"forward\":%d,\"right\":%d,\"left\":%d,\"bus\":%d,\"frames\":[%lu,%lu,%lu],"
+       "\"int_ok\":[%d,%d,%d],\"int_edges\":[%lu,%lu,%lu],\"int_lag_ms\":[%.1f,%.1f,%.1f]}}",
+       tofAvailable ? 1 : 0, sideOn[0] ? 1 : 0, sideOn[1] ? 1 : 0, tofOnBus1 ? 1 : 0,
+       (unsigned long)g_tofFrames[0], (unsigned long)g_tofFrames[1], (unsigned long)g_tofFrames[2],
+       tofIntOk[0] ? 1 : 0, tofIntOk[1] ? 1 : 0, tofIntOk[2] ? 1 : 0,
+       (unsigned long)g_intN[0], (unsigned long)g_intN[1], (unsigned long)g_intN[2],
+       g_tofLagUs[0] * 0.001f, g_tofLagUs[1] * 0.001f, g_tofLagUs[2] * 0.001f);
 }
 
 // guide: what the pose correction against the guide surfaces did so far
@@ -2905,6 +3542,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "at"))      cmdAt(arg);
   else if (!strcmp(line, "confirm")) cmdConfirm();
   else if (!strcmp(line, "guide"))   printGuide();
+  else if (!strcmp(line, "yawcal"))  yawCalCommand(arg);
   else if (!strcmp(line, "tofrec")) {
     if (arg) g_tofRec = !strcasecmp(arg, "on");
     emit("{\"event\":\"tofrec\",\"on\":%d}", g_tofRec ? 1 : 0);
@@ -3123,7 +3761,7 @@ static void sendStatus() {
     "\"rec\":%d,\"up\":%lu}",
     STATE_NAMES[state], pose.x, pose.y, wrapPi(pose.th) * RAD_TO_DEG, rampV, rampW, curIdx, tg, at,
     dbObst.hist[0], dbCliff.hist[0], dbObst.active ? 1 : 0, dbCliff.active ? 1 : 0,
-    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, imuAvailable ? 1 : 0, P.calibrated, (int)poseUnsure, path.nMarks,
+    fm.fitted ? 1 : 0, tofAvailable ? 1 : 0, sideCount(), imuAvailable ? 1 : 0, P.calibrated, (int)poseUnsure, path.nMarks,
     (unsigned long)pathVer, (unsigned long)hitVer, (unsigned long)evSeq,
     state == ST_TEACH ? "rec" : mapRouteShown ? "nav" : "path", WiFi.RSSI(),
     navLoaded ? 1 : 0, (unsigned long)navCrc, navLoaded ? nav.nNodes : 0, navLoaded ? nav.nEdges : 0,
@@ -3208,9 +3846,9 @@ static void sendHits() {
 }
 
 // Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 478 bytes).
-// "TOFR" for the forward sensor, "TOFS" for the side sensor (from firmware 0.9.0; the same layout, its points from
-// the mounting TOF_SIDE_*, flags bit 0 = 0).
-//   "TOFR" / "TOFS", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
+// "TOFR" for the forward sensor, "TOFS" for the right one (from firmware 0.9.0), "TOFL" for the left one (0.9.1):
+// the same layout, the side points from the model of that sensor (sideRobot), flags bit 0 = 0.
+//   "TOFR" / "TOFS" / "TOFL", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
 //   uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones (row * 8 + column):
 //   uint8 status (5 = valid), int16 x, y, z in mm: the point in the robot frame (x forward from the axle
 //   centre, y left, z above the floor); 0 0 0 without a distance.
@@ -3218,38 +3856,21 @@ static void sendHits() {
 //   (start of the robot). With it, other settings of the guide correction can be tried out on the recording.
 #define TOFREC_HEAD  20
 #define TOFREC_BYTES (TOFREC_HEAD + 64 * 7 + 10)
-static uint32_t tofRecSeq = 0, sideRecSeq = 0;
+static uint32_t tofRecSeq[TOF_N] = {0, 0, 0};
 
-// Point of zone (r, c) of the side sensor at distance d, robot frame (as zoneRobot + TOF_OFFSET_X_MM forward)
-static void sideRobot(int r, int c, float d, float& x, float& y, float& z) {
-  float v[3];
-  zoneDir(r, c, TOF_SIDE_ROW0_TOP, v, TOF_SIDE_TRANSPOSED);   // sensor frame: x along its axis, y left, z up
-  const float p = TOF_SIDE_PITCH_DEG * DEG_TO_RAD, w = TOF_SIDE_YAW_DEG * DEG_TO_RAD;
-  float xp = v[0] * cosf(p) - v[2] * sinf(p), zp = v[0] * sinf(p) + v[2] * cosf(p);
-  x = TOF_SIDE_X_MM + d * (xp * cosf(w) - v[1] * sinf(w));
-  y = TOF_SIDE_Y_MM + d * (xp * sinf(w) + v[1] * cosf(w));
-  z = TOF_SIDE_Z_MM + d * zp;
-}
-
-static void sendTofRec(bool side) {
-  uint32_t seq;
+// src: 0 forward ("TOFR"), 1 right ("TOFS"), 2 left ("TOFL")
+static void sendTofRec(int src) {
   float yawF;
   uint16_t d[64];
   uint8_t st[64];
   FloorModel m;
   portENTER_CRITICAL(&g_mux);
   m = fm;
-  if (side) {
-    seq = g_sideSeq; yawF = g_sideYaw;
-    for (int i = 0; i < 64; i++) { d[i] = g_sideSnap[i]; st[i] = g_sideSt[i]; }
-  } else {
-    seq = g_tofSeq; yawF = g_tofYaw;
-    for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; st[i] = g_tofSt[i]; }
-  }
   portEXIT_CRITICAL(&g_mux);
-  uint32_t& sent = side ? sideRecSeq : tofRecSeq;
-  if (seq == sent) return;
-  sent = seq;
+  uint32_t seq = tofSnapshot(src, d, st, &yawF);
+  if (seq == tofRecSeq[src]) return;
+  tofRecSeq[src] = seq;
+  bool side = src > 0;
 
   static uint8_t buf[TOFREC_BYTES];
   uint8_t* q = buf;
@@ -3260,7 +3881,7 @@ static void sendTofRec(bool side) {
   };
   auto put32 = [&q](uint32_t v) { for (int i = 0; i < 4; i++) { *q++ = v & 0xFF; v >>= 8; } };
 
-  memcpy(q, side ? "TOFS" : "TOFR", 4); q += 4;
+  memcpy(q, src == 0 ? "TOFR" : src == 1 ? "TOFS" : "TOFL", 4); q += 4;
   put32(millis());
   put32((uint32_t)(int32_t)lroundf(pose.x));
   put32((uint32_t)(int32_t)lroundf(pose.y));
@@ -3269,7 +3890,7 @@ static void sendTofRec(bool side) {
   *q++ = (!side && m.fitted) ? 1 : 0;
   for (int i = 0; i < 64; i++) {
     float xr = 0, yr = 0, zr = 0;
-    if (d[i] >= 20 && side) sideRobot(i / 8, i % 8, d[i], xr, yr, zr);
+    if (d[i] >= 20 && side) sideRobot(src - 1, i / 8, i % 8, d[i], xr, yr, zr);
     else if (d[i] >= 20) { zoneRobot(m, i / 8, i % 8, d[i], xr, yr, zr); xr += TOF_OFFSET_X_MM; }
     *q++ = st[i];
     put16(lroundf(xr)); put16(lroundf(yr)); put16(lroundf(zr));
@@ -3587,8 +4208,9 @@ static void linkTick() {
     sendHits();
   }
   if (settingsSendReq) { settingsSendReq = false; sendSettings(); }
-  if (g_tofRec && tofAvailable) sendTofRec(false);
-  if (g_tofRec && tofSideAvailable) sendTofRec(true);
+  if (g_tofRec && tofAvailable) sendTofRec(0);
+  for (int k = 0; k < SIDE_N; k++)
+    if (g_tofRec && sideOn[k]) sendTofRec(1 + k);
 }
 
 static void linkTask(void*) {
@@ -3687,20 +4309,23 @@ static bool tofSetup(SparkFun_VL53L5CX& s, uint8_t addr, TwoWire& w) {
 // off the bus with its LPn. Old wiring: the forward sensor on Wire (21/22) with the gyro. Whatever answers on
 // Wire1 is used; the forward sensor is looked for on Wire only if it is not there.
 static void tofBegin() {
-  pinMode(LPN_PIN, OUTPUT);       digitalWrite(LPN_PIN, LOW);       // both off the bus
-  pinMode(LPN_SIDE_PIN, OUTPUT);  digitalWrite(LPN_SIDE_PIN, LOW);
+  const int lpn[SIDE_N] = {LPN_RIGHT_PIN, LPN_LEFT_PIN};
+  const uint8_t addr[SIDE_N] = {TOF_ADDR_RIGHT, TOF_ADDR_LEFT};
+  pinMode(LPN_PIN, OUTPUT); digitalWrite(LPN_PIN, LOW);             // all off the bus
+  for (int k = 0; k < SIDE_N; k++) { pinMode(lpn[k], OUTPUT); digitalWrite(lpn[k], LOW); }
   delay(10);
   i2cBusRecover(TOF_SDA_PIN, TOF_SCL_PIN, 1);
   Wire1.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_SPEED);
 
-  // side sensor, alone on the bus: still at 0x2A from an earlier start (no power cut), or at 0x29
-  digitalWrite(LPN_SIDE_PIN, HIGH);
-  delay(10);
-  uint8_t sideAt = i2cAnswers(Wire1, TOF_ADDR_SIDE) ? TOF_ADDR_SIDE : i2cAnswers(Wire1, TOF_ADDR) ? TOF_ADDR : 0;
-  if (sideAt) {
-    tofSideAvailable = tofSetup(sensorSide, sideAt, Wire1) &&
-                       (sideAt == TOF_ADDR_SIDE || sensorSide.setAddress(TOF_ADDR_SIDE));
-    if (!tofSideAvailable) emit("{\"error\":\"tof_side_init_failed\",\"addr\":%u}", sideAt);
+  // side sensors one after the other, each alone at 0x29: still at its own address from an earlier start (no
+  // power cut), or at 0x29, then moved to its own address before the next one is switched on
+  for (int k = 0; k < SIDE_N; k++) {
+    digitalWrite(lpn[k], HIGH);
+    delay(10);
+    uint8_t at = i2cAnswers(Wire1, addr[k]) ? addr[k] : i2cAnswers(Wire1, TOF_ADDR) ? TOF_ADDR : 0;
+    if (!at) continue;
+    sideOn[k] = tofSetup(sideDev[k], at, Wire1) && (at == addr[k] || sideDev[k].setAddress(addr[k]));
+    if (!sideOn[k]) emit("{\"error\":\"tof_side_init_failed\",\"sensor\":\"%s\",\"addr\":%u}", SIDE_NAME[k], at);
   }
 
   // forward sensor: on Wire1 (two-sensor wiring), else on Wire (old wiring, LPn not connected)
@@ -3709,27 +4334,28 @@ static void tofBegin() {
   tofOnBus1 = i2cAnswers(Wire1, TOF_ADDR);
   tofAvailable = tofSetup(sensor, TOF_ADDR, tofOnBus1 ? Wire1 : Wire);
   if (tofAvailable) sensor.startRanging();
-  if (tofSideAvailable) sensorSide.startRanging();
-  emit("{\"status\":\"tof\",\"forward\":%d,\"side\":%d,\"bus\":%d,\"note\":\"%s\"}",
-       tofAvailable ? 1 : 0, tofSideAvailable ? 1 : 0, tofOnBus1 ? 1 : 0,
+  for (int k = 0; k < SIDE_N; k++) if (sideOn[k]) sideDev[k].startRanging();
+  emit("{\"status\":\"tof\",\"forward\":%d,\"right\":%d,\"left\":%d,\"bus\":%d,\"note\":\"%s\"}",
+       tofAvailable ? 1 : 0, sideOn[0] ? 1 : 0, sideOn[1] ? 1 : 0, tofOnBus1 ? 1 : 0,
        tofOnBus1 ? "two-sensor wiring: ToF on SDA 32 / SCL 33, the gyro alone on 21 / 22"
                  : "old wiring: forward ToF with the gyro on SDA 21 / SCL 22");
   if (tofAvailable) emit("{\"status\":\"tof_ready\"}");
   else emit("{\"error\":\"tof_init_failed\"}");
 
-  // INT: listen on both pins of the sensors on Wire1; tofIntCheck() decides after the first frames whether
-  // the edges belong to the frames (an open input-only pin may pick up noise instead)
-  if (tofAvailable && tofOnBus1) { pinMode(INT_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_PIN), onTofIntFwd, FALLING); }
-  if (tofSideAvailable) { pinMode(INT_SIDE_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_SIDE_PIN), onTofIntSide, FALLING); }
+  // INT: listen on the pins of the sensors on Wire1; tofIntCheck() decides after the first frames whether the
+  // edges belong to the frames (an open input-only pin may pick up noise instead)
+  if (tofAvailable && tofOnBus1) { pinMode(INT_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_PIN), onTofInt0, FALLING); }
+  if (sideOn[0]) { pinMode(INT_RIGHT_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_RIGHT_PIN), onTofInt1, FALLING); }
+  if (sideOn[1]) { pinMode(INT_LEFT_PIN, INPUT); attachInterrupt(digitalPinToInterrupt(INT_LEFT_PIN), onTofInt2, FALLING); }
 }
 
 // Main loop: after 30 frames of a sensor, are there as many INT edges as frames? Then INT gives the frame time;
 // if not, it is switched off for that sensor. Reported once ("tof_int").
-static bool tofIntDecided[2] = {false, false};
+static bool tofIntDecided[TOF_N] = {false, false, false};
 static void tofIntCheck() {
-  const bool present[2] = {tofAvailable && tofOnBus1, tofSideAvailable};
-  const int pins[2] = {INT_PIN, INT_SIDE_PIN};
-  for (int k = 0; k < 2; k++) {
+  const bool present[TOF_N] = {tofAvailable && tofOnBus1, sideOn[0], sideOn[1]};
+  const int pins[TOF_N] = {INT_PIN, INT_RIGHT_PIN, INT_LEFT_PIN};
+  for (int k = 0; k < TOF_N; k++) {
     if (!present[k] || tofIntDecided[k]) continue;
     uint32_t frames = g_tofFrames[k], edges = g_intN[k];
     if (frames < 30 && edges < 1000) continue;
@@ -3738,7 +4364,7 @@ static void tofIntCheck() {
     if (!ok) detachInterrupt(digitalPinToInterrupt(pins[k]));
     tofIntOk[k] = ok;
     emit("{\"status\":\"tof_int\",\"sensor\":\"%s\",\"pin\":%d,\"ok\":%d,\"frames\":%lu,\"edges\":%lu%s}",
-         k ? "side" : "forward", pins[k], ok ? 1 : 0, (unsigned long)frames, (unsigned long)edges,
+         k ? SIDE_NAME[k - 1] : "forward", pins[k], ok ? 1 : 0, (unsigned long)frames, (unsigned long)edges,
          ok ? "" : ",\"note\":\"not wired or not working: frames are timed when they are read\"");
   }
 }
@@ -3759,6 +4385,7 @@ void setup() {
   if (sv == 2) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.4\"}"); }
   if (sv == 3) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.6\",\"note\":\"wall sweeps replaced by the guide surfaces\"}"); }
   emit("{\"status\":\"settings\",\"stored\":%d,\"obstStop\":%.0f,\"vCruise\":%.0f}", sv ? 1 : 0, cfg.obstStop, cfg.vCruise);
+  bool sideStored = sideLoad();
   bool refStored = loadFloorRef();
   emit("{\"status\":\"floor_reference\",\"stored\":%d,\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"pins\":\"%s\"}",
        refStored ? 1 : 0, floorRef.h0, floorRef.pitchDeg, tofPinsName(floorRef.row0Top != 0, floorRef.transposed != 0));
@@ -3804,7 +4431,10 @@ void setup() {
 
   floorFallback();                                    // valid model before the sensor task starts
   xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, nullptr, 2, &sensorTaskH, 0);
-  if (tofOnBus1 || tofSideAvailable)
+  for (int k = 0; k < SIDE_N; k++)
+    if (sideOn[k]) printSideModel(k);
+  if (sideCount()) emit("{\"status\":\"side_reference\",\"stored\":%d}", sideStored ? 1 : 0);
+  if (tofOnBus1 || sideCount())
     xTaskCreatePinnedToCore(tofTask, "tof", 6144, nullptr, 1, &tofTaskH, 0);
 
   // Fit the real floor plane (robot standing still on the homebase)
@@ -3831,6 +4461,8 @@ void setup() {
 void loop() {
   diagTick();
   tofIntCheck();
+  sideRetryTick();
+  yawCalTick();
   // Firmware update over WiFi in progress: robot stopped, no commands until the restart
   static bool otaWas = false;
   static uint8_t otaShown = 0;

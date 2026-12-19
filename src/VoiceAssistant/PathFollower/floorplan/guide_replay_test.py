@@ -392,8 +392,8 @@ def main():
         for k in range(40):                                      # corrected by 30 mm to the left at frame 10, set by hand at 20
             x, y0 = 1000 + k * 10, 500 + (30 if k >= 10 else 0) + (2000 if k >= 20 else 0)
             f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=1, r=[7, -k * 10, 0.0], z=[])) + '\n')
-            # firmware 0.9.0: frames of the side sensor are left out of the replay (not part of the correction yet)
-            f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=0, r=[7, -k * 10, 0.0], k='side',
+            # firmware 0.9.0: frames of the side sensors are left out of the replay (not part of the correction yet)
+            f.write(json.dumps(dict(t=k, x=x, y=y0, th=90.0, s='FOLLOW', f=0, r=[7, -k * 10, 0.0], k='right',
                                     z=[[5, 5, 45, -1200, 300]])) + '\n')
     fr = gr.read_frames(rawf)[1]
     check(len(fr) == 40, f'frames of the side sensor are not replayed ({len(fr)} frames of 80 lines)')

@@ -65,7 +65,7 @@ LOW_Z_MM = 40                # below: the floor
 WALL_Z_MM = 100              # from here on: wall or furniture
 MAX_RANGE_MM = 3500
 SENSOR_X_MM = 45             # the sensor sits about this far in front of the axle centre
-SIDE_SENSOR_MM = (45, -200)  # the side sensor (firmware 0.9.0, TOF_SIDE_X_MM / TOF_SIDE_Y_MM in main.cpp)
+SIDE_SENSOR_MM = {'right': (45, -200), 'left': (45, 200)}   # side sensors (TOF_RIGHT_* / TOF_LEFT_* in main.cpp)
 
 TOLERANCE_M = 0.15           # a point this near to something drawn belongs to it (drift, line width)
 MIN_UNKNOWN_CELLS = 12       # smaller groups of unknown points are noise
@@ -120,7 +120,7 @@ def read_recording(path, max_drive_m=0.0):
                 x, y, th, zones = fr['x'], fr['y'], math.radians(fr['th']), fr['z']
             except (ValueError, KeyError, TypeError):
                 continue                                   # a line cut off at the end
-            side = fr.get('k') == 'side'                   # the side sensor (firmware 0.9.0)
+            side = fr.get('k')                             # a side sensor (firmware 0.9.0): 'right' / 'left'
             if track and not side:
                 driven += math.hypot(x - track[-1][0], y - track[-1][1])
             if max_drive_m and driven > max_drive_m * 1000:
@@ -128,7 +128,7 @@ def read_recording(path, max_drive_m=0.0):
             if not side:
                 track.append((x, y))
             c, s = math.cos(th), math.sin(th)
-            ox, oy = SIDE_SENSOR_MM if side else (SENSOR_X_MM, 0.0)
+            ox, oy = SIDE_SENSOR_MM.get(side, (SENSOR_X_MM, 0.0)) if side else (SENSOR_X_MM, 0.0)
             sx, sy = x + c * ox - s * oy, y + s * ox + c * oy
             for _, status, zx, zy, zz in zones:
                 if status == VALID and zz >= LOW_Z_MM and math.hypot(zx, zy) <= MAX_RANGE_MM:

@@ -450,8 +450,8 @@ def read_frames(path):
         for line in f:
             try:
                 fr = json.loads(line)
-                if fr.get('k') == 'side':
-                    continue                                 # the side sensor: not part of the correction yet
+                if fr.get('k'):
+                    continue                                 # a side sensor: not part of the correction yet
                 z = np.array([p[2:5] for p in fr['z'] if p[1] == so.VALID], float).reshape(-1, 3)
                 x, y, th = float(fr['x']), float(fr['y']), float(fr['th'])
                 if fr.get('r'):

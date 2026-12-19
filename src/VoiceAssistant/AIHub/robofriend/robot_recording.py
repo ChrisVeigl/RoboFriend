@@ -14,8 +14,9 @@ Frame, 478 bytes, little endian (468 from firmware before 0.8.2: without the las
     then the uncorrected odometry: int32 x mm, int32 y mm, int16 heading
     (0.01 deg), in a frame of its own. With it other settings of the
     correction at the guide walls can be tried out on the same drive.
-From firmware 0.9.0 a second sensor looking to the side sends the same
-frame with the tag "TOFS" (its points also in the robot frame; flags 0).
+From firmware 0.9.0 the side sensors send the same frame with the tag
+"TOFS" (right) or "TOFL" (left, from 0.9.1); their points are also in the
+robot frame; flags 0.
 
 File (JSON lines): a header line
     {"type": "tofrec", "version": 1, "started": ..., "robot": ..., ...}
@@ -23,7 +24,7 @@ then one line per frame
     {"t": ms, "x": mm, "y": mm, "th": deg, "s": state, "f": floor fitted,
      "r": [x, y, th] (uncorrected odometry, from firmware 0.8.2),
      "z": [[zone, status, x, y, z], ...]}      (zones with a distance only)
-and "k": "side" in the frames of the side sensor (none: the forward sensor).
+and "k": "right" / "left" in the frames of the side sensors (none: forward).
 The pose is in the homebase frame, like everything the robot reports.
 
 No GUI code here; used by robot_link.py, robot_tab.py and robot_sim.py.
@@ -36,7 +37,7 @@ import struct
 import time
 
 TAG = b"TOFR"
-TAG_SIDE = b"TOFS"               # the side sensor (firmware 0.9.0)
+SIDE_TAGS = {b"TOFS": "right", b"TOFL": "left"}    # the side sensors (firmware 0.9.0 / 0.9.1)
 HEAD_BYTES = 20
 OLD_FRAME_BYTES = HEAD_BYTES + 64 * 7        # firmware before 0.8.2
 FRAME_BYTES = OLD_FRAME_BYTES + 10
@@ -51,9 +52,9 @@ MAX_RANGE_MM = 3500
 
 def parse_frame(data):
     """Binary frame -> {"t", "x", "y", "th", "s", "f", "z": [[zone, status, x, y, z], ...]} or None.
-    A frame of the side sensor also has "k": "side"."""
+    A frame of a side sensor also has "k": "right" or "left"."""
 
-    if len(data) not in (FRAME_BYTES, OLD_FRAME_BYTES) or data[:4] not in (TAG, TAG_SIDE):
+    if len(data) not in (FRAME_BYTES, OLD_FRAME_BYTES) or (data[:4] != TAG and data[:4] not in SIDE_TAGS):
         return None
 
     ms, x, y, th, state, flags = struct.unpack_from("<IiihBB", data, 4)
@@ -69,18 +70,18 @@ def parse_frame(data):
         rx, ry, rth = struct.unpack_from("<iih", data, OLD_FRAME_BYTES)
         frame["r"] = [rx, ry, rth / 100.0]
     frame["z"] = zones
-    if data[:4] == TAG_SIDE:
-        frame["k"] = "side"
+    if data[:4] in SIDE_TAGS:
+        frame["k"] = SIDE_TAGS[data[:4]]
 
     return frame
 
 
-def pack_frame(ms, x, y, th_deg, state, fitted, zones, raw=None, side=False):
+def pack_frame(ms, x, y, th_deg, state, fitted, zones, raw=None, side=None):
     """The opposite of parse_frame (for the simulated robot). zones: {zone: (status, x, y, z)}, raw: odometry,
-    side: a frame of the side sensor."""
+    side: "right" or "left" for a frame of a side sensor."""
 
     data = bytearray(FRAME_BYTES)
-    data[:4] = TAG_SIDE if side else TAG
+    data[:4] = {v: k for k, v in SIDE_TAGS.items()}[side] if side else TAG
     struct.pack_into("<IiihBB", data, 4, int(ms) & 0xFFFFFFFF, int(round(x)), int(round(y)),
                      int(round(th_deg * 100)), STATES.index(state) if state in STATES else 0, 1 if fitted else 0)
     for i in range(64):
@@ -114,7 +115,7 @@ class Recording:
         self.seconds = ((frame["t"] - self._t0) & 0xFFFFFFFF) / 1000.0
 
         x, y = frame["x"], frame["y"]
-        if frame.get("k") != "side" and (not self.track or math.hypot(x - self.track[-1][0], y - self.track[-1][1]) >= 20):
+        if not frame.get("k") and (not self.track or math.hypot(x - self.track[-1][0], y - self.track[-1][1]) >= 20):
             self.track.append((x, y))
 
         th = math.radians(frame["th"])

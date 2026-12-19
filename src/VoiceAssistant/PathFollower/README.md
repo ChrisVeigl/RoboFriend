@@ -1,4 +1,4 @@
-# Indoor Navigation Robot (ESP32) v0.8.4
+# Indoor Navigation Robot (ESP32) v0.9.1
 
 A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its position while it drives against walls marked in the floor plan ("guide walls") that the ToF sensor sees.
 
@@ -6,6 +6,14 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 **Board:** ESP32 Lolin32 v1.0.0 (4 MB flash).
 
 > Status: the firmware builds with PlatformIO. The ToF algorithms, the hub link (messages, key / command / abort hand-over, settings, file upload, conversion of older stored files), driving over the map (with a simple model of the robot's motion) and the map router pass the host tests `algotest.cpp`, `linktest.cpp` and `navtest.cpp`. The position correction at the guide walls was checked offline on simulated drives (`floorplan/guide_replay_test.py`, and the firmware code gives the same results as the Python prototype there); it has not driven on the real robot yet. The link and the Robot tab of the voice assistant were run with a simulated robot. The firmware now runs on the Robofriend (motors through the Raspberry Pi and the Teensy): encoders, motor speed tables (`motorcal`), the floor fit of the turned ToF sensor, the gyro heading, firmware updates over WiFi and the hub link were checked on the robot. Driving over the map on the robot is still being tuned; expect to adjust the constants at the top of `src/main.cpp`.
+
+## What is new in v0.9.1
+
+- **Up to two side sensors: right and left.** The left one is optional (LPn GPIO 27, INT GPIO 13, address 0x2B), wired like the right one (`hardware/tof_mount/README.md`). Each has its own position on the robot (`TOF_RIGHT_*`, `TOF_LEFT_*`: x 45 mm, y ∓200 mm), its own floor fit and its own yaw. A sensor is read only from 50 ms after its last frame (or at once after its INT edge), so three sensors use about 40 % of the bus.
+- **Floor fit of the side sensors.** At the start and with `floorcal` (and again every 30 s while the robot stands and no fit is used) each side sensor fits its floor: height, pitch, roll and the turn of the board. A wall in view no longer tilts the plane (the zones are chosen by how well they fit, not by how many). Limits: height 300–550 mm, pitch -35° to -2°, roll within 6°. A good fit is stored in `/side.bin` as its reference; without a fit the reference (or the mounting defaults) is used. Reported as `side_floor`; `yaw_cal_stale` warns if the sensor now sits more than 1.5° differently than at its yaw calibration.
+- **Yaw calibration (`yawcal`).** The floor fit cannot find the yaw, and a 1° error there is a 1° heading error at every correction. `yawcal` (or `yawcal right` / `yawcal left`), then drive straight beside a straight wall, 0.4 to 2 m away, at least 1.5 m (by hand or on a route; the robot need not be parallel to the wall). It ends by itself after 2.5 m, or with `yawcal stop`; `yawcal abort` drops it, `yawcal right -89.5` sets it by hand. How it works: the distance to the wall does not depend on the sensor's yaw, so the distances along the drive give the true direction of the wall; the wall lines the sensor sees give the direction it believes. The difference is its yaw error. Accepted if the run covered 1.2 m along the wall, the wall is straight (rms ≤ 15 mm), the change is under 10° and its uncertainty under 0.5°; then stored in `/side.bin`. Reported as `yawcal` (done / failed with `why`). In the Robot tab: "Side sensors' yaw".
+- `tof` shows `tof_right_row` / `tof_left_row` and a `side_model` line per side sensor (fit, pitch, roll, pins, position, yaw, calibrated). The start reports `{"status":"tof","forward":1,"right":1,"left":0,"bus":1}`; `tofs` in the status is the number of side sensors. Recording: right `TOFS` (`"k":"right"`), left `TOFL` (`"k":"left"`).
+- The side sensors still take no part in the obstacle stop or the correction at the guide walls.
 
 ## What is new in v0.9.0
 
@@ -100,8 +108,8 @@ All logic at 3.3 V. Common ground between ESP32, sensors, encoders and the Robof
 | I2C SDA (MPU6050; in the old wiring also the VL53L5CX) | GPIO 21 |
 | I2C SCL | GPIO 22 |
 | Second I2C bus SDA / SCL (both VL53L5CX, two-sensor wiring) | GPIO 32 / GPIO 33 |
-| VL53L5CX LPn forward / side | GPIO 25 / GPIO 26 |
-| VL53L5CX INT forward / side (optional) | GPIO 34 / GPIO 35 |
+| VL53L5CX LPn forward / right / left | GPIO 25 / GPIO 26 / GPIO 27 |
+| VL53L5CX INT forward / right / left (optional) | GPIO 34 / GPIO 35 / GPIO 13 |
 | Left encoder A / B | GPIO 19 / GPIO 23 |
 | Right encoder A / B | GPIO 18 / GPIO 5 |
 | Motors | none: USB serial to the Pi (see "Motor output") |
@@ -264,7 +272,7 @@ pio run -e lolin32_ota -t upload --upload-port 172.22.0.139   # if .local names 
 3. **`cal`** (1.5 m free ahead, 1 m turning room): measures each motor's speed gain and dead band, fixes the encoder direction, detects the yaw sign and the effective wheel base with a gyro-measured turn, and corrects the left/right wheel scale on a straight drive.
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
-6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll, the turn of the board as `pins`). With a side sensor, its frame follows (`tof_side_row`), then `tof_sensors`: which sensors, which bus, frames read, INT edges and whether INT is used. If `floorcal` fails it says why: frames, valid zones, and the floor inliers for each turn of the board.
+6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll, the turn of the board as `pins`). With side sensors, their frames follow (`tof_right_row`, `tof_left_row`, each with a `side_model` line), then `tof_sensors`: which sensors, which bus, frames read, INT edges and whether INT is used. If `floorcal` fails it says why: frames, valid zones, and the floor inliers for each turn of the board.
 7. **Left/right**: hold a sheet of paper in front of the robot's right side and look at `tof` (which rows or columns, see "ToF mounting"). The firmware takes left/right from the turn of the board that the floor fit found. If left and right are still swapped, change the setting *ToF distance sensor: left/right as checked on the Robofriend* (`col0Left`). Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
 
 ### Motor speed curves (`motorcal`)
@@ -423,7 +431,7 @@ The scripts behind these steps can still be run on their own (`floorplan/guide_r
 To judge what the distance sensor can contribute to the position while the robot drives, its data can be recorded during a normal drive.
 
 - `tofrec on` / `tofrec off` (or *Start recording* in the Robot tab, page *Service*). The recording also ends when the hub connection is lost.
-- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 478 bytes each (about 7 KB per second). Driving is not affected. With a side sensor (v0.9.0) its frames come as well, with the tag `TOFS` and `"k":"side"` in the file; their points are drawn on the map, the replay of the guide correction leaves them out.
+- While it is on, the robot sends one binary frame per sensor frame to the hub: 15 per second, 478 bytes each (about 7 KB per second). Driving is not affected. With side sensors their frames come as well, tagged `TOFS` (right, `"k":"right"` in the file; `"side"` in files of v0.9.0) and `TOFL` (left, `"k":"left"`); their points are drawn on the map, the replay of the guide correction leaves them out.
 - A frame holds the time, the pose (x, y, heading at the time of the frame), the state, and for each of the 64 zones the status and the measured point in the robot frame: x forward from the axle centre, y to the left, z above the floor, in mm. The floor fit and the sensor offset are already applied, so these are the same points the obstacle and wall detection use.
 - At the end of each frame is the uncorrected odometry (wheels and gyro only). *Test with recordings* replays the drive from it, so it does not matter whether the correction was on during the recording.
 - The recordings are also the basis for correcting the floor plan: the navigation editor (*Recordings*) and `floorplan/scan_overlay.py` lay them over the drawing (`floorplan/README.md`, "Correcting the plan with the robot's sensor").

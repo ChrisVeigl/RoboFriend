@@ -548,6 +548,8 @@ class RobotTab:
             ("Calibrate", "cal", "The robot drives about 1.5 m forward and turns on the spot.\n"
                                  "Put it on free floor first."),
             ("Fit the floor", "floorcal", None),
+            ("Side sensors' yaw", "yawcal", "Then drive the robot straight beside a straight wall (0.4 to 2 m away), "
+                                            "at least 1.5 m.\nIt ends by itself after 2.5 m."),
             ("Motor test", "test", "The robot drives forward for one second."),
             ("Drive 1 m", "dist", "The robot drives 1 m forward. Measure the real distance, then send "
                                   "\"scale <mm>\" in the command line below."),
