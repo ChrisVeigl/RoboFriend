@@ -123,16 +123,18 @@ Turn each wheel forward by hand: its count must rise, and one full turn should g
 
 ### ToF mounting (important for stairs detection)
 
+> **Planned:** a second ToF sensor, about 20 cm to the right of the first and looking to the right, both on a new mount off the chest lid at about 40 cm, with the pins at the bottom. Layout study, mount requirements and wiring (gyro and ToF sensors on separate I2C buses, LPn and INT of both sensors) are in `hardware/tof_mount/README.md`.
+
 - Mount the sensor at the front of the robot, at least 60 mm above the floor, **tilted down about 20-25°**. Then the lower rows see the floor between roughly 100 mm and 1 m ahead, and the upper rows see obstacles and walls.
 - Keep the ToF centred left/right and set `TOF_OFFSET_X_MM` to its distance in front of the wheel axle.
 - A sensor that looks horizontally cannot see stairs.
-- **The floor fit follows the mounting.** On the Robofriend the sensor sits on the chest lid, which sits a little differently each time (24° down on one day, 35° on the next). At every start the robot fits the floor plane in the sensor frames, for the sensor upright and turned by 90° (then its rows run left-right) and both row orders. Which fit is used:
+- **The floor fit follows the mounting.** On the Robofriend the sensor sits on the chest lid, which sits a little differently each time (24° down on one day, 35° on the next). At every start the robot fits the floor plane in the sensor frames, for the four ways the board can be turned (pins on top, at the bottom, left or right: upright or turned by 90°, when its rows run left-right, and both row orders; left/right follows from the turn, from v0.8.7). The fit reports the turn it found as `"pins"`. Which fit is used:
   - **good**: at least 24 floor zones on at least 4 lines, flat (zones at most 12 mm from the plane on average), 380–560 mm high, tilted 10–50° down, at most 4° sideways. It is used and becomes the **reference** (stored in `/floor.bin`), so the next start expects the lid as it is now.
   - **near the reference**: fewer zones (on the homebase only about three lines see the floor, and a few mm of noise tilt such a plane by 4°), but within 25 mm and 2.5° of the reference. Used; the reference stays.
   - otherwise: reported as `fit_rejected` with the reason (`why`: `too_few_lines`, `too_few_floor_zones`, `not_flat`, `leans_sideways`, `height_out_of_range`, `pitch_out_of_range`). If the floor in view fits the plane of the reference, that plane is used (`"floor":"reference"`). If not, **no plane is used**: the robot does not assume an angle. It tries again every 5 s while it stands still (12 times, then every 30 s; events `floor: retry` and `floor: retry_ok`), and refuses to drive by itself until then (`goto` answers `floor_not_fitted`). Manual driving still works, with the obstacle stop of the last reference. Put the robot on free floor with nothing close in front, or run `floorcal`.
   
   The first reference is `TOF_MOUNT_*` in `main.cpp` (468 mm, 35° down, turned), the limits are `FLOOR_*`. The start reports the reference in use (`floor_reference`, `stored` 1 = from an earlier fit).
-- Check left/right with a sheet of paper held in front of the robot's right side: `tof` should show it in the zones of the higher azimuth index (columns 5-7 upright, rows 5-7 turned). If it shows up on the other side, set `col0Left` to 0.
+- Check left/right with a sheet of paper held in front of the robot's right side. `tof` should show it in rows 5–7 with the pins on top (the chest lid), rows 0–2 with the pins at the bottom, columns 0–2 with the pins left, columns 5–7 with the pins right. If it shows up on the other side, set `col0Left` to 0 (it mirrors all four turns). Up to v0.8.6 left/right did not follow the turn: a board turned by 180° saw the world mirrored. See `hardware/tof_mount/README.md`, "Sensor orientation".
 - The sensor runs in continuous mode (emitter on for the whole frame), so the floor ahead, seen at a shallow angle, still returns a usable echo.
 - The robot cannot see behind itself. Reversing with key 2 is **not** protected against edges.
 
@@ -248,7 +250,7 @@ pio run -e lolin32_ota -t upload --upload-port 172.22.0.139   # if .local names 
 4. **`dist`**, then measure the real distance and send **`scale <mm>`**.
 5. **`floorcal`** (robot standing on flat floor, floor visible, no walls in the lower rows). It prints sensor height, pitch, roll and the number of floor inliers. The same fit runs automatically at every boot.
 6. **`tof`**: sends the 8x8 frame (one line per row: distances in mm and the status of each zone, 5 = valid) and the active floor model (`fitted` or `fallback`, height, pitch, roll). If `floorcal` fails it says why: frames, valid zones, and the floor inliers for both row orders.
-7. **Column order**: hold a sheet of paper in front of the left half of the sensor and look at `tof`: the zones it covers must be those of the left side (column 0 is left with `TOF_COL0_IS_LEFT`). If left and right are swapped, change the setting *ToF distance sensor: column 0 is left*. Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
+7. **Left/right**: hold a sheet of paper in front of the robot's right side and look at `tof` (which rows or columns, see "ToF mounting"). The firmware takes left/right from the turn of the board that the floor fit found. If left and right are still swapped, change the setting *ToF distance sensor: left/right as checked on the Robofriend* (`col0Left`). Walls of a sensor recording that look mirrored or smeared on the plan mean the same.
 
 ### Motor speed curves (`motorcal`)
 

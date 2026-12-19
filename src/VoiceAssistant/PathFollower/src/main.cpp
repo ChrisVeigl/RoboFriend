@@ -61,7 +61,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.8.6"
+#define VERSION "0.8.7"
 
 // ============================================================================
 // CONFIGURATION
@@ -113,10 +113,18 @@
 #define GYRO_BIAS_ALPHA     0.002f     // bias re-estimation rate while the robot stands still
 
 // ---- ToF geometry ----
-#define DEF_TOF_COL0_IS_LEFT       true    // azimuth index 0 (column, or row if turned) is left; flip if the paper test (README) fails
-#define TOF_ROW0_IS_TOP        false   // initial guess (Robofriend: column 0 looks lowest); "floorcal" tests both
-#define TOF_TRANSPOSED         true    // initial guess: sensor turned 90 deg (rows run left-right, the columns
-                                       // up-down), as on the Robofriend; "floorcal" tests both
+// How the sensor board is turned, seen from in front of the sensor: where its pin row is. Each turn gives one
+// zone order (checked on the Robofriend with the pins on top: column 0 looks lowest, row 0 looks left):
+//   pins on top:      turned (rows run left-right), row0Top false   (chest lid, up to firmware 0.8.6)
+//   pins at bottom:   turned,                       row0Top true    (the planned sensor head)
+//   pins left:        upright (as in Pololu's drawing), row0Top false
+//   pins right:       upright,                      row0Top true
+// Only these four are possible (a board cannot be mirrored), so the left/right order follows from the other two
+// (zoneDir). The floor fit tests all four turns at every start: a remounted sensor is found by itself and
+// stored in /floor.bin. The two values below are the first guess only.
+#define TOF_ROW0_IS_TOP        false   // first guess: pins on top
+#define TOF_TRANSPOSED         true
+#define DEF_TOF_COL0_IS_LEFT   true    // false mirrors left/right in all four turns; only if the paper test fails
 // How the sensor is mounted (pitch + = tilted up). On the Robofriend it sits on the chest lid, which sits a little
 // differently each time: these values are only the first reference. Every good fit becomes the new reference
 // (stored in /floor.bin). A fit is used if it is
@@ -813,11 +821,23 @@ static inline int zoneIndex(int az, int el, bool transposed) { return transposed
 // reports the distance PERPENDICULAR to the sensor, not along the ray (a flat wall straight ahead gives the same
 // value in all zones). So the direction is scaled to x = 1: reported distance * direction = the point. (Up to
 // firmware 0.8.1 it was a unit vector: walls at the side came out up to 13 % too near, the floor curved.)
+// Left/right follows from the turn of the board (see TOF_ROW0_IS_TOP): with the pins on top or right, azimuth
+// index 0 is left; with the pins at the bottom or left, it is right. (Up to firmware 0.8.6 it was fixed: a sensor
+// turned by 180 deg would have seen the world mirrored.)
+static inline bool tofAz0Left(bool row0Top, bool transposed) {
+  return (transposed != row0Top) ? TOF_COL0_IS_LEFT : !TOF_COL0_IS_LEFT;
+}
+
+// Where the pin row of the board is, for the reports
+static const char* tofPinsName(bool row0Top, bool transposed) {
+  return transposed ? (row0Top ? "bottom" : "top") : (row0Top ? "right" : "left");
+}
+
 static void zoneDir(int r, int c, bool row0Top, float* d, bool transposed = false) {
   const float step = 5.625f * DEG_TO_RAD;
   int ai = transposed ? r : c;                        // index across (left/right)
   int ei = transposed ? c : r;                        // index up/down
-  float az = (TOF_COL0_IS_LEFT ? (3.5f - ai) : (ai - 3.5f)) * step;
+  float az = (tofAz0Left(row0Top, transposed) ? (3.5f - ai) : (ai - 3.5f)) * step;
   float el = (row0Top ? (3.5f - ei) : (ei - 3.5f)) * step;
   d[0] = 1.0f;
   d[1] = tanf(az);
@@ -1086,7 +1106,7 @@ static bool floorCollectStep() {
   return true;
 }
 
-// Fits the floor in the collected frames: both row orders, sensor upright and turned. Returns true if a plane is
+// Fits the floor in the collected frames: the four turns of the board (both row orders, upright and turned). Returns true if a plane is
 // used now. A failed fit keeps the plane in use (if there is one).
 static bool floorEvaluate() {
   fc.active = false;
@@ -1102,7 +1122,8 @@ static bool floorEvaluate() {
     if (ok[i]) nOk++;
   }
 
-  // Four hypotheses: row order top/bottom x sensor upright/turned 90 deg, the reference first (it wins ties).
+  // Four hypotheses: row order top/bottom x sensor upright/turned 90 deg = the four turns of the board (pins on
+  // top, at the bottom, left, right; zoneDir takes left/right from them), the reference first (it wins ties).
   // A turned sensor read as upright also gives a plane, but one that leans sideways: the roll limit drops it.
   FloorModel h[4];
   int inl[4];
@@ -1142,12 +1163,12 @@ static bool floorEvaluate() {
     }
     // valid = zones with status 5 in at least half of the frames; inliers per hypothesis (0 = no plane 15..600 mm
     // below the sensor spanning 3 elevation lines; negative = plane found, but not good enough)
-    const char* n0 = floorRef.transposed ? "turned" : "upright";
-    const char* n1 = floorRef.transposed ? "upright" : "turned";
-    const char* t0 = floorRef.row0Top ? "top" : "bottom";
-    const char* t1 = floorRef.row0Top ? "bottom" : "top";
-    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers\":{\"%s_%s\":%d,\"%s_%s\":%d,\"%s_%s\":%d,\"%s_%s\":%d}}",
-         frames, nOk, n0, t0, inl[0], n0, t1, inl[1], n1, t0, inl[2], n1, t1, inl[3]);
+    // inliers per turn of the board, named by where its pins are
+    const char* pn[4];
+    for (int k = 0; k < 4; k++)
+      pn[k] = tofPinsName((k % 2 == 0) ? floorRef.row0Top : !floorRef.row0Top, (k < 2) ? floorRef.transposed : !floorRef.transposed);
+    emit("{\"floor\":\"failed\",\"frames\":%d,\"valid_zones\":%d,\"inliers\":{\"pins_%s\":%d,\"pins_%s\":%d,\"pins_%s\":%d,\"pins_%s\":%d}}",
+         frames, nOk, pn[0], inl[0], pn[1], inl[1], pn[2], inl[2], pn[3], inl[3]);
     return false;
   }
 
@@ -1156,9 +1177,9 @@ static bool floorEvaluate() {
   bool saved = false;
   if (good[best]) saved = floorRefUpdate(m);           // a good fit is the new reference (the lid sits differently)
   emit("{\"floor\":\"fitted\",\"quality\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"inliers\":%d,"
-       "\"lines\":%u,\"rms_mm\":%.1f,\"row0_top\":%d,\"transposed\":%d,\"ref_saved\":%d}",
+       "\"lines\":%u,\"rms_mm\":%.1f,\"row0_top\":%d,\"transposed\":%d,\"pins\":\"%s\",\"ref_saved\":%d}",
        good[best] ? "good" : "near_reference", m.h0, floorPitchDeg(m), floorRollDeg(m), inl[best], m.rows, m.rms,
-       m.row0Top ? 1 : 0, m.transposed ? 1 : 0, saved ? 1 : 0);
+       m.row0Top ? 1 : 0, m.transposed ? 1 : 0, tofPinsName(m.row0Top, m.transposed), saved ? 1 : 0);
   return true;
 }
 
@@ -2423,9 +2444,10 @@ static void printTof() {
     emit("%s", ln);
   }
   emit("{\"floor_model\":\"%s\",\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"roll_deg\":%.1f,\"row0_top\":%d,"
-       "\"transposed\":%d,\"col0_left\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
+       "\"transposed\":%d,\"pins\":\"%s\",\"az0_left\":%d,\"col0_left\":%d,\"obst_mm\":%.0f,\"cliff_mm\":%.0f}",
        fm.fitted ? "fitted" : "fallback", fm.h0, asinf(constrain(fm.n[0], -1.0f, 1.0f)) * RAD_TO_DEG,
-       asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, fm.transposed ? 1 : 0, cfg.col0Left ? 1 : 0,
+       asinf(constrain(fm.n[1], -1.0f, 1.0f)) * RAD_TO_DEG, fm.row0Top ? 1 : 0, fm.transposed ? 1 : 0,
+       tofPinsName(fm.row0Top, fm.transposed), tofAz0Left(fm.row0Top, fm.transposed) ? 1 : 0, cfg.col0Left ? 1 : 0,
        dbObst.hist[0], dbCliff.hist[0]);
 }
 
@@ -3502,8 +3524,8 @@ void setup() {
   if (sv == 3) { saveSettings(); emit("{\"status\":\"settings_converted\",\"from\":\"0.6\",\"note\":\"wall sweeps replaced by the guide surfaces\"}"); }
   emit("{\"status\":\"settings\",\"stored\":%d,\"obstStop\":%.0f,\"vCruise\":%.0f}", sv ? 1 : 0, cfg.obstStop, cfg.vCruise);
   bool refStored = loadFloorRef();
-  emit("{\"status\":\"floor_reference\",\"stored\":%d,\"height_mm\":%.0f,\"pitch_deg\":%.1f}",
-       refStored ? 1 : 0, floorRef.h0, floorRef.pitchDeg);
+  emit("{\"status\":\"floor_reference\",\"stored\":%d,\"height_mm\":%.0f,\"pitch_deg\":%.1f,\"pins\":\"%s\"}",
+       refStored ? 1 : 0, floorRef.h0, floorRef.pitchDeg, tofPinsName(floorRef.row0Top != 0, floorRef.transposed != 0));
   paramsDefaults();
   Params tmp;
   if (loadBlob("/params.bin", &tmp, sizeof(tmp)) && tmp.magic == PARAMS_MAGIC) P = tmp;

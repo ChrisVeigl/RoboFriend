@@ -1,0 +1,253 @@
+# Two ToF sensors: layout, wiring and mounting
+
+Plan for a second VL53L5CX (Pololu 3417 carrier) and a new, rigid mount for both sensors at about 40 cm,
+off the chest lid. Nothing of this is built or tried on the robot yet. The numbers below come from a
+geometric study on the real floor plan (`layout_study.py`, results in `layout_study.json`), not from
+measurements. The mounting plate itself is designed separately; the requirements for it are below.
+
+Firmware 0.8.7 already handles the boards turned with their pins at the bottom (see "Sensor orientation").
+The firmware for the second sensor is not written yet.
+
+## Why the correction still goes wrong
+
+The recent fixes (v0.8.2 to v0.8.6) each removed one way the guide walls were misread: distances taken
+along the ray instead of square to the sensor, a mounting angle that changed with the lid (24° one day,
+35° the next), corridors whose two walls pushed the robot along them, and short wall pieces seen while
+turning that rotated the pose by 3°. What is left comes from what one sensor on the lid can see at all:
+
+- **The wall band is mostly out of view.** At 47 cm and 35° down, the top zones look 15° below the
+  horizon. A wall is in the band of 10 to 60 cm only up to about 1.3 m away. The study finds a guide wall
+  in that band on **3 % of the path**.
+- **Side walls are seen only at grazing angles.** With 45° horizontal field of view, a wall 1 m to the side
+  enters the view 2.4 m ahead, at 67° incidence. One frame then holds a few far, noisy zones, so the robot
+  collects points over 0.6 m of driving. Those lines carry the odometry and timing errors of that stretch.
+  That is how the turn at the kitchen waypoint bent a line by 3°.
+- **The heading is the weak quantity.** A side wall is the best heading reference there is, and the
+  current sensor barely sees one.
+
+## Layouts compared
+
+All at 40 cm except the present one, both sensors 4.5 cm in front of the axle. "Heading" means one frame
+fits a guide wall well enough for an angle of 1°, 2° or 4°. The gyro holds the heading between frames, so
+15 frames a second can be averaged: 2° per frame is about 0.5° per second of driving. "Across" means a
+guide wall is seen at all, which gives the distance to it. "Along" means a wall ahead or behind, or a door
+jamb, is seen, which gives the position along the path. "Box" is the farthest distance at which a 15 cm box
+in the path is seen. "Floor" is the nearest floor seen in the robot's width (edges closer than that are not
+seen). 162 m of paths, driven in both directions.
+
+| Layout | heading < 1° | < 2° | < 4° | across | along | longest without heading | box | floor |
+|---|---|---|---|---|---|---|---|---|
+| now: forward, 47 cm, 35° down | 0 % | 2 % | 3 % | 3 % | 3 % | 8.2 m | 1.74 m | 0.38 m |
+| one forward, 18° down | 2 % | 7 % | 8 % | 25 % | 13 % | 8.1 m | 2.42 m | 0.56 m |
+| forward 20° down + side 90°, 12° down, side sensor in the middle | 22 % | 34 % | 39 % | 52 % | 21 % | 6.7 m | 2.98 m | 0.53 m |
+| **the same, side sensor 20 cm to the right** | **17 %** | **34 %** | **39 %** | **51 %** | **21 %** | **6.7 m** | **2.98 m** | **0.53 m** |
+| the same, side sensor 20 cm to the left, looking left | 17 % | 36 % | 40 % | 50 % | 19 % | 6.7 m | 2.98 m | 0.53 m |
+| side sensor 20 cm to the right, turned 75° | 15 % | 34 % | 39 % | 50 % | 19 % | 6.7 m | 2.98 m | 0.53 m |
+| forward + side 60°, both 18° down | 6 % | 32 % | 38 % | 52 % | 18 % | 6.7 m | 2.42 m | 0.56 m |
+| both 15° outwards (15° overlap) | 3 % | 8 % | 22 % | 57 % | 16 % | 8.1 m | 2.48 m | 0.54 m |
+| both 20° outwards (5° overlap) | 2 % | 8 % | 37 % | 59 % | 17 % | 8.1 m | 2.56 m | 0.54 m |
+| both 22.5° outwards (edge to edge) | 2 % | 9 % | 40 % | 60 % | 18 % | 8.1 m | 2.56 m | 0.53 m |
+
+**Recommendation: one sensor forward on the centre line, tilted 20° down, and one about 20 cm to the right,
+looking straight to the right (90°), tilted 12° down.**
+
+- **Heading.** The side sensor looks at a side wall square on. One frame holds 5 rows x 8 columns of zones
+  on it, spread over about 0.8 m of wall at 1 m distance. That is a straight line from a single moment,
+  with no odometry or timing in it. A usable heading is available on four times as much of the path as
+  with both sensors turned outwards: 34 % against 8 to 9 % (under 2°).
+- **20 cm to the right costs little.** The share under 2° stays the same. Under 1° drops from 22 to 17 %,
+  because the wall is 20 cm closer and its zones cover a shorter piece of it. In return, the sensor sits at
+  the robot's edge (half width 19 cm): **the body is no longer in its view**, which in the middle of the
+  robot would have hidden its rearmost column or two.
+- **Along the path.** The side sensor sees door jambs and corners pass by at close range. Together with
+  walls ahead seen by the forward sensor, this gives the best "along" coverage and the shortest blind
+  stretches.
+- **No overlap, so no interference question.** The forward view covers ±22.5°, the side view 67.5° to
+  112.5°. Two VL53L5CX lighting the same surface can disturb each other (they have no sync input). The
+  layouts with overlap put that risk exactly in front of the robot, where obstacles are detected.
+- **20° for the forward sensor** (the upper end of the agreed 15–20°): the top row still reaches the wall
+  band beyond 2.5 m, and a 15 cm box is seen from 3 m. The drop-off check sees the floor from 0.53 m in
+  front of the axle, about 34 cm in front of the bumper: over 3 s of driving at 0.1 m/s.
+- **12° for the side sensor:** 6° and 12° give the same wall view. 12° keeps the floor in its view from
+  about 0.65 m beside the robot, so it can fit its own floor plane (height, pitch and roll) like the
+  forward sensor does.
+- **90° rather than 75°:** the same heading share, but 75° loses along-path coverage (19 % instead of 21 %).
+- **Which side:** right and left come out nearly the same (the paths are driven both ways). Take the side
+  where the panel leaves room; the firmware will get the side from the sensor's yaw.
+- **What the outward pair would have going for it:** symmetric, and a guide wall in view 5 to 8 % more
+  often. But it sees those walls at 20 to 45° incidence, and the heading is what is missing.
+
+## Requirements for the mount
+
+- **Height:** both sensor centres about 400 mm above the floor (the floor fit measures the exact value).
+- **Forward sensor:** on the centre line, tilted 20° down, looking straight ahead.
+- **Side sensor:** about 200 mm to the right of the forward sensor, at about the same distance in front of
+  the axle, looking 90° to the right, tilted 12° down.
+- **Clear view:** nothing of the mount, the robot or the panel within about 34° of either sensor's axis
+  (the field of view is 45° x 45°, 65° across the diagonal: half of that is 32.5°). A recess or a frame
+  around the board must not rise above the sensor window inside that cone.
+- **Both boards turned with the pins at the bottom**, seen from in front of the sensor.
+- **Rigid:** the angles must not change between drives. The side sensor's yaw is calibrated once (see the
+  firmware plan) and then trusted: 1° of play is 1° of heading error at every correction.
+- **Screws:** the board has two holes for M2 (2.18 mm), 12.8 mm apart, on the edge opposite the pins.
+  Parts stand up to 1.6 mm on the sensor side; the solder side of the pins is at the back, so leave room
+  or a slot behind the pin row for the wires.
+- **The protective liner** on the sensor must be removed before use.
+
+## Sensor orientation (firmware 0.8.7)
+
+The firmware works out the order of the 64 zones from how the board is turned. Seen from in front of the
+sensor, there are four ways to mount it, named by where its pin row is:
+
+| Pins | Rows of the sensor | Zone order | Paper on the robot's right shows in |
+|---|---|---|---|
+| top | turned (rows run left-right) | column 0 looks lowest, row 0 looks left | rows 5–7 |
+| **bottom** | turned | column 0 looks highest, row 0 looks right | **rows 0–2** |
+| left | upright (as in Pololu's drawing) | row 0 looks lowest, column 0 looks right | columns 0–2 |
+| right | upright | row 0 looks highest, column 0 looks left | columns 5–7 |
+
+- The order for "pins on top" (the chest lid until now) was checked on the Robofriend: the guide walls of
+  the recordings lie on the plan. The other three follow from it by turning the board.
+- **Up to firmware 0.8.6**, left and right were a fixed setting (`col0Left`). The floor fit already found
+  whether the rows were turned and which end looks down. After turning the board by 180° (pins at the
+  bottom), it would have found the new up/down order but kept left and right: **the robot would have seen
+  the world mirrored**, walls on the right placed on the left.
+- **From 0.8.7** the floor fit tests the four turns of the board, and left/right follows from the turn it
+  finds (a board can be turned, not mirrored). A remounted sensor is found at the next start or with
+  `floorcal`, and stored in `/floor.bin`. The start, `floorcal` and `tof` report it as `"pins":"bottom"`.
+- `col0Left` stays as a correction only. Set it to 0 if the paper test fails: that would mean the order
+  checked on the Robofriend is wrong, and it then mirrors all four turns.
+- `algotest.cpp` checks all four turns: the floor fit finds each one, and a wall on the right stays on the
+  right. Firmware 0.8.6 fails this test for the pins at the bottom and on the left.
+
+After remounting:
+
+1. Start the robot on free floor, or run `floorcal`. The event must say `"pins":"bottom"`, about 400 mm and
+   about 20° down.
+2. Paper test: hold a sheet of paper in front of the robot's right side. `tof` must show it in rows 0–2 (the
+   table above), and the scan overlay of the voice assistant on the right.
+
+## Wiring
+
+Put the gyro and the two ToF sensors on **separate I2C buses**. The ESP32 has two I2C controllers, and
+`Wire1` can use any free pins.
+
+| Bus | Pins | Speed | Devices |
+|---|---|---|---|
+| `Wire` | SDA 21, SCL 22 (as now) | 400 kHz | MPU6050 only |
+| `Wire1` | SDA 32, SCL 33 | 400 kHz (1 MHz possible) | both VL53L5CX: forward 0x29, side 0x2A |
+
+Connections of each Pololu 3417 (8 pins; 6 are used):
+
+| Board pin | Forward sensor | Side sensor | What it is |
+|---|---|---|---|
+| VIN | 3.3 V (separate regulator) | 3.3 V (separate regulator) | supply; also the level of SDA/SCL: **never 5 V** |
+| GND | GND | GND | common ground with the ESP32 |
+| SDA | GPIO 32 | GPIO 32 | `Wire1` data, both boards in parallel |
+| SCL | GPIO 33 | GPIO 33 | `Wire1` clock, both boards in parallel |
+| LPn | **GPIO 25** | **GPIO 26** | I2C on/off, one ESP32 pin per board |
+| INT | **GPIO 34** | **GPIO 35** | frame ready, one ESP32 pin per board |
+| VDD | not connected | not connected | output of the board's 3.3 V regulator |
+| I2C_RST | not connected | not connected | pulled low on the board |
+
+GPIO 25 and 26 are free outputs (25 is already `LPN_PIN` in the firmware, but not connected on the
+Robofriend today). GPIO 34 and 35 are inputs only, which is all INT needs. None of these are strapping pins,
+so they do not affect booting.
+
+### LPn: giving the two sensors different addresses
+
+Both sensors answer at 0x29 when they are powered up. They can only share a bus once one of them has a
+different address, and that address is set by software. It is kept **only while the sensor has power**: an
+ESP32 reset does not lose it, a power cut does. LPn lets the firmware talk to one sensor while the other one
+keeps quiet:
+
+- **LPn low:** the sensor's I2C interface is off. It ignores the bus but keeps its settings and address,
+  and keeps measuring if it was started.
+- **LPn high:** I2C on. The board pulls LPn up to its own 3.3 V, so an unconnected or undriven LPn means "on".
+
+Wire **each board's LPn to its own ESP32 pin**, directly, with no resistor (both sides are 3.3 V). The
+firmware drives them as outputs. While the ESP32 starts, before the firmware runs, its pins float: the
+pull-ups keep both sensors on, and both answer at 0x29. That is harmless as long as nobody talks to them.
+
+What the firmware will do at every start:
+
+1. GPIO 25 and 26 low: both sensors off the bus. Wait 10 ms.
+2. GPIO 26 high (side sensor). Ask at 0x2A: if it answers, it still has its address from an earlier start
+   without a power cut. If not, talk to it at 0x29 and give it 0x2A.
+3. GPIO 25 high (forward sensor). It stays at 0x29.
+4. Load the firmware into both and start them (about 2.5 s each at 400 kHz; `Wire1` can run at 1 MHz for
+   this).
+
+The SparkFun library counts addresses in 8 bits: 0x52 for 0x29 and 0x54 for 0x2A.
+
+Until that firmware exists, do not connect the second board: with only the present firmware, both would
+answer at 0x29.
+
+### INT: when the frame was measured
+
+Each sensor pulls its INT pin low when a new frame is ready. INT is an open-drain output with a pull-up on
+the board, so wire it **straight to the ESP32 pin**: GPIO 34 for the forward sensor, GPIO 35 for the side
+sensor, nothing else. GPIO 34 and 35 have no pull-ups of their own and need none here. If the cable is long
+and the edge turns out slow, add 10 kΩ to 3.3 V at the ESP32.
+
+The firmware will catch the falling edge (`attachInterrupt(..., FALLING)`) and note the time. A frame is
+measured over the 66 ms before INT, so the robot's pose is taken at the middle of that interval, not at the
+time the frame is read (which can be 25 ms or more later). This removes the timing offset that bent lines
+while turning (see the commit of v0.8.6). It also lets the firmware read a sensor only when it has a frame,
+instead of asking it over the bus. Wire INT even if the first firmware still polls.
+
+### Power
+
+The carrier shifts SDA and SCL to its **VIN** level and pulls them up to VIN. VIN must therefore be 3.3 V,
+or the ESP32 pins see 5 V. Each sensor draws about 100 mA, up to 150 mA. The Lolin32's 3.3 V regulator
+already feeds the ESP32 and its WiFi, and the reset logged on 2026-12-14 was a brownout. So feed both
+sensors from a small 5 V to 3.3 V step-down regulator of 500 mA or more (for example a Pololu D24V5F3),
+with a common ground. Add 100 µF and 100 nF near the sensors.
+
+### Cable
+
+- From the ESP32 to the forward sensor: 8 cores (3V3, GND, SDA, SCL, LPn F, LPn S, INT F, INT S). From
+  there to the side sensor, 20 cm further: 6 cores (3V3, GND, SDA, SCL, LPn S, INT S). Or run two cables
+  of 6 cores from the ESP32; then SDA and SCL meet at the ESP32.
+- Keep the bus short: under about 50 cm in total. Lay GND next to SDA and SCL (or twist each with GND).
+- Both carriers' pull-ups (to VIN) are in parallel. At 400 kHz that is normally enough. If the edges look
+  slow, or for 1 MHz, add 2.2 kΩ from SDA and SCL to 3.3 V at the ESP32.
+
+### Why two buses
+
+Reading a frame blocks the bus for about 25 ms. Today the gyro shares it, and its readings wait (a known
+limitation). Two sensors on that bus would make it twice as bad. With the gyro alone on `Wire` the gaps
+disappear. Two frames of 316 bytes, 15 times a second, use about a quarter of `Wire1` at 400 kHz. One ToF
+per bus would avoid the address change but leave one ToF on the gyro's bus.
+
+## Firmware plan for the second sensor (not written yet)
+
+1. **One pipeline, two sensors.** Each sensor gets its own position on the robot (forward offset, sideways
+   offset: about -200 mm for the side sensor, height) and its own yaw: 0° forward, -90° side. Each fits its
+   own floor plane (pitch, roll, height, turn of the board) and stores its own reference. Every zone becomes
+   a robot-frame point as now. Frames and recordings carry the sensor id. The hub, `guide_replay.py` and
+   the scan overlay learn to read two sensors.
+2. **Yaw calibration of the side sensor.** This is the one number that matters most: a 1° error in its yaw
+   is a 1° heading error at every correction. The floor fit cannot find it. Drive 2 m straight beside a long
+   guide wall: the wall must come out parallel to the gyro track. Store the yaw like the floor reference
+   and check it again with a command.
+3. **Single-frame lines from the side sensor.** Fit the wall line in each frame and require 5 or more
+   columns on it. That gives the distance to the wall and the heading, without collecting points over
+   0.6 m. Average the heading corrections over about 1 s and apply them gently, as now. The gate,
+   ambiguity and fit checks of `guide_fix.h` stay.
+4. **Along the path from edges.** Where the side sensor's wall line ends at a door jamb or a corner of a
+   guide wall, that end point fixes the position along the wall. The guide walls already have their ends;
+   door frames are in the map since v0.8.
+5. **Frame time from INT**, as above.
+6. **The forward sensor** keeps obstacles, drop-offs and walls ahead. The side sensor adds a look before the
+   robot turns on the spot towards its side.
+
+## Repeating the study
+
+```bash
+python3 layout_study.py
+```
+
+It needs the `floorplan` folder next to this one (it reads the plan, the guide walls and the paths of
+`nav_project.json`) and writes `layout_study.json`. Layouts are listed in `LAYOUTS` at the top: yaw, pitch,
+height and the sideways offset of each sensor.

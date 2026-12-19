@@ -62,7 +62,7 @@ SETTING_LABELS = {
     "guideOn": ("Correct the position at the guide walls while driving", "", 0),
     "snap": ("On arrival assume the exact location (maps without guide walls)", "", 0),
     "tofOffsetX": ("ToF distance sensor in front of the axle", "mm", 5),
-    "col0Left": ("ToF distance sensor: column 0 is left", "", 0),
+    "col0Left": ("ToF distance sensor: left/right as checked on the Robofriend (off = mirrored)", "", 0),
     "motorInvL": ("Left motor reversed", "", 0), "motorInvR": ("Right motor reversed", "", 0),
 }
 

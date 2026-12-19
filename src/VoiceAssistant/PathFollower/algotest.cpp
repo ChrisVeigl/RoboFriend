@@ -78,6 +78,52 @@ int main() {
   int fails = 0;
   auto check = [&](bool c, const char* what){ printf("%s  %s\n", c?"PASS":"FAIL", what); if(!c) fails++; };
 
+  // The four turns of the board (where its pins are): the floor fit finds each one, and left/right follows from
+  // it. The frames are made from the physical zone order of each turn (checked on the Robofriend with the pins on
+  // top), not from zoneDir: floor 400 mm below, 20 deg down, a panel 600 mm to the right (100 to 600 mm high: the
+  // floor fit is not what is tested here).
+  {
+    struct Turn { const char* pins; bool transposed, row0Top, az0Left; };
+    const Turn turns[4] = {{"bottom", true, true, false}, {"left", false, false, false},
+                           {"right", false, true, true}, {"top", true, false, true}};
+    for (const Turn& t : turns) {
+      floorRefDefaults(); floorFallback();                   // the reference says: pins on top
+      const float p = -20.0f * DEG_TO_RAD, h0 = 400.0f, wallY = -600.0f;
+      const float n[3] = {sinf(p), 0, cosf(p)};
+      float md[64]; bool ok[64]; bool wall[64];
+      int nWall = 0;
+      for (int i = 0; i < 64; i++) {
+        int r = i / 8, c = i % 8;
+        int ai = t.transposed ? r : c, ei = t.transposed ? c : r;
+        float az = (t.az0Left ? (3.5f - ai) : (ai - 3.5f)) * 5.625f * DEG_TO_RAD;
+        float el = (t.row0Top ? (3.5f - ei) : (ei - 3.5f)) * 5.625f * DEG_TO_RAD;
+        float d[3] = {1.0f, tanf(az), tanf(el) / cosf(az)};
+        float ndu = dot3(n, d), best = 1e9f;
+        wall[i] = false;
+        if (ndu < -0.02f) best = h0 / -ndu;
+        if (d[1] < -0.01f) {
+          float tw = wallY / d[1], z = tw * ndu + h0;
+          if (z > 100 && z < 600 && tw < best) { best = tw; wall[i] = true; }
+        }
+        ok[i] = best < 3500; md[i] = ok[i] ? best : 0;
+        nWall += wall[i] && ok[i];
+      }
+      bool used = evaluateFloor(md, ok);
+      bool turnOk = used && fm.transposed == t.transposed && fm.row0Top == t.row0Top &&
+                    has(lastEvent(), (std::string("\"pins\":\"") + t.pins + "\"").c_str());
+      float worst = 0;
+      for (int i = 0; i < 64; i++) {
+        if (!(wall[i] && ok[i])) continue;
+        float x, y, z; zoneRobot(fm, i / 8, i % 8, md[i], x, y, z);
+        worst = fmaxf(worst, fabsf(y - wallY));
+      }
+      printf("   pins %-6s: fit %s, %d wall zones, worst wall offset %.0f mm\n", t.pins, turnOk ? "ok" : "WRONG", nWall, worst);
+      check(turnOk && nWall >= 4 && worst < 15.0f,
+            (std::string("pins ") + t.pins + ": the floor fit finds the turn, the right wall stays on the right").c_str());
+    }
+    floorRefDefaults(); floorFallback();
+  }
+
   // 1) floor plane fit
   {
     World w = {-20.0f*DEG_TO_RAD, 0, 0, 0, 0};
