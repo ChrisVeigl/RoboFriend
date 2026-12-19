@@ -64,7 +64,7 @@
 #endif
 #include "soc/gpio_struct.h"
  
-#define VERSION "0.9.2"
+#define VERSION "0.9.3"
 
 // ============================================================================
 // CONFIGURATION
@@ -443,6 +443,7 @@ static volatile int      g_obstN = 0;          //     its height above the floor
 static volatile float    g_obstZ = 0, g_obstY = 0;
 static volatile float    g_cliffMm = 9999;     // nearest drop-off ahead (distance of last visible floor)
 static volatile float    g_tofYaw = 0;         // gyro yaw at the time of the last ToF frame
+static volatile uint32_t g_frameUs[3] = {0, 0, 0};   // micros() in the middle of each sensor's last frame
 static volatile uint32_t g_tofSeq = 0;
 static volatile uint32_t g_tofLastMs = 0;
 static volatile uint16_t g_tofSnap[64];
@@ -1341,7 +1342,8 @@ static void floorRetryTick() {
 }
 
 // The newest frame of sensor src (0 forward, 1 + side): distances, status, gyro yaw of the frame; its number
-static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw = nullptr);
+static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw = nullptr, uint32_t* us = nullptr);
+static void poseAt(uint32_t us, Pose& p, Pose& raw);
 
 // ============================================================================
 // SIDE SENSORS: model, floor fit, yaw calibration (hardware/tof_mount/README.md)
@@ -1834,12 +1836,15 @@ static void yawCalTick() {
     if (!c.active) continue;
     uint16_t d[64]; uint8_t st[64];
     float yawF;
-    uint32_t seq = tofSnapshot(1 + k, d, st, &yawF);
+    uint32_t fUs;
+    uint32_t seq = tofSnapshot(1 + k, d, st, &yawF, &fUs);
     if (seq == c.lastSeq) continue;
     c.lastSeq = seq;
     if (fabsf(g_yawRate) > YAWCAL_TURN_DPS * DEG_TO_RAD) { c.turning++; continue; }
-    float th = imuAvailable ? P.yawSign * yawF : rawPose.th;
-    yawCalAdd(k, d, st, rawPose.x, rawPose.y, th);
+    Pose pf, rf;
+    poseAt(fUs, pf, rf);
+    float th = imuAvailable ? P.yawSign * yawF : rf.th;
+    yawCalAdd(k, d, st, rf.x, rf.y, th);
     if (c.driven >= YAWCAL_STOP_MM || c.n >= YAWCAL_MAX_N) yawCalFinish(k);
   }
 }
@@ -1919,7 +1924,7 @@ static void printSideModel(int k) {
 // ============================================================================
 
 // yaw: gyro heading at the time the frame was measured (from INT), else the current one
-static void processTof(float yaw = g_yaw) {
+static void processTof(float yaw = g_yaw, uint32_t fUs = 0) {
   FloorModel m;
   portENTER_CRITICAL(&g_mux);
   m = fm;
@@ -1994,15 +1999,17 @@ static void processTof(float yaw = g_yaw) {
   g_obstZone = obstZone; g_obstN = obstN; g_obstZ = obstZ; g_obstY = obstY;
   g_cliffMm = cliffOut;
   g_tofYaw = yaw;
+  g_frameUs[0] = fUs ? fUs : micros();
   g_tofLastMs = millis();
   g_tofSeq = g_tofSeq + 1;
   portEXIT_CRITICAL(&g_mux);
 }
 
-// A side sensor's frame: kept for "tof", the recording, the floor fit and the yaw calibration (not used for
-// driving yet)
-static void processSide(int k, float yaw) {
+// A side sensor's frame: kept for "tof", the recording, the floor fit, the yaw calibration and the correction
+// at the guide walls
+static void processSide(int k, float yaw, uint32_t fUs = 0) {
   portENTER_CRITICAL(&g_mux);
+  g_frameUs[1 + k] = fUs ? fUs : micros();
   for (int i = 0; i < 64; i++) { g_sideSnap[k][i] = sideData[k].distance_mm[i]; g_sideSt[k][i] = sideData[k].target_status[i]; }
   g_sideYaw[k] = yaw;
   g_sideLastMs[k] = millis();
@@ -2011,9 +2018,10 @@ static void processSide(int k, float yaw) {
 }
 
 // The newest frame of sensor src (0 forward, 1 + side): distances, status; returns its number
-static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw) {
+static uint32_t tofSnapshot(int src, uint16_t* d, uint8_t* st, float* yaw, uint32_t* us) {
   uint32_t seq;
   portENTER_CRITICAL(&g_mux);
+  if (us) *us = g_frameUs[src];
   if (src == 0) {
     seq = g_tofSeq;
     for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; st[i] = g_tofSt[i]; }
@@ -2033,11 +2041,11 @@ static void IRAM_ATTR onTofInt0() { g_intUs[0] = micros(); g_intN[0] = g_intN[0]
 static void IRAM_ATTR onTofInt1() { g_intUs[1] = micros(); g_intN[1] = g_intN[1] + 1; }
 static void IRAM_ATTR onTofInt2() { g_intUs[2] = micros(); g_intN[2] = g_intN[2] + 1; }
 
-// Reads a frame of sensor k (0 forward, 1 + side) if it has one. yaw: the gyro heading in the middle of the
-// frame, if INT tells when it ended (the transfer starts a few ms to tens of ms later); else the current one.
+// Reads a frame of sensor k (0 forward, 1 + side) if it has one. yaw, fUs: the gyro heading and micros() in the
+// middle of the frame, if INT tells when it ended (the transfer starts a few ms to tens of ms later); else now.
 // A sensor is asked only from TOF_POLL_GAP_US after its last frame on (a frame takes 66 ms), or as soon as its
 // INT came: each question is a short transfer, and with three sensors they would add up.
-static bool tofRead(int k, float& yaw) {
+static bool tofRead(int k, float& yaw, uint32_t& fUs) {
   SparkFun_VL53L5CX& s = k ? sideDev[k - 1] : sensor;
   uint32_t now = micros();
   bool edge = tofIntOk[k] && (int32_t)(g_intUs[k] - tofReadAtUs[k]) > 0;
@@ -2051,11 +2059,12 @@ static bool tofRead(int k, float& yaw) {
   tofReadAtUs[k] = t0;
   g_tofFrames[k] = g_tofFrames[k] + 1;
   yaw = g_yaw;
+  fUs = t0;
   int32_t lag = -1;
   if (tofIntOk[k]) {
     uint32_t edge = g_intUs[k];
     lag = (int32_t)(t0 - edge);
-    if (lag >= 0 && lag < TOF_FRAME_US) yaw = yawAt(edge - TOF_FRAME_US / 2);
+    if (lag >= 0 && lag < TOF_FRAME_US) { fUs = edge - TOF_FRAME_US / 2; yaw = yawAt(fUs); }
     else lag = -1;                                    // no edge for this frame: missed, or not wired after all
   }
   g_tofLagUs[k] = lag;
@@ -2069,7 +2078,8 @@ static void sensorTask(void*) {
     if (g_i2cQuiet) { vTaskDelay(5); continue; }       // a restart is coming: no transfer may be cut off
     if (imuAvailable) updateImu();
     float yaw;
-    if (tofAvailable && !tofOnBus1 && tofRead(0, yaw)) processTof(yaw);
+    uint32_t fUs;
+    if (tofAvailable && !tofOnBus1 && tofRead(0, yaw, fUs)) processTof(yaw, fUs);
     vTaskDelay(1);
   }
 }
@@ -2081,9 +2091,10 @@ static void tofTask(void*) {
     g_tofBeat = millis();
     if (g_i2cQuiet) { vTaskDelay(5); continue; }
     float yaw;
-    if (tofAvailable && tofOnBus1 && tofRead(0, yaw)) processTof(yaw);
+    uint32_t fUs;
+    if (tofAvailable && tofOnBus1 && tofRead(0, yaw, fUs)) processTof(yaw, fUs);
     for (int k = 0; k < SIDE_N; k++)
-      if (sideOn[k] && tofRead(1 + k, yaw)) processSide(k, yaw);
+      if (sideOn[k] && tofRead(1 + k, yaw, fUs)) processSide(k, yaw, fUs);
     vTaskDelay(1);
   }
 }
@@ -2091,6 +2102,44 @@ static void tofTask(void*) {
 // ============================================================================
 // ODOMETRY + MOTION CONTROL
 // ============================================================================
+
+// The uncorrected odometry of the last 0.5 s (every control step): where the robot was when a frame was measured
+#define RAW_HIST 24
+static uint32_t rawHistUs[RAW_HIST];
+static float    rawHistX[RAW_HIST], rawHistY[RAW_HIST];
+static int      rawHistN = 0;
+
+static void rawHistAdd(uint32_t us) {
+  int i = rawHistN % RAW_HIST;
+  rawHistUs[i] = us; rawHistX[i] = rawPose.x; rawHistY[i] = rawPose.y;
+  rawHistN++;
+}
+
+// The pose and the uncorrected odometry at the time `us` (micros()): now, moved back by what the odometry
+// drove since (turned into the pose's frame, so corrections in between do not matter). Now if `us` is newer
+// than the history, the oldest entry if it is older. Main loop only.
+static void poseAt(uint32_t us, Pose& p, Pose& raw) {
+  p = pose; raw = rawPose;
+  int n = rawHistN < RAW_HIST ? rawHistN : RAW_HIST;
+  if (n < 2 || (int32_t)(us - rawHistUs[(rawHistN - 1) % RAW_HIST]) >= 0) return;
+  float rx = rawHistX[(rawHistN - n) % RAW_HIST], ry = rawHistY[(rawHistN - n) % RAW_HIST];   // oldest
+  for (int k = 1; k < n; k++) {                      // newest first
+    int i1 = (rawHistN - k) % RAW_HIST, i0 = (rawHistN - k - 1) % RAW_HIST;
+    int32_t a = (int32_t)(us - rawHistUs[i0]), b = (int32_t)(rawHistUs[i1] - us);
+    if (a >= 0 && b >= 0) {
+      uint32_t span = rawHistUs[i1] - rawHistUs[i0];
+      float f = span ? (float)a / (float)span : 1.0f;
+      rx = rawHistX[i0] + (rawHistX[i1] - rawHistX[i0]) * f;
+      ry = rawHistY[i0] + (rawHistY[i1] - rawHistY[i0]) * f;
+      break;
+    }
+  }
+  float bx = rx - rawPose.x, by = ry - rawPose.y;    // back to then, odometry frame
+  float w = pose.th - rawPose.th, c = cosf(w), sn = sinf(w);
+  raw.x = rx; raw.y = ry;
+  p.x = pose.x + c * bx - sn * by;
+  p.y = pose.y + sn * bx + c * by;
+}
 
 static void setPose(float x, float y, float th) {
   pose.x = x; pose.y = y; pose.th = th;
@@ -2118,6 +2167,7 @@ static void odomUpdate(float dt) {
   rawPose.x += ds * cosf(rawMid);
   rawPose.y += ds * sinf(rawMid);
   rawPose.th = rawTh;
+  rawHistAdd(micros());
 
   if (dL == 0 && dR == 0 && fabsf(cmdV) < 1.0f && fabsf(cmdW) < 0.01f) stillTime += dt;
   else stillTime = 0;
@@ -2257,6 +2307,7 @@ static void guideTick() {
   uint8_t s[64];
   portENTER_CRITICAL(&g_mux);
   seq = g_tofSeq; yawF = g_tofYaw;
+  uint32_t fUs = g_frameUs[0];
   for (int i = 0; i < 64; i++) { d[i] = g_tofSnap[i]; s[i] = g_tofSt[i]; }
   portEXIT_CRITICAL(&g_mux);
   if (seq == gfSeqSeen) return;
@@ -2272,9 +2323,11 @@ static void guideTick() {
     zx[n] += TOF_OFFSET_X_MM;
     n++;
   }
-  float thF = P.yawSign * (yawF - yawRef);            // heading at the time of the frame
+  float thF = P.yawSign * (yawF - yawRef);            // pose at the time of the frame
+  Pose pf, rf;
+  poseAt(fUs, pf, rf);
   uint32_t t0 = micros();
-  GfResult r = gfFrame(*gf, nav, pose.x, pose.y, thF, zx, zy, zz, n, TOF_OFFSET_X_MM, GF_DEF_RANGE_MM);
+  GfResult r = gfFrame(*gf, nav, pf.x, pf.y, thF, zx, zy, zz, n, TOF_OFFSET_X_MM, GF_DEF_RANGE_MM);
   uint32_t us = micros() - t0;
   if (us > gfMaxUs) gfMaxUs = us;
   if (!r.applied) return;
@@ -2315,7 +2368,8 @@ static void sideGuideTick() {
     if (!sideOn[k]) continue;
     uint16_t d[64]; uint8_t st[64];
     float yawF;
-    uint32_t seq = tofSnapshot(1 + k, d, st, &yawF);
+    uint32_t fUs;
+    uint32_t seq = tofSnapshot(1 + k, d, st, &yawF, &fUs);
     if (seq == gfSideSeen[k]) continue;
     gfSideSeen[k] = seq;
     if (!driving || !cfg.guideOn || !cfg.sideGuideOn || !navLoaded || navSurfaces(nav) == 0 || poseUnsure == 2) continue;
@@ -2324,9 +2378,11 @@ static void sideGuideTick() {
     GfSeg seg;
     bool have = sideWallLine(k, d, st, L);
     if (have) sideSegRobot(k, L, seg);
-    float thF = P.yawSign * (yawF - yawRef);            // heading at the time of the frame
+    float thF = P.yawSign * (yawF - yawRef);            // pose at the time of the frame
+    Pose pf, rf;
+    poseAt(fUs, pf, rf);
     uint32_t t0 = micros();
-    GfResult r = gfSideFrame(*gf, nav, k, pose.x, pose.y, thF, have ? &seg : nullptr,
+    GfResult r = gfSideFrame(*gf, nav, k, pf.x, pf.y, thF, have ? &seg : nullptr,
                              sideStore.s[k].yawCal ? sideStore.s[k].yawSigDeg : -1.0f);
     uint32_t us = micros() - t0;
     if (us > gfMaxUs) gfMaxUs = us;
@@ -3649,7 +3705,17 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "yawcal"))  yawCalCommand(arg);
   else if (!strcmp(line, "tofrec")) {
     if (arg) g_tofRec = !strcasecmp(arg, "on");
-    emit("{\"event\":\"tofrec\",\"on\":%d}", g_tofRec ? 1 : 0);
+    // with the side sensors' yaw (the points of their frames are turned by it) and whether it was calibrated:
+    // the hub writes it into the recording's header, for the replay
+    char sb[200] = "";
+    int o = 0;
+    for (int k = 0; k < SIDE_N; k++) {
+      if (!sideOn[k]) continue;
+      const SideRef& r = sideStore.s[k];
+      o += snprintf(sb + o, sizeof(sb) - o, "%s\"%s\":{\"yaw_deg\":%.2f,\"yawcal\":%d,\"yaw_sig_deg\":%.2f}",
+                    o ? "," : "", k ? "left" : "right", sideM[k].yawDeg, r.yawCal ? 1 : 0, r.yawCal ? r.yawSigDeg : -1.0f);
+    }
+    emit("{\"event\":\"tofrec\",\"on\":%d,\"side\":{%s}}", g_tofRec ? 1 : 0, sb);
   }
   else if (!strcmp(line, "clear")) {
     if (!idle) emit("{\"error\":\"busy\"}");
@@ -3953,7 +4019,8 @@ static void sendHits() {
 // Recording for analysis ("tofrec on"): one binary frame per distance sensor frame (15 per second, 478 bytes).
 // "TOFR" for the forward sensor, "TOFS" for the right one (from firmware 0.9.0), "TOFL" for the left one (0.9.1):
 // the same layout, the side points from the model of that sensor (sideRobot), flags bit 0 = 0.
-//   "TOFR" / "TOFS" / "TOFL", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg, at the time of the frame),
+//   "TOFR" / "TOFS" / "TOFL", uint32 ms, int32 x mm, int32 y mm, int16 heading (0.01 deg): time and pose in the
+//   middle of the frame (from INT if it is wired; from firmware 0.9.3, the position before only the heading),
 //   uint8 state, uint8 flags (bit 0: floor fitted), then 64 zones (row * 8 + column):
 //   uint8 status (5 = valid), int16 x, y, z in mm: the point in the robot frame (x forward from the axle
 //   centre, y left, z above the floor); 0 0 0 without a distance.
@@ -3972,9 +4039,12 @@ static void sendTofRec(int src) {
   portENTER_CRITICAL(&g_mux);
   m = fm;
   portEXIT_CRITICAL(&g_mux);
-  uint32_t seq = tofSnapshot(src, d, st, &yawF);
+  uint32_t fUs;
+  uint32_t seq = tofSnapshot(src, d, st, &yawF, &fUs);
   if (seq == tofRecSeq[src]) return;
   tofRecSeq[src] = seq;
+  Pose pf, rf;                                       // where the robot was when the frame was measured
+  poseAt(fUs, pf, rf);
   bool side = src > 0;
 
   static uint8_t buf[TOFREC_BYTES];
@@ -3987,9 +4057,10 @@ static void sendTofRec(int src) {
   auto put32 = [&q](uint32_t v) { for (int i = 0; i < 4; i++) { *q++ = v & 0xFF; v >>= 8; } };
 
   memcpy(q, src == 0 ? "TOFR" : src == 1 ? "TOFS" : "TOFL", 4); q += 4;
-  put32(millis());
-  put32((uint32_t)(int32_t)lroundf(pose.x));
-  put32((uint32_t)(int32_t)lroundf(pose.y));
+  int32_t ageUs = (int32_t)(micros() - fUs);
+  put32(millis() - (ageUs > 0 ? (uint32_t)ageUs / 1000 : 0));
+  put32((uint32_t)(int32_t)lroundf(pf.x));
+  put32((uint32_t)(int32_t)lroundf(pf.y));
   put16(lroundf(wrapPi(P.yawSign * (yawF - yawRef)) * RAD_TO_DEG * 100.0f));
   *q++ = (uint8_t)state;
   *q++ = (!side && m.fitted) ? 1 : 0;
@@ -4000,9 +4071,9 @@ static void sendTofRec(int src) {
     *q++ = st[i];
     put16(lroundf(xr)); put16(lroundf(yr)); put16(lroundf(zr));
   }
-  put32((uint32_t)(int32_t)lroundf(rawPose.x));
-  put32((uint32_t)(int32_t)lroundf(rawPose.y));
-  put16(lroundf(wrapPi(imuAvailable ? P.yawSign * yawF : rawPose.th) * RAD_TO_DEG * 100.0f));
+  put32((uint32_t)(int32_t)lroundf(rf.x));
+  put32((uint32_t)(int32_t)lroundf(rf.y));
+  put16(lroundf(wrapPi(imuAvailable ? P.yawSign * yawF : rf.th) * RAD_TO_DEG * 100.0f));
   if (q - buf == TOFREC_BYTES) ws.sendBIN(buf, TOFREC_BYTES);
 }
 

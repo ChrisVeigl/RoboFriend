@@ -141,12 +141,21 @@ def main():
     check(len(rows) > 0 and abs(cols.mean() - box[0]) < h + 3 and abs(rows.mean() - box[1]) < h + 3,
           'it is painted magenta in the overlay')
 
-    # seen in one of two recordings only: pale
+    # seen in both recordings: strong. (The box hides a piece of wall from one of them: that piece may be
+    # pale, where rays passing beside the box came near it. The overlay has the size of the map grid.)
     rep = so.build([boxed, plain], quiet=True)
     a = np.array(Image.open(so.OVERLAY))
     wall_px = (a[..., 0] == so.COLORS['wall'][0]) & (a[..., 1] == so.COLORS['wall'][1])
-    check(len(rep['recordings']) == 2 and set(np.unique(a[..., 3][wall_px])) == {255},
-          'walls seen in both recordings are painted strong')
+    each = []
+    for f in (boxed, plain):
+        o = so.Overlay()
+        o.add(f, *so.read_recording(f)[1:])
+        each.append(o.wall > 0)
+    both = each[0] & each[1]
+    pale = wall_px & (a[..., 3] != 255)
+    check(len(rep['recordings']) == 2 and (wall_px & both).sum() > 300 and (a[..., 3][wall_px & both] == 255).all()
+          and not (pale & both).any(), f'walls seen in both recordings are painted strong ({pale.sum()} pale pixels, '
+                                       f'all of them hidden by the box in one recording)')
     # Two recordings from the homebase, looking the same way: the first sees something 1 m ahead, the
     # second looks past that place and sees something at 2 m. The thing at 1 m has gone: pale.
     def one_frame(name, dist):
@@ -167,12 +176,36 @@ def main():
           'what one recording saw and a later one looked past is marked as seen once (painted pale)')
 
     # ---- something drawn is missing in the world ----
-    first = so.Overlay()
-    first.add('plain', *so.read_recording(plain)[1:])
-    rows, cols = np.nonzero(first.wall > 0)
-    inner = (cols > cells(1.5)) & (cols < ov.W - cells(1.5)) & (rows > cells(1.5)) & (rows < ov.H - cells(1.5))
-    k = int(np.flatnonzero(inner)[len(np.flatnonzero(inner)) // 2])
-    gc, gr = int(cols[k]), int(rows[k])
+    # A piece of a thin wall (at most 25 cm thick, floor on both sides) that a path runs towards: the sensor
+    # looks forward (+-22 degrees), so only a gap ahead is crossed by many rays; behind a missing piece of an
+    # outer wall, of a large solid block or of a wall beside the path there is mostly no echo to see.
+    m_, half, side = cells(1.5), cells(0.3), cells(0.6)
+
+    def thin(r, c):
+        if not (m_ <= r < ov.H - m_ and m_ <= c < ov.W - m_) or not ov.drawn[r, c]:
+            return False
+        for dc, dr in ((1, 0), (0, 1)):
+            run = sum(bool(ov.drawn[r + dr * q, c + dc * q]) for q in range(-half, half + 1))
+            if run <= cells(0.25) and ov.free[r - dr * side, c - dc * side] and ov.free[r + dr * side, c + dc * side]:
+                return True
+        return False
+
+    ahead = {}
+    for line in edges:
+        for (x0, y0), (x1, y1) in zip(line, line[1:]):
+            th = math.atan2(y1 - y0, x1 - x0)
+            for i_ in range(max(1, int(math.hypot(x1 - x0, y1 - y0) / 60.0))):
+                f_ = i_ * 60.0 / max(1.0, math.hypot(x1 - x0, y1 - y0))
+                d = np.arange(600.0, 2500.0, res * 500)
+                c, r = ov.to_cells(x0 + (x1 - x0) * f_ + math.cos(th) * d, y0 + (y1 - y0) * f_ + math.sin(th) * d)
+                ok = (c >= 0) & (c < ov.W) & (r >= 0) & (r < ov.H)
+                c, r = c[ok].astype(int), r[ok].astype(int)
+                hit = np.flatnonzero(ov.drawn[r, c])
+                if len(hit) and thin(r[hit[0]], c[hit[0]]):
+                    key = (int(r[hit[0]]), int(c[hit[0]]))
+                    ahead[key] = ahead.get(key, 0) + 1
+    check(len(ahead) > 0, f'a path runs towards a thin wall ({len(ahead)} cells of thin walls straight ahead)')
+    gr, gc = max(ahead, key=ahead.get)
     yy, xx = np.ogrid[:ov.H, :ov.W]
     world = ov.drawn & ~((xx - gc) ** 2 + (yy - gr) ** 2 <= cells(0.5) ** 2)
     gx, gy = (gc + 0.5) * res, (ov.H - gr - 0.5) * res

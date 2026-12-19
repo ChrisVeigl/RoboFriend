@@ -445,6 +445,23 @@ def main():
           'a side sensor 1 degree off does not spoil the correction from the distance trend')
     check(e1[1][-1] < 1.0 and e1[0].mean() <= 1.2 * side_runs[0][0] + 0.01,
           '... nor when it is wrongly believed calibrated')
+    # firmware 0.9.3: the recording's header says whether the side sensors' yaw was calibrated
+    check(gr.side_yaw_sigma({'side': {'right': {'yaw_deg': -90.0, 'yawcal': 1, 'yaw_sig_deg': 0.2},
+                                      'left': {'yaw_deg': 90.0, 'yawcal': 0, 'yaw_sig_deg': -1}}})
+          == {'right': 0.2, 'left': -1.0} and gr.side_yaw_sigma({}) == {},
+          'the yaw calibration of each side sensor is read from the header')
+    with open(f, encoding='utf-8') as fh:
+        lines = fh.readlines()
+    head = json.loads(lines[0])
+    head['side'] = {'right': {'yaw_deg': -90.0, 'yawcal': 1, 'yaw_sig_deg': 0.2}}
+    lines[0] = json.dumps(head) + ' ' * 50 + '\n'                   # padded, as the hub writes it
+    fh2 = os.path.join(tmp, 'side_yaw_hdr.jsonl')
+    with open(fh2, 'w', encoding='utf-8') as fh:
+        fh.writelines(lines)
+    _, out_h, _ = gr.replay_all([fh2], items, force=True)
+    check(out_h and out_h[0]['side_yaw_sigma_deg'] == {'right': 0.2}
+          and out_h[0]['side_disagree'] == q1['stats']['side_disagree'],
+          'a recording whose header says "calibrated" is replayed with the line angles')
 
     # two walls of a corridor, not quite parallel in the plan and 3 cm nearer than drawn: no step along them
     y = np.linspace(0.5, 2.0, 30)

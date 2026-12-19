@@ -1,4 +1,4 @@
-# Indoor Navigation Robot (ESP32) v0.9.2
+# Indoor Navigation Robot (ESP32) v0.9.3
 
 A 2-wheel differential-drive robot that drives to named locations, either over the paths of a floor-plan map or along a route it was taught by driving it once. It waits when something blocks the way, stops before stairs and platform edges, can be steered away from the path by hand, and corrects its position while it drives against walls marked in the floor plan ("guide walls") that its ToF sensors see.
 
@@ -9,6 +9,7 @@ A 2-wheel differential-drive robot that drives to named locations, either over t
 
 ## Version history
 
+- **v0.9.3** Each sensor frame carries the position at the time it was measured (from INT, as the heading did), in the corrections, the yaw calibration and the recordings. Recordings say whether the side sensors' yaw was calibrated; the replay uses that.
 - **v0.9.2** The side corrections have their own switch (`sideGuideOn`); the replay of recordings includes the side sensors.
 - **v0.9.1** Side sensors right and left, each with its own floor fit and yaw calibration (`yawcal`); they correct the position at the guide walls. Every ToF correction is made only when it is significant and plausible. See "Side sensors" and "Guide walls".
 - **v0.9.0** Two-sensor wiring: the ToF sensors on a second I2C bus and in a task of their own (the gyro is no longer held up), INT timestamps; the right sensor is recorded.

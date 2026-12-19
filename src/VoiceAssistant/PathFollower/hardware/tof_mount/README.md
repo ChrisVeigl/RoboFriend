@@ -200,8 +200,9 @@ own and need none here. If the cable is long and the edge turns out slow, add 10
 
 The firmware catches the falling edge and notes the time. A frame is measured over the 66 ms before INT, so
 its heading is taken from the gyro history at the middle of that interval, not when the frame is read (which
-can be 25 ms or more later): while the robot turns, that offset would bend the wall lines. The position at
-that time is not corrected yet (at 0.1 m/s, 50 ms are 5 mm).
+can be 25 ms or more later): while the robot turns, that offset would bend the wall lines. The position is
+taken at that time too (from firmware 0.9.3): the odometry of the last half second is kept, and the pose is
+moved back by what it drove since (at 0.1 m/s, 50 ms are 5 mm). Without INT the time the frame was read counts.
 
 An INT pin that is not connected floats and may pick up noise, so INT is used only if it proves itself: after
 30 frames of a sensor, there must be about as many edges as frames (0.8 to 1.3 per frame). Otherwise the
@@ -279,8 +280,7 @@ check the yaw calibration all the time.
 1. **Along the path from edges.** Where a side sensor's wall line ends at a door jamb or a corner of a
    guide wall, that end point fixes the position along the wall. The guide walls already have their ends;
    door frames are in the map.
-2. **Frame time from INT** for the position too, not only the heading.
-3. **A look to the side before turning:** the forward sensor keeps obstacles, drop-offs and walls ahead; the
+2. **A look to the side before turning:** the forward sensor keeps obstacles, drop-offs and walls ahead; the
    side sensors could check the space before the robot turns on the spot towards their side.
 
 ## Repeating the study

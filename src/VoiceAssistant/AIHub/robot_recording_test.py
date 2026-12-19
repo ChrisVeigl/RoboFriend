@@ -136,6 +136,24 @@ def main():
     sim.stop()
     check(wait_for(lambda: not link.connected) and not link.recording_on, "a lost connection ends the recording")
 
+    # ---- firmware 0.9.3: the side sensors' yaw calibration goes into the header ----
+    rec = robot_recording.Recorder(os.path.join(folder, "hdr"), {"robot": "sim"})
+    link.recording = rec
+    rec.add({"t": 1, "x": 0, "y": 0, "th": 0.0, "s": "FOLLOW", "f": 1, "z": []})
+    ws_was, link._ws = link._ws, "hdr-test"
+    link.on_message("hdr-test", {"type": "event", "seq": 10 ** 6, "line":
+                    '{"event":"tofrec","on":1,"side":{"right":{"yaw_deg":-89.5,"yawcal":1,"yaw_sig_deg":0.3}}}'})
+    link._ws = ws_was
+    rec.add({"t": 2, "x": 5, "y": 0, "th": 0.0, "s": "FOLLOW", "f": 1, "z": []})
+    rec.close()
+    back = robot_recording.load(rec.file)
+    check(back.meta.get("side", {}).get("right", {}).get("yawcal") == 1 and back.meta["robot"] == "sim"
+          and back.frames == 2, "the yaw calibration is written into the header, the frames stay intact")
+    big = robot_recording.Recorder(os.path.join(folder, "hdr"), {})
+    check(not big.update_meta(note="x" * 2000) and "note" not in big.meta, "what does not fit into the header is refused")
+    big.close()
+    link.recording = None
+
     # ---- the robot restarts while recording, the old connection is never closed (a crash) ----
     log = RobotLog(os.path.join(folder, "logs"))
     link.log = log

@@ -32,7 +32,8 @@ Everything else the distance sensor sees (chairs, table legs, bins, people) is t
 5. Side sensors (frames "k": "right" / "left", firmware 0.9.0 on): each frame's wall line is matched on its
    own; one second of matches is averaged and gives the distance across the guide, and, from the trend of
    that distance along 0.8 m or more of it, the heading (side_frame, as gfSideFrame in guide_fix.h). Their
-   line angles count only with --side-yaw-sigma (the sensor's yaw was calibrated on the robot).
+   line angles count too if the sensor's yaw was calibrated: the recording's header says so (firmware 0.9.3
+   on), --side-yaw-sigma overrides it.
 
 The algorithm is the firmware's (../src/guide_fix.h); this is to try it, and other settings, on real recordings.
 
@@ -149,7 +150,8 @@ SIDE_SEG_PTS = 9
 SIDE_HIST = 12
 SIDE_SLOPE_MIN_M = 0.8
 SIDE_AGREE_Z = 2.5
-SIDE_YAW_SIG_DEG = -1.0          # yaw calibration of the side sensors: < 0 = not calibrated (--side-yaw-sigma)
+SIDE_YAW_SIG_DEG = None          # yaw calibration of the side sensors: None = as the recording says, < 0 = not
+                                 # calibrated (--side-yaw-sigma)
 SIG_TH_MIN_DEG = 0.05
 
 COL = {'used': (0, 190, 255), 'unused': (245, 140, 0), 'blocked': (150, 150, 150), 'raw': (90, 90, 90),
@@ -892,11 +894,13 @@ def replay(frames, guides, mappose, seed=1, yaw_sig_deg=None):
     Replays one recording. mappose = homebase in the map frame (m, m, rad).
     Returns raw and corrected poses (map frame, m, rad), the metres driven since the last match per frame,
     the points of the matched lines and counters. Frames of the side sensors (read_frames(sides=True)) take
-    part as well; the poses are those of the forward sensor's frames. yaw_sig_deg: the side sensors' yaw
-    calibration (default SIDE_YAW_SIG_DEG).
+    part as well; the poses are those of the forward sensor's frames. yaw_sig_deg: the uncertainty of the side
+    sensors' yaw calibration (degrees, < 0: not calibrated), one number or {'right': .., 'left': ..}; default
+    SIDE_YAW_SIG_DEG, else not calibrated.
     """
     if yaw_sig_deg is None:
-        yaw_sig_deg = SIDE_YAW_SIG_DEG
+        yaw_sig_deg = SIDE_YAW_SIG_DEG if SIDE_YAW_SIG_DEG is not None else -1.0
+    yaw_sig = yaw_sig_deg if isinstance(yaw_sig_deg, dict) else {'right': yaw_sig_deg, 'left': yaw_sig_deg}
     rng = np.random.default_rng(seed)
     M = _T(*mappose)
     C = np.eye(3)                                            # correction: corrected = C * raw
@@ -937,7 +941,7 @@ def replay(frames, guides, mappose, seed=1, yaw_sig_deg=None):
             gate = min(GATE_MAX_M, GATE_M + unc_m + GATE_GROWTH * grown)
             angle = min(ANGLE_MAX_DEG, MATCH_ANGLE_DEG + unc_deg + ANGLE_GROWTH_DEG * grown)
             S = side_observe(B, guides, robot, cth_, side_wall_line(z, kind), gate, angle, stats)
-            out = side_decide(B, guides, cert, yaw_sig_deg, stats)
+            out = side_decide(B, guides, cert, yaw_sig.get(kind, -1.0), stats)
             if out is None:
                 continue
             g, off, dth_all, dxy, dth = out
@@ -1190,6 +1194,17 @@ def replay_picture(items, results, path):
 
 
 # ================================================================ main =============================
+def side_yaw_sigma(head):
+    """The side sensors' yaw calibration from a recording's header -> {'right': deg, ...} (-1: not calibrated)."""
+    if SIDE_YAW_SIG_DEG is not None:
+        return {'right': SIDE_YAW_SIG_DEG, 'left': SIDE_YAW_SIG_DEG}
+    out = {}
+    for k, v in (head.get('side') or {}).items():
+        if isinstance(v, dict):
+            out[k] = float(v.get('yaw_sig_deg', -1)) if v.get('yawcal') else -1.0
+    return out
+
+
 def replay_all(files, items, force=False):
     """
     Replays the recordings with the guides `items` (the used ones count). Returns (results, stats per
@@ -1215,7 +1230,8 @@ def replay_all(files, items, force=False):
         if not fwd:
             skipped.append(dict(file=name, why='no frames of the forward sensor'))
             continue
-        r = replay(frames, guides, (mx, my, mth))
+        r = replay(frames, guides, (mx, my, mth), yaw_sig_deg=side_yaw_sigma(head))
+        r['stats']['side_yaw_sigma_deg'] = side_yaw_sigma(head)
         r['stats']['fit_raw'] = guide_fit(fwd, r["raw"], guides)
         r['stats']['fit_corrected'] = guide_fit(fwd, r["corr"], guides)
         r['file'] = name
@@ -1276,9 +1292,10 @@ def main():
     ap.add_argument('--force', action='store_true', help='also use recordings made with another map on the robot')
     ap.add_argument('--range', type=float, default=RANGE_MM / 1000, metavar='M',
                     help='use sensor points up to this distance (default %(default)s m)')
-    ap.add_argument('--side-yaw-sigma', type=float, default=SIDE_YAW_SIG_DEG, metavar='DEG',
+    ap.add_argument('--side-yaw-sigma', type=float, default=None, metavar='DEG',
                     help='the side sensors\' yaw was calibrated with this uncertainty: their line angles count for '
-                         'the heading too (default: not calibrated, the distance trend alone)')
+                         'the heading too; -1: not calibrated, the distance trend alone (default: as the '
+                         'recording\'s header says; not calibrated in recordings before firmware 0.9.3)')
     args = ap.parse_args()
     globals()['RANGE_MM'] = args.range * 1000
     globals()['SIDE_YAW_SIG_DEG'] = args.side_yaw_sigma

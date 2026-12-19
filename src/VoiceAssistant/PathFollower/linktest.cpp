@@ -227,8 +227,15 @@ int main(int argc, char** argv) {
     bool tofWas = tofAvailable; tofAvailable = true;
     flush(); g_tofSeq++; tick(30);
     check(ws.bin.empty() && has(lastOf("status"), "\"rec\":0"), "no sensor frames are sent unless recording is on");
+    sideOn[0] = true; sideStore.s[0].yawCal = 1; sideStore.s[0].yawSigDeg = 0.3f; sideM[0].yawDeg = -89.5f;
     cmd("tofrec on");
+    check(has(lastEvent(), "\"side\":{\"right\":{\"yaw_deg\":-89.50,\"yawcal\":1,\"yaw_sig_deg\":0.30}}"),
+          "tofrec on reports the side sensors' yaw and its calibration (for the recording's header)");
+    sideOn[0] = false; sideStore.s[0].yawCal = 0;
+    cmd("tofrec on");
+    check(has(lastEvent(), "\"side\":{}"), "... nothing without side sensors");
     setPose(1234, -56, 0.5f); g_tofYaw = g_yaw;                          // the heading comes from the gyro at frame time
+    g_frameUs[0] = micros();
     floorFallback();
     for (int i = 0; i < 64; i++) { g_tofSnap[i] = 0; g_tofSt[i] = 255; }
     g_tofSnap[3 * 8 + 3] = 1000; g_tofSt[3 * 8 + 3] = 5;                 // one zone near the centre sees something 1 m away
@@ -256,6 +263,26 @@ int main(int argc, char** argv) {
     cmd("tofrec off"); flush(); g_tofSeq++; tick(3);
     check(ws.bin.empty() && has(lastEvent(), "\"tofrec\",\"on\":0"), "tofrec off ends it");
     tofAvailable = tofWas;
+  }
+
+  // ---------- the pose at the time a frame was measured (INT) ----------
+  {
+    Pose keepP = pose, keepR = rawPose;
+    int keepN = rawHistN;
+    rawHistN = 0;
+    rawPose = {0, 0, 0};       rawHistAdd(1000000);
+    rawPose = {100, 0, 0};     rawHistAdd(1020000);
+    rawPose = {200, 0, 0};     rawHistAdd(1040000);
+    pose = {5000, 3000, (float)M_PI / 2};                 // corrected: the odometry frame turned by 90 degrees
+    Pose p, r;
+    poseAt(1010000, p, r);
+    check(fabsf(r.x - 50) < 0.01f && fabsf(p.x - 5000) < 0.01f && fabsf(p.y - 2850) < 0.01f,
+          "a frame 30 ms old: the pose then, back by what the odometry drove since, in the pose's frame");
+    poseAt(1050000, p, r);
+    check(fabsf(p.y - 3000) < 0.01f && fabsf(r.x - 200) < 0.01f, "a frame newer than the history: the pose now");
+    poseAt(900000, p, r);
+    check(fabsf(r.x) < 0.01f && fabsf(p.y - 2800) < 0.01f, "older than the history: its oldest entry");
+    pose = keepP; rawPose = keepR; rawHistN = keepN;
   }
   flush();
 

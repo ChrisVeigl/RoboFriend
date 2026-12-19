@@ -564,6 +564,12 @@ class RobotLink:
                     if data is not None and _stopped_by_obstacle(data):
                         self._send({"type": "cmd", "c": "tof", "id": 0})   # its sensor frame goes into the log too
                         self.tof_quiet_until = time.monotonic() + 3.0
+                if data is not None and data.get("event") == "tofrec" and data.get("on") \
+                        and isinstance(data.get("side"), dict):
+                    with self._lock:                       # frames are written under the same lock
+                        rec = self.recording
+                        if rec is not None and hasattr(rec, "update_meta"):
+                            rec.update_meta(side=data["side"])  # for the replay: were the side sensors calibrated
                 self._event_count += 1
                 self.events.append((self._event_count, data, line))
                 self.rev["events"] += 1

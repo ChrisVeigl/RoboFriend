@@ -20,6 +20,9 @@ robot frame; flags 0.
 
 File (JSON lines): a header line
     {"type": "tofrec", "version": 1, "started": ..., "robot": ..., ...}
+(padded with spaces: "side" is filled in when the robot confirms the recording, from firmware 0.9.3:
+    "side": {"right": {"yaw_deg": -90.2, "yawcal": 1, "yaw_sig_deg": 0.3}, ...}
+the side sensors' yaw, whether it was calibrated (yawcal) and how well; yaw_sig_deg -1 if not)
 then one line per frame
     {"t": ms, "x": mm, "y": mm, "th": deg, "s": state, "f": floor fitted,
      "r": [x, y, th] (uncorrected odometry, from firmware 0.8.2),
@@ -133,6 +136,9 @@ class Recording:
         return f"{self.frames} sensor frames in {self.seconds:.0f} s, {len(self.cells)} cells with points"
 
 
+HEADER_BYTES = 1024             # the header line is padded to this: things the robot reports later fit in
+
+
 class Recorder(Recording):
     """A recording that is also written to a file."""
 
@@ -142,8 +148,27 @@ class Recorder(Recording):
         os.makedirs(folder, exist_ok=True)
         self.file = os.path.join(folder, time.strftime("tof_%Y%m%d_%H%M%S.jsonl"))
         self.meta = dict(meta, type="tofrec", version=1, started=time.strftime("%Y-%m-%d %H:%M:%S"))
-        self._out = open(self.file, "w", encoding="utf-8")
-        self._out.write(json.dumps(self.meta, separators=(",", ":")) + "\n")
+        self._out = open(self.file, "wb")
+        self._out.write(self._header())
+
+    def _header(self):
+        text = json.dumps(self.meta, separators=(",", ":")).encode("utf-8")
+        return text + b" " * max(0, HEADER_BYTES - 1 - len(text)) + b"\n"
+
+    def update_meta(self, **values):
+        """Add to the header line (in place, while it fits). Returns True if it was written."""
+
+        old = dict(self.meta)
+        self.meta.update(values)
+        line = self._header()
+        if self._out is None or len(line) > HEADER_BYTES:
+            self.meta = old
+            return False
+        end = self._out.tell()
+        self._out.seek(0)
+        self._out.write(line)
+        self._out.seek(end)
+        return True
 
     @property
     def open(self):
@@ -153,7 +178,7 @@ class Recorder(Recording):
 
         super().add(frame)
         if self._out is not None:
-            self._out.write(json.dumps(frame, separators=(",", ":")) + "\n")
+            self._out.write((json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8"))
 
     def close(self):
 
